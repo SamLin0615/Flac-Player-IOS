@@ -1,4 +1,5 @@
 import Foundation
+import CoreFoundation
 import CoreGraphics
 import ImageIO
 import AudioToolbox
@@ -163,7 +164,10 @@ struct Song: Identifiable, Hashable, Codable {
         self.sampleRate = props.sampleRate
         self.bitDepth = props.bitDepth
         self.channels = props.channels
-        let artwork = native?.artwork ?? (meta["ARTWORK"] as? CGImage) ?? Self.folderArtwork(for: url)
+        let embedded: CGImage? = meta["ARTWORK"].flatMap { value in
+            CFGetTypeID(value as CFTypeRef) == CGImage.typeID ? (value as! CGImage) : nil
+        }
+        let artwork = native?.artwork ?? embedded ?? Self.folderArtwork(for: url)
         self.artworkData = artwork.flatMap(FLACMetadataReader.encodedThumbnail)
         self.lyrics = text("LYRICS", "UNSYNCEDLYRICS")
         self.dateAdded = (try? url.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
