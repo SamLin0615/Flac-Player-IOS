@@ -6,6 +6,10 @@ class MusicLibrary: ObservableObject {
     @Published var playlists: [Playlist] = []
     @Published var newTracksAdded = 0
     @Published private(set) var playStats: [String: PlayStats] = [:]
+    @Published private(set) var folders: [MusicFolder] = []
+    @Published private(set) var folderSongCounts: [UUID: Int] = [:]
+    @Published private(set) var isScanning = false
+    private let folderStore = MusicFolderStore()
     private(set) var albums: [Album] = []
     private(set) var artists: [String] = []
     private var songsByID: [String: Song] = [:]
@@ -38,11 +42,26 @@ class MusicLibrary: ObservableObject {
         playlistsURL = docs.appendingPathComponent("playlists.json")
         cacheURL = docs.appendingPathComponent("amplitudeCache.v2.json")
         statsURL = docs.appendingPathComponent("playStats.json")
+        folders = folderStore.folders
         loadPlaylists()
         if let data = try? Data(contentsOf: cacheURL),
            let decoded = try? JSONDecoder().decode([String: [Float]].self, from: data) { amplitudeCache = decoded }
         if let data = try? Data(contentsOf: statsURL),
            let decoded = try? JSONDecoder().decode([String: PlayStats].self, from: data) { playStats = decoded }
+    }
+
+    func isReachable(_ folder: MusicFolder) -> Bool { folderStore.isReachable(folder) }
+
+    func addFolder(pickedURL: URL) throws {
+        try folderStore.add(pickedURL: pickedURL)
+        folders = folderStore.folders
+        refresh()
+    }
+
+    func removeFolder(_ folder: MusicFolder) {
+        folderStore.remove(folder)
+        folders = folderStore.folders
+        refresh()
     }
 
     private func rebuildGroups() {

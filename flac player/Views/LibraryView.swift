@@ -7,6 +7,7 @@ struct LibraryView: View {
     @AppStorage("LibrarySongSort") private var sortOrder = "Title"
     @State private var filter: LibraryFilter = .songs
     @State private var importing = false
+    @State private var showingFolders = false
     @State private var importError: String?
     @State private var showingImportError = false
 
@@ -65,6 +66,9 @@ struct LibraryView: View {
             ToolbarItem(placement: .topBarTrailing) {
                 Button("Import", systemImage: "square.and.arrow.down") { importing = true }
             }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Music Folders", systemImage: "folder") { showingFolders = true }
+            }
             if filter == .songs {
                 ToolbarItem(placement: .topBarLeading) {
                     Menu {
@@ -78,6 +82,7 @@ struct LibraryView: View {
         .fileImporter(isPresented: $importing, allowedContentTypes: [UTType(filenameExtension: "flac") ?? .audio], allowsMultipleSelection: true) { result in
             importFiles(result)
         }
+        .sheet(isPresented: $showingFolders) { MusicFoldersView() }
         .alert("Import Failed", isPresented: $showingImportError) {
             Button("OK", role: .cancel) {}
         } message: { Text(importError ?? "The selected files could not be imported.") }
