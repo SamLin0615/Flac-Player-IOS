@@ -6,6 +6,7 @@ struct ContentView: View {
     @StateObject private var player = FLACPlayer()
     @State private var showFileImporter = false
     @State private var showSearch = false
+    @State private var showFolders = false
     @State private var playerOffsetY: CGFloat = ScreenBounds.current.height
 
     var body: some View {
@@ -18,7 +19,18 @@ struct ContentView: View {
                 .navigationTitle("Library")
                 .toolbar {
                     ToolbarItem(placement: .navigationBarLeading) {
-                        Button("Import") { showFileImporter = true }
+                        Menu("Add") {
+                            Button {
+                                showFolders = true
+                            } label: {
+                                Label("Music Folders…", systemImage: "folder")
+                            }
+                            Button {
+                                showFileImporter = true
+                            } label: {
+                                Label("Copy Files into App…", systemImage: "square.and.arrow.down")
+                            }
+                        }
                     }
                     ToolbarItem(placement: .navigationBarTrailing) {
                         Button(action: { showSearch = true }) {
@@ -47,6 +59,7 @@ struct ContentView: View {
         }
         .onAppear { playerOffsetY = ScreenBounds.current.height }
         .sheet(isPresented: $showSearch) { SearchView(library: library, player: player) }
+        .sheet(isPresented: $showFolders) { MusicFoldersView().environmentObject(library) }
         .fileImporter(isPresented: $showFileImporter,
                       allowedContentTypes: [UTType(filenameExtension: "flac")!]) { result in
             DispatchQueue.global(qos: .userInitiated).async {

@@ -7,8 +7,18 @@ private final class DateCache {
 }
 
 struct Song: Identifiable, Equatable {
-    let id = UUID()
+    /// Formats the decoder (ExtAudioFile) can open, besides FLAC.
+    static let supportedExtensions: Set<String> = ["flac", "wav", "aif", "aiff", "m4a", "alac", "mp3", "caf"]
+
+    /// One decoded cover per album, shared by every track on it, so a large
+    /// linked library doesn't hold a copy of the same artwork per song.
+    private static let artworkCache = NSCache<NSString, UIImage>()
+
+    /// Stable across launches: derived from where the file lives, not random.
+    let id: UUID
     let url: URL
+    /// File modification date at scan time; an unchanged file isn't re-parsed.
+    let modified: Date?
     let title: String
     let artist: String
     let album: String
@@ -39,9 +49,15 @@ struct Song: Identifiable, Equatable {
         return String(format: "%d:%02d", mins, secs)
     }
 
-    init?(url: URL) {
+    /// - Parameters:
+    ///   - idKey: where the file lives, e.g. "docs/Album/01.flac" or
+    ///     "folder:VOX/Album/01.flac"; the song's id is derived from it.
+    ///   - modified: the file's modification date, kept to skip re-parsing.
+    init?(url: URL, idKey: String, modified: Date?) {
         guard let (meta, props) = Self.parse(url: url) else { return nil }
+        self.id = UUID(stableKey: idKey)
         self.url = url
+        self.modified = modified
         self.title = meta["title"] as? String ?? url.deletingPathExtension().lastPathComponent
         self.artist = meta["artist"] as? String ?? "Unknown Artist"
         self.album = meta["album"] as? String ?? "Unknown Album"
@@ -54,7 +70,16 @@ struct Song: Identifiable, Equatable {
         self.sampleRate = props.sampleRate
         self.bitDepth = props.bitDepth
         self.channels = props.channels
-        self.artwork = meta["artwork"] as? UIImage
+        let albumKey = "\(self.albumArtist)\u{1F}\(self.album)" as NSString
+        let hasRealAlbum = self.album != "Unknown Album"
+        if hasRealAlbum, let cached = Self.artworkCache.object(forKey: albumKey) {
+            self.artwork = cached
+        } else if let data = meta["artworkData"] as? Data, let image = UIImage(data: data) {
+            if hasRealAlbum { Self.artworkCache.setObject(image, forKey: albumKey) }
+            self.artwork = image
+        } else {
+            self.artwork = nil
+        }
         self.lyrics = meta["lyrics"] as? String
     }
 
@@ -84,8 +109,8 @@ struct Song: Identifiable, Equatable {
         let imgErr = withUnsafeMutablePointer(to: &imageData) { ptr in
             AudioFileGetProperty(fileID, kAudioFilePropertyAlbumArtwork, &imageSize, UnsafeMutableRawPointer(ptr))
         }
-        if imgErr == noErr, let validData = imageData as Data?, let image = UIImage(data: validData) {
-            meta["artwork"] = image
+        if imgErr == noErr, let validData = imageData as Data? {
+            meta["artworkData"] = validData
         }
 
         var asbd = AudioStreamBasicDescription()

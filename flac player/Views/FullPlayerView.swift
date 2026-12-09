@@ -38,7 +38,7 @@ struct FullPlayerView: View {
                     TapGesture()
                         .onEnded {
                             guard !outerGestureActive else { return }
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            Haptics.tap(.light)
                             withAnimation(.spring(response: 0.3)) {
                                 if player.isPlaying { player.pause() } else { player.resume() }
                             }
@@ -62,7 +62,7 @@ struct FullPlayerView: View {
                             if dy < -60 {
                                 showQueue = true
                             } else if abs(dx) > ScreenBounds.current.width * 0.4 {
-                                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                                Haptics.tap(.medium)
                                 let direction: CGFloat = dx > 0 ? 1 : -1
                                 withAnimation(.easeOut(duration: 0.2)) {
                                     horizontalOffset = direction * ScreenBounds.current.width
