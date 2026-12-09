@@ -10,7 +10,7 @@ struct QueueView: View {
                 Section("Now Playing") {
                     if let song = player.currentSong {
                         Button { if let index = player.currentIndex { player.jump(toQueueIndex: index) } } label: { SongRow(song: song) }
-                            .buttonStyle(.plain).songActions(song)
+                            .buttonStyle(.plain).disabled(!song.isAvailable).songActions(song)
                     }
                 }
                 Section {
@@ -27,18 +27,20 @@ struct QueueView: View {
                     }.buttonStyle(.borderless)
                     ForEach(Array(player.upcomingSongs.enumerated()), id: \.offset) { offset, song in
                         Button { player.jump(toQueueIndex: (player.currentIndex ?? -1) + 1 + offset) } label: { SongRow(song: song) }
-                            .buttonStyle(.plain).songActions(song)
+                            .buttonStyle(.plain).disabled(!song.isAvailable).songActions(song)
                     }
                     .onMove { player.moveUpcoming(from: $0, to: $1) }
                     .onDelete { player.removeUpcoming(at: $0) }
                     if player.upcomingSongs.isEmpty { Text("Nothing up next").foregroundStyle(.secondary) }
                 } header: { Text("Up Next") }
             }
+            #if os(iOS)
             .environment(\.editMode, .constant(.active))
+            #endif
             .navigationTitle("Queue")
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
-                ToolbarItem(placement: .topBarLeading) { Button("Clear") { player.clearUpNext() }.disabled(player.upcomingSongs.isEmpty) }
+                ToolbarItem(placement: .cancellationAction) { Button("Clear") { player.clearUpNext() }.disabled(player.upcomingSongs.isEmpty) }
             }
         }
     }

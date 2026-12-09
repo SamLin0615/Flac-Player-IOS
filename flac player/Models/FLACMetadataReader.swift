@@ -1,6 +1,7 @@
 import Foundation
-import UIKit
 import ImageIO
+import CoreGraphics
+import UniformTypeIdentifiers
 
 struct FLACMetadataReader {
     struct Metadata {
@@ -9,17 +10,24 @@ struct FLACMetadataReader {
         var channels: Int = 0
         var bitDepth: Int = 0
         var duration: TimeInterval = 0
-        var artwork: UIImage?
+        var artwork: CGImage?
     }
 
-    static func thumbnail(from data: Data) -> UIImage? {
+    static func thumbnail(from data: Data) -> CGImage? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
               let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceThumbnailMaxPixelSize: 600,
                 kCGImageSourceCreateThumbnailWithTransform: true
               ] as CFDictionary) else { return nil }
-        return UIImage(cgImage: image)
+        return image
+    }
+
+    static func encodedThumbnail(_ image: CGImage) -> Data? {
+        let data = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(data as CFMutableData, UTType.png.identifier as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(destination, image, nil)
+        return CGImageDestinationFinalize(destination) ? data as Data : nil
     }
 
     static func read(url: URL) -> Metadata? {

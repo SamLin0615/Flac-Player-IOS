@@ -8,10 +8,6 @@ struct PlaylistDetailView: View {
 
     private var current: Playlist { library.playlists.first { $0.id == playlist.id } ?? playlist }
     private var songs: [Song] { library.songsForPlaylist(current) }
-    private var visibleIndices: [Int] {
-        let available = Set(library.songs.map { $0.id })
-        return current.songIDs.indices.filter { available.contains(current.songIDs[$0]) }
-    }
 
     var body: some View {
         List {
@@ -20,23 +16,26 @@ struct PlaylistDetailView: View {
                 Button("Add Songs", systemImage: "plus") { addingSongs = true }.frame(minHeight: 44)
             }
             Section("Songs") {
-                ForEach(Array(songs.enumerated()), id: \.offset) { index, song in
-                    Button { player.play(songs: songs, startAt: index) } label: { SongRow(song: song) }
-                        .buttonStyle(.plain).songActions(song)
+                ForEach(Array(current.songIDs.enumerated()), id: \.offset) { index, id in
+                    if let song = library.song(withID: id) {
+                        Button { player.play(songs: songs, startAt: current.songIDs[..<index].filter { library.song(withID: $0) != nil }.count) } label: { SongRow(song: song) }
+                            .buttonStyle(.plain).disabled(!song.isAvailable).songActions(song)
+                    } else {
+                        Label("Unavailable track", systemImage: "music.note").foregroundStyle(.secondary)
+                    }
                 }
                 .onDelete { offsets in
-                    library.removeSongs(at: IndexSet(offsets.compactMap { visibleIndices.indices.contains($0) ? visibleIndices[$0] : nil }), from: current)
+                    library.removeSongs(at: offsets, from: current)
                 }
                 .onMove { offsets, destination in
-                    let indices = visibleIndices
-                    let storedOffsets = IndexSet(offsets.compactMap { indices.indices.contains($0) ? indices[$0] : nil })
-                    let storedDestination = destination < indices.count ? indices[max(0, destination)] : current.songIDs.count
-                    library.moveSongs(from: storedOffsets, to: storedDestination, in: current)
+                    library.moveSongs(from: offsets, to: destination, in: current)
                 }
             }
         }
         .navigationTitle(current.name)
+        #if os(iOS)
         .toolbar { EditButton() }
+        #endif
         .sheet(isPresented: $addingSongs) { LibrarySongPicker(playlist: current) }
     }
 }

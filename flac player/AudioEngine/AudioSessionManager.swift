@@ -1,3 +1,4 @@
+#if os(iOS)
 import AVFAudio
 
 class AudioSessionManager {
@@ -20,3 +21,4 @@ class AudioSessionManager {
 
     func mediaServicesReset() { categoryConfigured = false }
 }
+#endif

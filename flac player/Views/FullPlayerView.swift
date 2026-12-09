@@ -29,7 +29,7 @@ struct FullPlayerView: View {
                             Text(song.artist).font(.title3).foregroundStyle(.secondary)
                             Text(song.album).font(.subheadline).foregroundStyle(.secondary)
                             HStack(spacing: 8) {
-                                Text("FLAC · \(song.bitDepth)-bit / \(String(format: "%g", song.sampleRate / 1000)) kHz")
+                                Text("\(song.formatName) · \(song.bitDepth)-bit / \(String(format: "%g", song.sampleRate / 1000)) kHz")
                                 if player.replayGainMode != .off && (song.replayGainTrackDB != nil || song.replayGainAlbumDB != nil) { Text("RG").bold().accessibilityLabel("ReplayGain active") }
                                 if !player.isEQBypassed { Text("EQ").bold().accessibilityLabel("Equalizer enabled") }
                             }.font(.caption).padding(.horizontal, 12).padding(.vertical, 6).background(.quaternary, in: Capsule())
@@ -43,11 +43,13 @@ struct FullPlayerView: View {
                             }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                         }
                         transport
+                        #if os(iOS)
                         HStack {
                             Image(systemName: "speaker.fill").accessibilityHidden(true)
                             VolumeSlider().frame(minHeight: 44).accessibilityLabel("Playback volume")
                             AirPlayButton().frame(width: 44, height: 44).accessibilityLabel("Choose audio output")
                         }
+                        #endif
                         HStack(spacing: 12) {
                             Button { showingLyrics = true } label: { Image(systemName: "quote.bubble").frame(maxWidth: .infinity, minHeight: 44) }
                                 .accessibilityLabel("Lyrics").disabled(song.lyrics?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false)
@@ -69,16 +71,18 @@ struct FullPlayerView: View {
                     ContentUnavailableView("Nothing Playing", systemImage: "music.note")
                 }
             }
+            #if os(iOS)
             .background(Color(.systemGroupedBackground))
-            .navigationTitle("Now Playing").navigationBarTitleDisplayMode(.inline)
+            #endif
+            .navigationTitle("Now Playing").inlineNavigationTitle()
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
         }
         .onAppear { seekTime = player.currentTime }
         .onChange(of: player.currentTime) { _, time in if !seeking { seekTime = time } }
         .onChange(of: player.currentSong?.id) { _, _ in seeking = false; seekTime = player.currentTime }
-        .sheet(isPresented: $showingQueue) { QueueView().presentationDragIndicator(.visible) }
-        .sheet(isPresented: $showingEQ) { EQView().presentationDragIndicator(.visible) }
-        .sheet(isPresented: $showingLyrics) { if let song = player.currentSong { LyricsView(song: song).presentationDragIndicator(.visible) } }
+        .sheet(isPresented: $showingQueue) { QueueView().playerSheetIndicator() }
+        .sheet(isPresented: $showingEQ) { EQView().playerSheetIndicator() }
+        .sheet(isPresented: $showingLyrics) { if let song = player.currentSong { LyricsView(song: song).playerSheetIndicator() } }
         .sheet(isPresented: $addingToPlaylist) { if let song = player.currentSong { AddToPlaylistView(songs: [song]) } }
     }
 

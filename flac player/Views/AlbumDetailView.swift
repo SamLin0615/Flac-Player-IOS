@@ -19,8 +19,8 @@ struct AlbumDetailView: View {
             }.frame(maxWidth: .infinity).listRowSeparator(.hidden).collectionActions(songs)
             ForEach(Array(songs.enumerated()), id: \.offset) { index, song in
                 Button { player.play(songs: songs, startAt: index) } label: { SongRow(song: song, showTrackNumber: true) }
-                    .buttonStyle(.plain).songActions(song)
+                    .buttonStyle(.plain).disabled(!song.isAvailable).songActions(song)
             }
-        }.listStyle(.plain).navigationTitle(currentAlbum.title).navigationBarTitleDisplayMode(.inline)
+        }.listStyle(.plain).navigationTitle(currentAlbum.title).inlineNavigationTitle()
     }
 }

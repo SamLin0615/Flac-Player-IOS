@@ -1,9 +1,13 @@
 import Foundation
 import Combine
 import AudioToolbox
-import AVFAudio
 import MediaPlayer
+#if os(macOS)
+import AppKit
+#else
+import AVFAudio
 import UIKit
+#endif
 import os
 
 enum RepeatMode: String, Codable {
@@ -77,14 +81,23 @@ final class FLACPlayer: ObservableObject {
     @Published private(set) var sleepAtEndOfTrack = false
     private(set) var originalQueue: [Song] = []
     var onTrackPlayed: ((Song) -> Void)? { didSet { requireMain() } }
+    var resolveSong: ((String) -> Song?)?
+    var onAmplitudeComputed: ((Song, [Float]) -> Void)?
 
     private var queueTokens: [UUID] = []
     private var originalTokens: [UUID] = []
     private var changingQueue = false
     private var restored = false
     private var audioUnit: AudioComponentInstance?
+    private var rateConverter: AudioComponentInstance?
+    #if os(macOS)
+    private let output: OutputBackend = MacOutputBackend()
+    #else
+    private let output: OutputBackend = IOSOutputBackend()
+    #endif
     private var context: PlaybackContext?
     private let readerQueue = DispatchQueue(label: "flac.reader", qos: .userInitiated)
+    private let waveformQueue = DispatchQueue(label: "player.waveform", qos: .utility)
     private let eqEngine = EQEngine()
     private var timer: AnyCancellable?
     private var observers = Set<AnyCancellable>()
@@ -106,7 +119,13 @@ final class FLACPlayer: ObservableObject {
     var eqBandTypes: [EQFilterType] { eqEngine.bandTypes }
     var upcomingSongs: [Song] {
         guard let index = currentIndex else { return [] }
-        return Array(queue.dropFirst(index + 1))
+        return queue.dropFirst(index + 1).map { song in
+            if let resolved = resolveSong?(song.id) { return resolved }
+            if resolveSong == nil { return song }
+            var offline = song
+            offline.isAvailable = false
+            return offline
+        }
     }
 
     init() {
@@ -130,6 +149,7 @@ final class FLACPlayer: ObservableObject {
             guard let raw = notification.object as? Int, let type = MPShuffleType(rawValue: raw) else { return }
             player.shuffleEnabled = type != .off
         }
+        #if os(iOS)
         observeNotification(AVAudioSession.interruptionNotification) { player, notification in
             guard let raw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
                   let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
@@ -157,6 +177,9 @@ final class FLACPlayer: ObservableObject {
             player.prepare(index: index, position: position, autoplay: playing, continuingPlay: true)
         }
         observe(UIApplication.willResignActiveNotification) { $0.persistSession() }
+        #else
+        observe(NSApplication.willResignActiveNotification) { $0.persistSession() }
+        #endif
     }
 
     deinit {
@@ -176,6 +199,12 @@ final class FLACPlayer: ObservableObject {
 
     func play(songs: [Song], startAt: Int? = nil, shuffle: Bool = false) {
         requireMain()
+        let selected = startAt.flatMap { songs.indices.contains($0) ? songs[$0] : nil }
+        if let selected, !isAvailable(selected) { return }
+        let playable = songs.enumerated().filter { isAvailable($0.element) }
+        guard !playable.isEmpty || songs.isEmpty else { return }
+        let startAt = startAt.flatMap { index in playable.firstIndex { $0.offset == index } }
+        let songs = playable.map(\.element)
         guard !songs.isEmpty else {
             stop()
             queue = []; queueTokens = []; originalQueue = []; originalTokens = []
@@ -212,14 +241,18 @@ final class FLACPlayer: ObservableObject {
 
     func resume() {
         requireMain()
-        guard let song = currentSong, let unit = audioUnit else { return }
+        guard let song = currentSong, isAvailable(song) else { return }
+        guard let unit = audioUnit else {
+            if let currentIndex { prepare(index: currentIndex, position: currentTime, autoplay: true) }
+            return
+        }
         if let context = context {
             os_unfair_lock_lock(context.lock)
             let ended = context.endSignaled && context.pendingSeek == nil
             os_unfair_lock_unlock(context.lock)
             if ended { seek(to: 0) }
         }
-        do { try AudioSessionManager.shared.configure(for: song.sampleRate) }
+        do { try output.activate(for: song.sampleRate) }
         catch { return }
         guard AudioOutputUnitStart(unit) == noErr else { return }
         isPlaying = true
@@ -232,7 +265,7 @@ final class FLACPlayer: ObservableObject {
         requireMain()
         pause()
         tearDown()
-        AudioSessionManager.shared.deactivate()
+        output.deactivate()
         cancelSleepTimer()
         if clearSong {
             currentSong = nil; currentIndex = nil; currentTime = 0; currentAmplitude = []
@@ -263,22 +296,28 @@ final class FLACPlayer: ObservableObject {
         requireMain()
         if currentTime > 3 { seek(to: 0); return }
         guard let index = currentIndex else { return }
-        prepare(index: index > 0 ? index - 1 : (repeatMode == .all ? queue.count - 1 : 0), autoplay: true)
+        if let previous = QueueSelection.previousIndex(before: index, count: queue.count, wraps: repeatMode == .all,
+                                                       isAvailable: { isAvailable(queue[$0]) }) {
+            prepare(index: previous, autoplay: true)
+        }
     }
     func jump(toQueueIndex index: Int) { requireMain(); guard queue.indices.contains(index) else { return }; prepare(index: index, autoplay: true) }
 
     private func advance(natural: Bool) {
         guard let index = currentIndex else { return }
         if natural && sleepAtEndOfTrack { pause(); cancelSleepTimer(); return }
-        if natural && repeatMode == .one { prepare(index: index, autoplay: true); return }
-        if queue.indices.contains(index + 1) { prepare(index: index + 1, autoplay: true) }
-        else if repeatMode == .all { prepare(index: 0, autoplay: true) }
-        else { prepare(index: 0, autoplay: false) }
+        if natural && repeatMode == .one && isAvailable(queue[index]) { prepare(index: index, autoplay: true); return }
+        if let next = QueueSelection.nextIndex(after: index, count: queue.count, isAvailable: { isAvailable(queue[$0]) }) {
+            prepare(index: next, autoplay: true)
+        } else if let first = queue.indices.first(where: { isAvailable(queue[$0]) }) {
+            prepare(index: first, autoplay: repeatMode == .all)
+        } else { stop(clearSong: false) }
     }
 
     func playNext(_ songs: [Song]) { requireMain(); insert(songs, at: (currentIndex ?? -1) + 1) }
     func addToQueue(_ songs: [Song]) { requireMain(); insert(songs, at: queue.count) }
     private func insert(_ songs: [Song], at index: Int) {
+        let songs = songs.filter(isAvailable)
         guard !songs.isEmpty else { return }
         let tokens = songs.map { _ in UUID() }
         queue.insert(contentsOf: songs, at: index)
@@ -344,7 +383,7 @@ final class FLACPlayer: ObservableObject {
 
     private func prepare(index: Int, position: TimeInterval = 0, autoplay: Bool, continuingPlay: Bool = false) {
         requireMain()
-        guard queue.indices.contains(index) else { return }
+        guard queue.indices.contains(index), isAvailable(queue[index]) else { return }
         if let unit = audioUnit { AudioOutputUnitStop(unit) }
         updateTimeAndStats()
         let previouslyCounted = countedPlay
@@ -358,7 +397,7 @@ final class FLACPlayer: ObservableObject {
         isPlaying = false
         timer?.cancel(); timer = nil
         currentIndex = index
-        let song = queue[index]
+        let song = resolveSong?(queue[index].id) ?? queue[index]
         currentSong = song
         currentTime = max(0, min(position, song.duration))
         countedPlay = continuingPlay && previouslyCounted; endHandled = false
@@ -382,8 +421,7 @@ final class FLACPlayer: ObservableObject {
         eqEngine.setSampleRate(song.sampleRate)
         eqEngine.reset()
         publishReplayGain()
-        // Configure the route before constructing RemoteIO, without deactivating between tracks.
-        do { try AudioSessionManager.shared.configure(for: song.sampleRate, activate: autoplay) }
+        do { try output.configure(for: song.sampleRate, activate: autoplay) }
         catch { tearDown(); return }
         guard setupAudioUnit(sampleRate: song.sampleRate, channels: UInt32(song.channels)) else { tearDown(); return }
         context.readers.enter()
@@ -402,6 +440,9 @@ final class FLACPlayer: ObservableObject {
         if let unit = audioUnit {
             AudioUnitUninitialize(unit); AudioComponentInstanceDispose(unit); audioUnit = nil
         }
+        if let converter = rateConverter {
+            AudioUnitUninitialize(converter); AudioComponentInstanceDispose(converter); rateConverter = nil
+        }
         if let context = context { ExtAudioFileDispose(context.file) }
         context = nil
     }
@@ -414,17 +455,34 @@ final class FLACPlayer: ObservableObject {
     }
 
     private func setupAudioUnit(sampleRate: Double, channels: UInt32) -> Bool {
-        var description = AudioComponentDescription(componentType: kAudioUnitType_Output, componentSubType: kAudioUnitSubType_RemoteIO,
-            componentManufacturer: kAudioUnitManufacturer_Apple, componentFlags: 0, componentFlagsMask: 0)
-        guard let component = AudioComponentFindNext(nil, &description),
-              AudioComponentInstanceNew(component, &audioUnit) == noErr, let unit = audioUnit else { return false }
-        var enabled: UInt32 = 1
-        guard AudioUnitSetProperty(unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Output, 0, &enabled, UInt32(MemoryLayout.size(ofValue: enabled))) == noErr else { return false }
-        var format = Self.format(sampleRate: sampleRate, channels: channels)
+        guard let unit = output.makeUnit() else { return false }
+        audioUnit = unit
+        guard let renderRate = output.renderRate(for: sampleRate, unit: unit) else { return false }
+        var format = Self.format(sampleRate: renderRate, channels: channels)
         guard AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &format, UInt32(MemoryLayout.size(ofValue: format))) == noErr else { return false }
         var callback = AURenderCallbackStruct(inputProc: { ref, _, _, _, frames, data in
             Unmanaged<FLACPlayer>.fromOpaque(ref).takeUnretainedValue().render(data: data, frames: Int(frames))
         }, inputProcRefCon: Unmanaged.passUnretained(self).toOpaque())
+        if renderRate != sampleRate {
+            var description = AudioComponentDescription(componentType: kAudioUnitType_FormatConverter,
+                componentSubType: kAudioUnitSubType_AUConverter, componentManufacturer: kAudioUnitManufacturer_Apple,
+                componentFlags: 0, componentFlagsMask: 0)
+            guard let component = AudioComponentFindNext(nil, &description),
+                  AudioComponentInstanceNew(component, &rateConverter) == noErr,
+                  let converter = rateConverter else { return false }
+            var source = Self.format(sampleRate: sampleRate, channels: channels)
+            let size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+            guard AudioUnitSetProperty(converter, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &source, size) == noErr,
+                  AudioUnitSetProperty(converter, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 0, &format, size) == noErr,
+                  AudioUnitSetProperty(converter, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &callback,
+                                       UInt32(MemoryLayout<AURenderCallbackStruct>.size)) == noErr,
+                  AudioUnitInitialize(converter) == noErr else { return false }
+            callback = AURenderCallbackStruct(inputProc: { ref, flags, timestamp, _, frames, data in
+                guard let converter = Unmanaged<FLACPlayer>.fromOpaque(ref).takeUnretainedValue().rateConverter,
+                      let data else { return kAudio_ParamError }
+                return AudioUnitRender(converter, flags, timestamp, 0, frames, data)
+            }, inputProcRefCon: Unmanaged.passUnretained(self).toOpaque())
+        }
         guard AudioUnitSetProperty(unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &callback,
                                    UInt32(MemoryLayout.size(ofValue: callback))) == noErr else { return false }
         return AudioUnitInitialize(unit) == noErr
@@ -536,10 +594,32 @@ final class FLACPlayer: ObservableObject {
         requireMain()
         currentAmplitude = song.amplitudeData
         guard song.amplitudeData.isEmpty else { return }
-        DispatchQueue.global(qos: .utility).async { [weak self] in
+        waveformQueue.async { [weak self] in
             let data = AmplitudeEngine.compute(for: song.url)
-            DispatchQueue.main.async { guard let self = self, self.currentSong?.id == song.id else { return }; self.currentAmplitude = data }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.onAmplitudeComputed?(song, data)
+                if self.currentSong?.id == song.id { self.currentAmplitude = data }
+            }
         }
+    }
+
+    private func isAvailable(_ song: Song) -> Bool {
+        if let resolveSong { return resolveSong(song.id)?.isAvailable == true }
+        return song.isAvailable
+    }
+
+    func sourceWillDisconnect(_ sources: Set<String>) {
+        if var song = currentSong, sources.contains(song.sourceID) {
+            stop(clearSong: false)
+            song.isAvailable = false
+            currentSong = song
+        }
+        waveformQueue.sync {}
+    }
+
+    func refreshCurrentSong() {
+        if let currentSong, let song = resolveSong?(currentSong.id) { self.currentSong = song }
     }
 
     private func publishReplayGain() {
@@ -609,6 +689,16 @@ final class FLACPlayer: ObservableObject {
         let shuffle: Bool
         let repeatMode: RepeatMode
     }
+    func migrateSavedSession(using library: MusicLibrary) {
+        guard let data = UserDefaults.standard.data(forKey: "PlaybackSession.v1"),
+              let session = try? JSONDecoder().decode(SavedSession.self, from: data) else { return }
+        func migrate(_ entry: SavedEntry) -> SavedEntry {
+            SavedEntry(songID: library.migratedSongID(entry.songID), token: entry.token)
+        }
+        let updated = SavedSession(queue: session.queue.map(migrate), originalQueue: session.originalQueue.map(migrate),
+            currentIndex: session.currentIndex, position: session.position, shuffle: session.shuffle, repeatMode: session.repeatMode)
+        if let data = try? JSONEncoder().encode(updated) { UserDefaults.standard.set(data, forKey: "PlaybackSession.v1") }
+    }
     private func persistSession() {
         guard !changingQueue, let index = currentIndex, queue.indices.contains(index) else { return }
         var position = currentTime
@@ -617,8 +707,11 @@ final class FLACPlayer: ObservableObject {
             position = Double(context.pendingSeek ?? context.elapsedFrames) / context.sampleRate
             os_unfair_lock_unlock(context.lock)
         }
-        let session = SavedSession(queue: zip(queue, queueTokens).map { SavedEntry(songID: $0.0.id, token: $0.1) },
-            originalQueue: zip(originalQueue, originalTokens).map { SavedEntry(songID: $0.0.id, token: $0.1) },
+        func entry(_ song: Song, _ token: UUID) -> SavedEntry {
+            SavedEntry(songID: resolveSong?(song.id)?.id ?? song.id, token: token)
+        }
+        let session = SavedSession(queue: zip(queue, queueTokens).map { entry($0.0, $0.1) },
+            originalQueue: zip(originalQueue, originalTokens).map { entry($0.0, $0.1) },
             currentIndex: index, position: position, shuffle: shuffleEnabled, repeatMode: repeatMode)
         if let data = try? JSONEncoder().encode(session) { UserDefaults.standard.set(data, forKey: "PlaybackSession.v1") }
         lastPersist = Date()
@@ -628,18 +721,24 @@ final class FLACPlayer: ObservableObject {
         guard !restored else { return }; restored = true
         guard queue.isEmpty, let data = UserDefaults.standard.data(forKey: "PlaybackSession.v1"),
               let session = try? JSONDecoder().decode(SavedSession.self, from: data) else { return }
-        let lookup = Dictionary(library.songs.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let entries = session.queue.filter { lookup[$0.songID] != nil }
-        guard !entries.isEmpty else { return }
-        let original = session.originalQueue.filter { lookup[$0.songID] != nil }
+        guard !session.queue.isEmpty else { return }
+        func song(for entry: SavedEntry) -> Song {
+            library.song(withID: entry.songID) ?? Song(unavailableID: entry.songID)
+        }
         let selected = session.queue.indices.contains(session.currentIndex) ? session.queue[session.currentIndex].token : nil
         changingQueue = true
-        queue = entries.compactMap { lookup[$0.songID] }; queueTokens = entries.map { $0.token }
-        originalQueue = original.compactMap { lookup[$0.songID] }; originalTokens = original.map { $0.token }
+        queue = session.queue.map(song(for:)); queueTokens = session.queue.map(\.token)
+        originalQueue = session.originalQueue.map(song(for:)); originalTokens = session.originalQueue.map(\.token)
         if originalQueue.isEmpty { originalQueue = queue; originalTokens = queueTokens }
         shuffleEnabled = session.shuffle; repeatMode = session.repeatMode
         changingQueue = false
         let index = selected.flatMap { queueTokens.firstIndex(of: $0) } ?? 0
+        if !isAvailable(queue[index]) {
+            currentIndex = index
+            currentSong = queue[index]
+            currentTime = session.position.isFinite ? session.position : 0
+            return
+        }
         prepare(index: index, position: selected == queueTokens[index] && session.position.isFinite ? session.position : 0, autoplay: false)
     }
 }

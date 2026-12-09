@@ -1,3 +1,4 @@
+#if os(iOS)
 import SwiftUI
 import AVKit
 
@@ -12,3 +13,4 @@ struct AirPlayButton: UIViewRepresentable {
 
     func updateUIView(_ uiView: AVRoutePickerView, context: Context) { }
 }
+#endif

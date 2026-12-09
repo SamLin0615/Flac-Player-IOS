@@ -25,7 +25,7 @@ struct ArtistDetailView: View {
                 Section(album.title) {
                     ForEach(album.songs) { song in
                         Button { player.play(songs: songs, startAt: songs.firstIndex(of: song) ?? 0) } label: { SongRow(song: song, showTrackNumber: true) }
-                            .buttonStyle(.plain).songActions(song)
+                            .buttonStyle(.plain).disabled(!song.isAvailable).songActions(song)
                     }
                 }
             }

@@ -18,10 +18,23 @@ struct LibraryView: View {
     private var sortedSongs: [Song] {
         library.songs.sorted { left, right in
             switch sortOrder {
-            case "Artist": return (left.artist, left.album, left.title, left.id) < (right.artist, right.album, right.title, right.id)
-            case "Album": return (left.album, left.albumArtist, left.discNumber ?? 0, left.trackNumber ?? 0, left.title) < (right.album, right.albumArtist, right.discNumber ?? 0, right.trackNumber ?? 0, right.title)
+            case "Artist":
+                if left.artistSort.localizedStandardCompare(right.artistSort) != .orderedSame {
+                    return MusicLibrary.localizedLess(left.artistSort, right.artistSort)
+                }
+                return MusicLibrary.localizedLess(left.titleSort, right.titleSort, tie: (left.id, right.id))
+            case "Album":
+                if left.albumSort.localizedStandardCompare(right.albumSort) != .orderedSame {
+                    return MusicLibrary.localizedLess(left.albumSort, right.albumSort)
+                }
+                if left.albumArtistSort.localizedStandardCompare(right.albumArtistSort) != .orderedSame {
+                    return MusicLibrary.localizedLess(left.albumArtistSort, right.albumArtistSort)
+                }
+                let a = (left.discNumber ?? 0, left.trackNumber ?? 0)
+                let b = (right.discNumber ?? 0, right.trackNumber ?? 0)
+                return a == b ? MusicLibrary.localizedLess(left.titleSort, right.titleSort, tie: (left.id, right.id)) : a < b
             case "Date Added": return left.dateAdded == right.dateAdded ? left.id < right.id : left.dateAdded > right.dateAdded
-            default: return (left.title, left.artist, left.id) < (right.title, right.artist, right.id)
+            default: return MusicLibrary.localizedLess(left.titleSort, right.titleSort, tie: (left.id, right.id))
             }
         }
     }
@@ -35,10 +48,19 @@ struct LibraryView: View {
                 ContentUnavailableView {
                     Label("Your Music, Lossless", systemImage: "music.note")
                 } description: {
-                    Text("Import FLAC files here, copy them into this app’s folder in Files, or use Finder file sharing from your Mac.")
+                    #if os(iOS)
+                    Text("Import music here, copy it into this app’s folder in Files, or use Finder file sharing from your Mac.")
+                    #else
+                    Text("Link a folder to play its music in place.")
+                    #endif
                 } actions: {
+                    #if os(iOS)
                     Button("Import Music", systemImage: "square.and.arrow.down") { importing = true }
                         .buttonStyle(.borderedProminent)
+                    #else
+                    Button("Link Music Folder", systemImage: "folder") { showingFolders = true }
+                        .buttonStyle(.borderedProminent)
+                    #endif
                 }
             } else {
                 switch filter {
@@ -63,14 +85,16 @@ struct LibraryView: View {
         }
         .navigationTitle("Library")
         .toolbar {
+            #if os(iOS)
             ToolbarItem(placement: .topBarTrailing) {
                 Button("Import", systemImage: "square.and.arrow.down") { importing = true }
             }
-            ToolbarItem(placement: .topBarTrailing) {
+            #endif
+            ToolbarItem(placement: .primaryAction) {
                 Button("Music Folders", systemImage: "folder") { showingFolders = true }
             }
             if filter == .songs {
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItem(placement: .automatic) {
                     Menu {
                         Picker("Sort Songs", selection: $sortOrder) {
                             ForEach(["Title", "Artist", "Album", "Date Added"], id: \.self) { Text($0).tag($0) }
@@ -79,13 +103,15 @@ struct LibraryView: View {
                 }
             }
         }
-        .fileImporter(isPresented: $importing, allowedContentTypes: [UTType(filenameExtension: "flac") ?? .audio], allowsMultipleSelection: true) { result in
+        #if os(iOS)
+        .fileImporter(isPresented: $importing, allowedContentTypes: Song.supportedExtensions.sorted().compactMap { UTType(filenameExtension: $0) }, allowsMultipleSelection: true) { result in
             importFiles(result)
         }
-        .sheet(isPresented: $showingFolders) { MusicFoldersView() }
         .alert("Import Failed", isPresented: $showingImportError) {
             Button("OK", role: .cancel) {}
         } message: { Text(importError ?? "The selected files could not be imported.") }
+        #endif
+        .sheet(isPresented: $showingFolders) { MusicFoldersView() }
     }
 
     private var songsList: some View {
@@ -97,7 +123,7 @@ struct LibraryView: View {
             }.buttonStyle(.bordered).listRowSeparator(.hidden)
             ForEach(Array(songs.enumerated()), id: \.offset) { index, song in
                 Button { player.play(songs: songs, startAt: index) } label: { SongRow(song: song) }
-                    .buttonStyle(.plain).songActions(song)
+                    .buttonStyle(.plain).disabled(!song.isAvailable).songActions(song)
             }
         }.listStyle(.plain)
     }

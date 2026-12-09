@@ -1,5 +1,9 @@
 import MediaPlayer
+#if os(macOS)
+import AppKit
+#else
 import UIKit
+#endif
 
 final class NowPlayingManager {
     static let shared = NowPlayingManager()
@@ -22,7 +26,13 @@ final class NowPlayingManager {
             MPNowPlayingInfoPropertyPlaybackQueueCount: queueCount
         ]
         if let art = song.artwork {
-            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: art.size) { _ in art }
+            let size = CGSize(width: art.width, height: art.height)
+            #if os(macOS)
+            let image = NSImage(cgImage: art, size: size)
+            #else
+            let image = UIImage(cgImage: art)
+            #endif
+            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: size) { _ in image }
         }
         infoCenter.nowPlayingInfo = info
     }

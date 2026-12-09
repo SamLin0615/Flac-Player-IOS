@@ -1,14 +1,27 @@
 import Foundation
-import UIKit
+import CoreGraphics
+import ImageIO
 import AudioToolbox
 
-struct Song: Identifiable, Hashable {
+struct Song: Identifiable, Hashable, Codable {
+    static let supportedExtensions: Set<String> = ["flac", "wav", "aif", "aiff", "m4a", "alac", "mp3", "caf"]
+
     let id: String
-    let url: URL
+    var url: URL
+    let sourceID: String
+    let relativePath: String
+    let fileSize: Int?
+    let modified: Date?
+    var isAvailable = false
     let title: String
     let artist: String
     let album: String
     let albumArtist: String
+    let titleSort: String
+    let artistSort: String
+    let albumArtistSort: String
+    let albumSort: String
+    let isCompilation: Bool
     let genre: String
     let trackNumber: Int?
     let discNumber: Int?
@@ -23,7 +36,18 @@ struct Song: Identifiable, Hashable {
     let sampleRate: Double
     let bitDepth: Int
     let channels: Int
-    let artwork: UIImage?
+    var formatName: String { url.pathExtension.uppercased() }
+    private let artworkData: Data?
+    private static let artworkCache = NSCache<NSData, CGImage>()
+    var artwork: CGImage? {
+        guard let artworkData else { return nil }
+        let key = artworkData as NSData
+        if let image = Self.artworkCache.object(forKey: key) { return image }
+        guard let source = CGImageSourceCreateWithData(artworkData as CFData, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
+        Self.artworkCache.setObject(image, forKey: key)
+        return image
+    }
     let lyrics: String?
     var amplitudeData: [Float] = []
 
@@ -35,8 +59,50 @@ struct Song: Identifiable, Hashable {
         return String(format: "%d:%02d", mins, secs)
     }
 
-    init?(url: URL) {
-        let native = FLACMetadataReader.read(url: url)
+    private enum CodingKeys: String, CodingKey {
+        case id, url, sourceID, relativePath, fileSize, modified, title, artist, album, albumArtist
+        case titleSort, artistSort, albumArtistSort, albumSort, isCompilation, genre, trackNumber, discNumber
+        case year, trackTotal, discTotal, replayGainTrackDB, replayGainAlbumDB, replayGainTrackPeak, replayGainAlbumPeak
+        case duration, sampleRate, bitDepth, channels, artworkData, lyrics, dateAdded
+    }
+
+    init(unavailableID id: String) {
+        self.id = id
+        url = URL(fileURLWithPath: "/")
+        sourceID = ""
+        relativePath = ""
+        fileSize = nil
+        modified = nil
+        title = "Unavailable track"
+        artist = ""
+        album = ""
+        albumArtist = ""
+        titleSort = title
+        artistSort = ""
+        albumArtistSort = ""
+        albumSort = ""
+        isCompilation = false
+        genre = ""
+        trackNumber = nil
+        discNumber = nil
+        year = nil
+        trackTotal = nil
+        discTotal = nil
+        replayGainTrackDB = nil
+        replayGainAlbumDB = nil
+        replayGainTrackPeak = nil
+        replayGainAlbumPeak = nil
+        duration = 0
+        sampleRate = 0
+        bitDepth = 0
+        channels = 0
+        artworkData = nil
+        lyrics = nil
+        dateAdded = .distantPast
+    }
+
+    init?(url: URL, sourceID: String, relativePath: String, fileSize: Int?, modified: Date?) {
+        let native = url.pathExtension.lowercased() == "flac" ? FLACMetadataReader.read(url: url) : nil
         let parsed: (metadata: [String: Any], properties: (duration: TimeInterval, sampleRate: Double, bitDepth: Int, channels: Int))
         if let native = native {
             parsed = (native.comments as [String: Any], (native.duration, native.sampleRate, native.bitDepth, native.channels))
@@ -62,15 +128,26 @@ struct Song: Identifiable, Hashable {
         func gain(_ key: String) -> Double? {
             text(key)?.split(whereSeparator: { $0.isWhitespace }).first.flatMap { Double($0) }
         }
-        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!.resolvingSymlinksInPath().standardizedFileURL.path
-        let path = url.resolvingSymlinksInPath().standardizedFileURL.path
-        guard path.hasPrefix(documents + "/") else { return nil }
-        self.id = String(path.dropFirst(documents.count + 1))
+        self.id = SongIdentity.id(source: sourceID, relativePath: relativePath)
+        self.sourceID = sourceID
+        self.relativePath = relativePath
+        self.fileSize = fileSize
+        self.modified = modified
+        self.isAvailable = true
         self.url = url
-        self.title = text("TITLE") ?? url.deletingPathExtension().lastPathComponent
-        self.artist = text("ARTIST") ?? "Unknown Artist"
-        self.album = text("ALBUM") ?? "Unknown Album"
-        self.albumArtist = text("ALBUMARTIST", "ALBUM ARTIST") ?? self.artist
+        let title = text("TITLE") ?? url.deletingPathExtension().lastPathComponent
+        let artist = text("ARTIST") ?? "Unknown Artist"
+        let album = text("ALBUM") ?? "Unknown Album"
+        let albumArtist = text("ALBUMARTIST", "ALBUM ARTIST") ?? artist
+        self.title = title
+        self.artist = artist
+        self.album = album
+        self.albumArtist = albumArtist
+        self.titleSort = text("TITLESORT", "TITLE SORT") ?? title
+        self.artistSort = text("ARTISTSORT", "ARTIST SORT") ?? artist
+        self.albumArtistSort = text("ALBUMARTISTSORT", "ALBUM ARTIST SORT") ?? albumArtist
+        self.albumSort = text("ALBUMSORT", "ALBUM SORT") ?? album
+        self.isCompilation = ["1", "true", "yes"].contains(text("COMPILATION", "TCMP")?.lowercased() ?? "")
         self.genre = text("GENRE") ?? ""
         self.trackNumber = number(text("TRACKNUMBER", "TRACK NUMBER", "TRACK"))
         self.discNumber = number(text("DISCNUMBER", "DISC NUMBER"))
@@ -86,9 +163,21 @@ struct Song: Identifiable, Hashable {
         self.sampleRate = props.sampleRate
         self.bitDepth = props.bitDepth
         self.channels = props.channels
-        self.artwork = native?.artwork ?? meta["ARTWORK"] as? UIImage
+        let artwork = native?.artwork ?? (meta["ARTWORK"] as? CGImage) ?? Self.folderArtwork(for: url)
+        self.artworkData = artwork.flatMap(FLACMetadataReader.encodedThumbnail)
         self.lyrics = text("LYRICS", "UNSYNCEDLYRICS")
         self.dateAdded = (try? url.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
+    }
+
+    private static func folderArtwork(for url: URL) -> CGImage? {
+        let folder = url.deletingLastPathComponent()
+        for name in ["cover", "folder", "front"] {
+            for ext in ["jpg", "png"] {
+                let candidate = folder.appendingPathComponent(name).appendingPathExtension(ext)
+                if let data = try? Data(contentsOf: candidate), let image = FLACMetadataReader.thumbnail(from: data) { return image }
+            }
+        }
+        return nil
     }
 
     static func == (lhs: Song, rhs: Song) -> Bool {

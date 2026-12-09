@@ -14,9 +14,7 @@ struct MusicFolder: Identifiable, Codable, Equatable {
 ///
 /// iOS: the picker hands back a URL the app may use; a plain bookmark of it
 /// keeps that access across launches (iOS has no "security-scoped" bookmark
-/// option). Mac Catalyst follows Mac rules, so there we ask for a
-/// security-scoped bookmark and fall back to a plain one if the app is not
-/// sandboxed.
+/// option). On macOS the bookmark grants read-only access.
 final class MusicFolderStore {
     private(set) var folders: [MusicFolder] = []
     /// Resolved URLs whose security scope is currently open, by folder id.
@@ -47,7 +45,7 @@ final class MusicFolderStore {
         case noAccess, alreadyLinked(String)
         var errorDescription: String? {
             switch self {
-            case .noAccess: "iOS did not grant access to that folder. Pick it again from the Files browser."
+            case .noAccess: "The system did not grant access to that folder. Pick it again."
             case .alreadyLinked(let name): "“\(name)” is already linked."
             }
         }
@@ -57,15 +55,15 @@ final class MusicFolderStore {
     func add(pickedURL url: URL) throws -> MusicFolder {
         let started = url.startAccessingSecurityScopedResource()
         // On iOS a picked folder needs the scope; without it we cannot read or bookmark it.
-        #if !targetEnvironment(macCatalyst)
         guard started else { throw FolderError.noAccess }
-        #endif
         let standardized = url.standardizedFileURL.path
         if let existing = reachable.first(where: { $0.url.standardizedFileURL.path == standardized }) {
             if started { url.stopAccessingSecurityScopedResource() }
             throw FolderError.alreadyLinked(existing.folder.name)
         }
-        let data = try Self.makeBookmark(for: url)
+        let data: Data
+        do { data = try Self.makeBookmark(for: url) }
+        catch { url.stopAccessingSecurityScopedResource(); throw error }
         let folder = MusicFolder(id: UUID(), name: url.lastPathComponent, bookmark: data)
         folders.append(folder)
         openURLs[folder.id] = url   // keep the scope open while the app runs
@@ -74,24 +72,25 @@ final class MusicFolderStore {
     }
 
     func remove(_ folder: MusicFolder) {
-        if let url = openURLs.removeValue(forKey: folder.id) {
-            url.stopAccessingSecurityScopedResource()
-        }
+        disconnect(folder.id)
         folders.removeAll { $0.id == folder.id }
         save()
     }
 
     /// Resolve every bookmark and open its scope. Safe to call repeatedly.
-    func reconnectAll() {
+    func disconnect(_ id: UUID) {
+        openURLs.removeValue(forKey: id)?.stopAccessingSecurityScopedResource()
+    }
+
+    func reconnectAll(excluding: Set<UUID> = []) {
         var changed = false
         for index in folders.indices {
             let folder = folders[index]
+            if excluding.contains(folder.id) { continue }
             if openURLs[folder.id] != nil { continue }
             guard let (url, isStale) = Self.resolve(folder.bookmark) else { continue }
             let started = url.startAccessingSecurityScopedResource()
-            #if !targetEnvironment(macCatalyst)
             guard started else { continue }
-            #endif
             // Check we can actually list it (the owning app may have been deleted).
             guard (try? FileManager.default.contentsOfDirectory(atPath: url.path)) != nil else {
                 if started { url.stopAccessingSecurityScopedResource() }
@@ -115,12 +114,9 @@ final class MusicFolderStore {
     // MARK: - Bookmarks
 
     private static func makeBookmark(for url: URL) throws -> Data {
-        #if targetEnvironment(macCatalyst)
-        if let scoped = try? url.bookmarkData(options: [.withSecurityScope],
-                                              includingResourceValuesForKeys: nil, relativeTo: nil) {
-            return scoped
-        }
-        return try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+        #if os(macOS)
+        return try url.bookmarkData(options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess],
+                                    includingResourceValuesForKeys: nil, relativeTo: nil)
         #else
         return try url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)
         #endif
@@ -128,13 +124,12 @@ final class MusicFolderStore {
 
     private static func resolve(_ data: Data) -> (URL, Bool)? {
         var stale = false
-        #if targetEnvironment(macCatalyst)
-        if let url = try? URL(resolvingBookmarkData: data, options: [.withSecurityScope],
-                              relativeTo: nil, bookmarkDataIsStale: &stale) {
-            return (url, stale)
-        }
+        #if os(macOS)
+        let options: URL.BookmarkResolutionOptions = [.withSecurityScope, .withoutMounting, .withoutUI]
+        #else
+        let options: URL.BookmarkResolutionOptions = []
         #endif
-        guard let url = try? URL(resolvingBookmarkData: data, options: [],
+        guard let url = try? URL(resolvingBookmarkData: data, options: options,
                                  relativeTo: nil, bookmarkDataIsStale: &stale) else { return nil }
         return (url, stale)
     }

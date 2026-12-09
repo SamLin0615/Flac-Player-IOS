@@ -1,10 +1,10 @@
+#if os(iOS)
 import SwiftUI
 
 struct ContentView: View {
     @EnvironmentObject private var library: MusicLibrary
     @EnvironmentObject private var player: FLACPlayer
     @State private var showingPlayer = false
-    @State private var restoredPlayback = false
 
     var body: some View {
         TabView {
@@ -28,16 +28,6 @@ struct ContentView: View {
                 .presentationDetents([.large])
                 .presentationDragIndicator(.visible)
         }
-        .onAppear {
-            player.onTrackPlayed = { [weak library] song in library?.recordPlay(song) }
-            restorePlaybackIfNeeded()
-        }
-        .onChange(of: library.songs) { _, _ in restorePlaybackIfNeeded() }
-    }
-
-    private func restorePlaybackIfNeeded() {
-        guard !restoredPlayback, !library.songs.isEmpty else { return }
-        restoredPlayback = true
-        player.restoreSession(using: library)
     }
 }
+#endif

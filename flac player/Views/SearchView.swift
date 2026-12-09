@@ -19,7 +19,7 @@ struct SearchView: View {
                     Section("Songs") {
                         ForEach(Array(songs.enumerated()), id: \.offset) { index, song in
                             Button { player.play(songs: songs, startAt: index) } label: { SongRow(song: song) }
-                                .buttonStyle(.plain).songActions(song)
+                                .buttonStyle(.plain).disabled(!song.isAvailable).songActions(song)
                         }
                     }
                 }

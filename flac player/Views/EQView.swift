@@ -52,10 +52,10 @@ struct EQView: View {
                     }
                 }.padding()
             }
-            .navigationTitle("Equalizer").navigationBarTitleDisplayMode(.inline)
+            .navigationTitle("Equalizer").inlineNavigationTitle()
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItem(placement: .cancellationAction) {
                     Button("Reset") { if let flat = presets.builtInPresets.first { player.apply(preset: flat) } }
                 }
             }

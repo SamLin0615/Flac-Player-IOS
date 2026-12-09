@@ -1,5 +1,8 @@
 import SwiftUI
 import UniformTypeIdentifiers
+#if os(macOS)
+import AppKit
+#endif
 
 /// Link folders to play from in place (e.g. On My iPhone › VOX), so music
 /// isn't copied into this app a second time.
@@ -10,25 +13,22 @@ struct MusicFoldersView: View {
     @State private var errorMessage: String?
 
     var body: some View {
-        NavigationView {
+        NavigationStack {
             List {
                 Section {
                     ForEach(library.folders) { folder in
                         row(for: folder)
                     }
                     .onDelete { offsets in
-                        for index in offsets { library.removeFolder(library.folders[index]) }
+                        for index in offsets.reversed() { library.removeFolder(library.folders[index]) }
                     }
                     Button {
-                        showPicker = true
+                        chooseFolder()
                     } label: {
                         Label("Add Folder…", systemImage: "folder.badge.plus")
                     }
                 } footer: {
-                    Text("Songs play straight from these folders and nothing is copied. "
-                         + "On iPhone, tap Add Folder, then Browse › On My iPhone › VOX "
-                         + "(if VOX shows a folder there) and tap Open. "
-                         + "Removing a folder here never deletes its files.")
+                    Text("Songs play straight from these folders and nothing is copied. Removing a folder here never deletes its files.")
                 }
 
                 Section {
@@ -48,13 +48,9 @@ struct MusicFoldersView: View {
                     Button("Done") { dismiss() }
                 }
             }
-            .fileImporter(isPresented: $showPicker, allowedContentTypes: [.folder]) { result in
-                do {
-                    try library.addFolder(pickedURL: try result.get())
-                } catch {
-                    errorMessage = error.localizedDescription
-                }
-            }
+            #if os(iOS)
+            .fileImporter(isPresented: $showPicker, allowedContentTypes: [.folder], onCompletion: linkFolder)
+            #endif
             .alert("Couldn’t link that folder",
                    isPresented: Binding(get: { errorMessage != nil },
                                         set: { if !$0 { errorMessage = nil } })) {
@@ -63,7 +59,23 @@ struct MusicFoldersView: View {
                 Text(errorMessage ?? "")
             }
         }
-        .navigationViewStyle(.stack)
+    }
+
+    private func chooseFolder() {
+        #if os(macOS)
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = false
+        if panel.runModal() == .OK, let url = panel.url { linkFolder(.success(url)) }
+        #else
+        showPicker = true
+        #endif
+    }
+
+    private func linkFolder(_ result: Result<URL, Error>) {
+        do { try library.addFolder(pickedURL: try result.get()) }
+        catch { errorMessage = error.localizedDescription }
     }
 
     @ViewBuilder
@@ -76,7 +88,7 @@ struct MusicFoldersView: View {
                 Text(folder.name)
                 Text(reachable
                      ? "\(library.folderSongCounts[folder.id] ?? 0) songs"
-                     : "Not reachable. Remove it and add it again.")
+                     : "Source unavailable. Reconnect its volume.")
                     .font(.caption)
                     .foregroundColor(.secondary)
             }

@@ -1,14 +1,32 @@
 import SwiftUI
-import UIKit
+import CoreGraphics
+
+extension View {
+    @ViewBuilder func inlineNavigationTitle() -> some View {
+        #if os(iOS)
+        navigationBarTitleDisplayMode(.inline)
+        #else
+        self
+        #endif
+    }
+
+    @ViewBuilder func playerSheetIndicator() -> some View {
+        #if os(iOS)
+        presentationDragIndicator(.visible)
+        #else
+        self
+        #endif
+    }
+}
 
 struct ArtworkView: View {
-    let artwork: UIImage?
+    let artwork: CGImage?
     var size: CGFloat = 56
 
     var body: some View {
         Group {
             if let artwork = artwork {
-                Image(uiImage: artwork).resizable().scaledToFill()
+                Image(decorative: artwork, scale: 1).resizable().scaledToFill()
             } else {
                 Rectangle().fill(.quaternary)
                     .overlay { Image(systemName: "music.note").font(.title).foregroundStyle(.secondary) }
@@ -37,7 +55,8 @@ struct SongRow: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(song.title).font(.body.weight(.medium))
                     .foregroundStyle(isCurrent ? Color.accentColor : Color.primary).lineLimit(1)
-                Text(song.artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                Text(song.isAvailable ? song.artist : "\(song.artist) · Source unavailable")
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer(minLength: 4)
             if isCurrent {
@@ -48,6 +67,7 @@ struct SongRow: View {
             Text(song.durationFormatted).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
         }
         .padding(.vertical, 4).frame(minHeight: 52).contentShape(Rectangle())
+        .opacity(song.isAvailable ? 1 : 0.5)
     }
 }
 
@@ -99,7 +119,9 @@ private struct SongActions: ViewModifier {
         content
             .contextMenu {
                 Button { player.playNext([song]) } label: { Label("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") }
+                    .disabled(!song.isAvailable)
                 Button { player.addToQueue([song]) } label: { Label("Add to Queue", systemImage: "text.badge.plus") }
+                    .disabled(!song.isAvailable)
                 Button { addingToPlaylist = true } label: { Label("Add to Playlist…", systemImage: "music.note.list") }
             }
             .swipeActions(edge: .leading) {

@@ -1,6 +1,6 @@
 import Foundation
 
-struct PlayStats: Codable {
+struct PlayStats: Codable, Equatable {
     var playCount: Int = 0
     var lastPlayed: Date?
 }
