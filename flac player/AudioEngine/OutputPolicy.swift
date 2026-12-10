@@ -20,11 +20,11 @@ enum OutputPolicy {
         return multiples.max() ?? rates.map(\.upperBound).max()
     }
 
-    enum RouteKind: Equatable {
-        case external, builtInHeadphones, builtInSpeakers, manualOnly, airPlay
+    enum RouteKind: Hashable {
+        case external, builtInHeadphones, builtInSpeakers, manualOnly, airPlay, display
     }
 
-    struct RouteDevice: Equatable {
+    struct RouteDevice: Hashable {
         let uid: String
         let id: UInt32
         let kind: RouteKind
@@ -40,11 +40,10 @@ enum OutputPolicy {
     }
 
     enum RouteEvent {
-        case snapshot([RouteDevice], jacks: [String: Bool])
+        case snapshot([RouteDevice], jacks: [String: Bool], deviceIDs: Set<UInt32>? = nil)
         case evaluate
         case pick(String?)
         case exclusiveChanged(Bool)
-        case startFailed(alreadyRetried: Bool)
     }
 
     enum RouteAction: Equatable {
@@ -56,6 +55,8 @@ enum OutputPolicy {
         private(set) var manualUID: String?
         private(set) var target: RouteTarget?
         private(set) var reason = "no physical output"
+        private(set) var topologyGeneration: UInt64 = 0
+        private(set) var deviceIDs: Set<UInt32> = []
         private var devices: [RouteDevice] = []
         private var jacks: [String: Bool] = [:]
         private var connectionOrder: [String: Int] = [:]
@@ -63,7 +64,6 @@ enum OutputPolicy {
         private var sequence = 0
         private var hasSnapshot = false
         private var activeRouteWasLost = false
-        private var recoveringAutomatically = false
 
         init(manualUID: String?) { self.manualUID = manualUID }
 
@@ -71,11 +71,15 @@ enum OutputPolicy {
 
         mutating func receive(_ event: RouteEvent) -> [RouteAction] {
             switch event {
-            case .snapshot(let current, let jackStates):
-                if devices != current || jacks != jackStates { recoveringAutomatically = false }
+            case .snapshot(let current, let jackStates, let allIDs):
+                let ids = allIDs ?? Set(current.map(\.id))
+                if Set(devices) != Set(current) || jacks != jackStates || deviceIDs != ids {
+                    topologyGeneration += 1
+                }
+                deviceIDs = ids
                 let previousJack = jackTarget
                 if hasSnapshot {
-                    let previous = Dictionary(uniqueKeysWithValues: devices.map { ($0.uid, $0.id) })
+                    let previous = Dictionary(uniqueKeysWithValues: devices.filter { $0.kind == .external }.map { ($0.uid, $0.id) })
                     let external = current.filter { $0.kind == .external }
                     let present = Set(external.map(\.uid))
                     connectionOrder = connectionOrder.filter { present.contains($0.key) }
@@ -99,14 +103,9 @@ enum OutputPolicy {
                 return evaluate()
             case .pick(let uid):
                 manualUID = uid
-                recoveringAutomatically = false
                 return evaluate()
             case .exclusiveChanged(let enabled):
                 return evaluate() + [.changeExclusive(enabled)]
-            case .startFailed(let alreadyRetried):
-                guard !alreadyRetried else { return [] }
-                recoveringAutomatically = true
-                return evaluate(force: true)
             }
         }
 
@@ -117,7 +116,8 @@ enum OutputPolicy {
 
         private func jackConnected(for device: RouteDevice) -> Bool {
             if let connected = jacks[device.uid] { return connected }
-            return jacks.values.contains(true) || (jacks.isEmpty && device.kind == .builtInHeadphones)
+            if device.kind == .builtInHeadphones { return true }
+            return jacks.values.contains(true)
         }
 
         private func isEligible(_ device: RouteDevice) -> Bool {
@@ -129,8 +129,8 @@ enum OutputPolicy {
                 devices.filter { $0.kind == .builtInSpeakers && jacks[$0.uid] == true }.max { $0.id < $1.id }
         }
 
-        private mutating func evaluate(force: Bool = false) -> [RouteAction] {
-            let manual = recoveringAutomatically ? nil : devices.first { $0.uid == manualUID && isEligible($0) }
+        private mutating func evaluate() -> [RouteAction] {
+            let manual = devices.first { $0.uid == manualUID && isEligible($0) }
             let external = devices.filter { $0.kind == .external }.max {
                 let left = connectionOrder[$0.uid] ?? 0
                 let right = connectionOrder[$1.uid] ?? 0
@@ -149,13 +149,17 @@ enum OutputPolicy {
                      externalOrder != 0 ? "most recent external connection" :
                      external != nil ? "external output present at launch" :
                      speakers != nil ? "built-in speakers" : "no physical output"
-            if force { reason = "start retry: " + reason }
-            guard next != target || activeRouteWasLost || (force && next != nil) else { return [] }
+            guard next != target || activeRouteWasLost else { return [] }
             let drop = activeRouteWasLost
             target = next
             activeRouteWasLost = false
             return [.bind(next, dropOutput: drop)]
         }
+    }
+
+    static func startRetryDelay(afterAttempt attempt: Int) -> Int? {
+        let delays = [100, 250, 500, 1_000]
+        return delays.indices.contains(attempt) ? delays[attempt] : nil
     }
 }
 

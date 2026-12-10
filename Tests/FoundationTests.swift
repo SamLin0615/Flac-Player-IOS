@@ -360,15 +360,51 @@ final class FoundationTests: XCTestCase {
         XCTAssertTrue(router.receive(.evaluate).isEmpty)
     }
 
-    func testOutputStartFailureRetriesAutomaticThenStops() {
-        let manual = RouteDevice(uid: "manual", id: 25, kind: .manualOnly)
-        var router = OutputPolicy.Router(manualUID: manual.uid)
-        _ = router.receive(.snapshot([speakers, manual], jacks: [:]))
+    func testDisplayIsPickerOnlyAtLaunchAndAfterHeadphoneRemoval() {
+        let display = RouteDevice(uid: "27G15", id: 85, kind: .display)
+        var router = OutputPolicy.Router(manualUID: nil)
+        _ = router.receive(.snapshot([display, speakers], jacks: [:]))
         _ = router.receive(.evaluate)
-        XCTAssertEqual(router.receive(.startFailed(alreadyRetried: false)),
-                       [.bind(.init(device: speakers, jackConnected: false), dropOutput: false)])
-        XCTAssertEqual(router.manualUID, manual.uid)
-        XCTAssertTrue(router.receive(.startFailed(alreadyRetried: true)).isEmpty)
+        XCTAssertEqual(router.target?.device, speakers)
+        _ = router.receive(.snapshot([display, speakers, headphones], jacks: [:]))
+        XCTAssertEqual(router.receive(.evaluate), [.bind(.init(device: headphones, jackConnected: false), dropOutput: false)])
+        _ = router.receive(.snapshot([display, speakers], jacks: [:]))
+        XCTAssertEqual(router.receive(.evaluate), [.bind(.init(device: speakers, jackConnected: false), dropOutput: true)])
+        _ = router.receive(.pick(display.uid))
+        XCTAssertEqual(router.target?.device, display)
+    }
+
+    func testHeadphonePresenceWithoutJackPropertyWinsOverAnEarlierExternal() {
+        let dac = RouteDevice(uid: "DAC", id: 29, kind: .external)
+        var router = OutputPolicy.Router(manualUID: nil)
+        _ = router.receive(.snapshot([speakers], jacks: [:]))
+        _ = router.receive(.snapshot([speakers, dac], jacks: [:]))
+        _ = router.receive(.evaluate)
+        XCTAssertEqual(router.target?.device, dac)
+        _ = router.receive(.snapshot([speakers, dac, headphones], jacks: [:]))
+        XCTAssertEqual(router.receive(.evaluate), [.bind(.init(device: headphones, jackConnected: false), dropOutput: false)])
+    }
+
+    func testTopologyGenerationInvalidatesPendingWorkEvenWhenSelectedRouteDoesNotChange() {
+        let display = RouteDevice(uid: "display", id: 85, kind: .display)
+        var router = OutputPolicy.Router(manualUID: nil)
+        _ = router.receive(.snapshot([speakers], jacks: [:], deviceIDs: [speakers.id, 90]))
+        _ = router.receive(.evaluate)
+        let captured = router.topologyGeneration
+        _ = router.receive(.snapshot([speakers], jacks: [:], deviceIDs: [speakers.id, 90]))
+        XCTAssertEqual(router.topologyGeneration, captured)
+        _ = router.receive(.snapshot([speakers], jacks: [:], deviceIDs: [speakers.id, 91]))
+        XCTAssertNotEqual(router.topologyGeneration, captured)
+        let afterReplacement = router.topologyGeneration
+        _ = router.receive(.snapshot([speakers, display], jacks: [:]))
+        XCTAssertNotEqual(router.topologyGeneration, afterReplacement)
+        XCTAssertTrue(router.receive(.evaluate).isEmpty)
+        XCTAssertEqual(router.target?.device, speakers)
+    }
+
+    func testStartFailureBackoffAllowsFourRetriesThenStops() {
+        XCTAssertEqual((0...4).map { OutputPolicy.startRetryDelay(afterAttempt: $0) }, [100, 250, 500, 1_000, nil])
+        XCTAssertNil(OutputPolicy.startRetryDelay(afterAttempt: -1))
     }
 
     func testOutputMuteJournalRecoversOutstandingControlsEvenFromLegacyCleanExit() throws {

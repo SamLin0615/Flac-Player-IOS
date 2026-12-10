@@ -277,6 +277,7 @@ final class FLACPlayer: ObservableObject {
         observe(NSApplication.willResignActiveNotification) { $0.persistSession() }
         observe(NSApplication.didBecomeActiveNotification) { $0.volumeKeys.refresh() }
         output.isPlaybackRequested = { [weak self] in self?.wantsPlayback == true }
+        output.isPreparingPlayback = { [weak self] in self?.operation != nil }
         output.onRouteLost = { [weak self] in
             guard let self else { return }
             self.context?.routeSilent.store(true, ordering: .releasing)
@@ -456,15 +457,18 @@ final class FLACPlayer: ObservableObject {
         cancelOperation()
         wantsPlayback = true
         let token = operationToken
+        let generation = output.generation
         operation = Task { [weak self] in
             guard let self, self.operationToken == token else { return }
             defer { if self.operationToken == token { self.operation = nil } }
             do {
+                try await self.output.waitUntilReady(generation: generation)
                 try await self.output.activate(for: song.sampleRate)
                 guard self.operationToken == token, !Task.isCancelled else { return }
+                try self.output.requireCurrentGeneration(generation)
                 try self.startOutput(unit)
             } catch {
-                guard self.operationToken == token, !Task.isCancelled else { return }
+                guard self.operationToken == token, !Task.isCancelled, !(error is CancellationError) else { return }
                 self.failPlayback(error)
             }
         }
@@ -494,7 +498,7 @@ final class FLACPlayer: ObservableObject {
         context?.outputRunning.store(false, ordering: .releasing)
     }
 
-    private func startOutput(_ unit: AudioComponentInstance, declick: Bool = true, isOutputRetry: Bool = false) throws {
+    private func startOutput(_ unit: AudioComponentInstance, declick: Bool = true, startAttempt: Int = 0) throws {
         if context?.transport.ended == true { seek(to: 0) }
         #if os(macOS)
         if declick, let context { context.declick.request(up: true, frames: declickFrames(context)) }
@@ -504,11 +508,12 @@ final class FLACPlayer: ObservableObject {
         if status != noErr {
             let name = output.device?.name ?? "Unknown"
             let uid = output.device?.uid ?? "Unknown"
-            logger.error("AudioOutputUnitStart failed for \(name, privacy: .public) (UID \(uid, privacy: .public)), OSStatus \(status, privacy: .public)")
+            let id = output.device?.id ?? 0
+            logger.error("AudioOutputUnitStart failed for \(name, privacy: .public) (UID \(uid, privacy: .public), ID \(id), attempt \(startAttempt + 1)), OSStatus \(status, privacy: .public)")
             if let index = currentIndex, queue.indices.contains(index), isAvailable(queue[index]),
-               output.rebindAfterFailedStart(alreadyRetried: isOutputRetry) {
+               OutputPolicy.startRetryDelay(afterAttempt: startAttempt) != nil {
                 prepare(index: index, position: currentTime, autoplay: true, continuingPlay: true,
-                        declick: declick, isOutputRetry: true)
+                        declick: true, startAttempt: startAttempt + 1)
                 return
             }
         }
@@ -656,7 +661,7 @@ final class FLACPlayer: ObservableObject {
     }
 
     private func prepare(index: Int, position: TimeInterval = 0, autoplay: Bool, continuingPlay: Bool = false,
-                         declick: Bool = true, isOutputRetry: Bool = false, forceOutputRebuild: Bool = false) {
+                         declick: Bool = true, startAttempt: Int = 0, forceOutputRebuild: Bool = false) {
         requireMain()
         guard queue.indices.contains(index), isAvailable(queue[index]) else { return }
         cancelOperation()
@@ -670,10 +675,11 @@ final class FLACPlayer: ObservableObject {
         }
         let song = resolveSong?(queue[index].id) ?? queue[index]
         #if os(macOS)
-        let keepOutput = !forceOutputRebuild && !isOutputRetry && audioUnit != nil && unitDeviceID == output.device?.id &&
+        let keepOutput = !forceOutputRebuild && startAttempt == 0 && audioUnit != nil && unitDeviceID == output.device?.id &&
             context?.sampleRate == song.sampleRate && context?.channels == song.channels &&
             currentSong?.bitDepth == song.bitDepth && context?.renderRate == output.actualRate
         tearDown(keepOutput: keepOutput)
+        if startAttempt > 0 { output.deactivate() }
         if !autoplay { output.pause() }
         #else
         tearDown()
@@ -690,12 +696,19 @@ final class FLACPlayer: ObservableObject {
         persistSession()
         publishSignalPath()
         let token = operationToken
+        #if os(macOS)
+        let generation = output.generation
+        #endif
         operation = Task { [weak self] in
             guard let self, self.operationToken == token else { return }
             defer { if self.operationToken == token { self.operation = nil } }
             do {
                 guard song.sampleRate.isFinite, song.sampleRate > 0 else { throw PlaybackFailure("This track has an invalid sample rate.") }
                 #if os(macOS)
+                if let delay = OutputPolicy.startRetryDelay(afterAttempt: startAttempt - 1) {
+                    try await Task.sleep(for: .milliseconds(delay))
+                }
+                try await self.output.waitUntilReady(generation: generation)
                 if self.audioUnit == nil {
                     self.audioUnit = try self.output.makeUnit()
                     self.unitDeviceID = self.output.device?.id
@@ -703,13 +716,18 @@ final class FLACPlayer: ObservableObject {
                 #endif
                 try await self.output.configure(for: song.sampleRate, bitDepth: song.bitDepth, activate: autoplay)
                 guard self.operationToken == token, !Task.isCancelled else { return }
+                #if os(macOS)
+                try self.output.requireCurrentGeneration(generation)
+                #endif
                 try self.prepareAudio(for: song, playedSeconds: playedSeconds)
                 #if os(macOS)
+                try self.output.requireCurrentGeneration(generation)
                 if autoplay { try await self.output.activate(for: song.sampleRate) }
                 guard self.operationToken == token, !Task.isCancelled else { return }
+                try self.output.requireCurrentGeneration(generation)
                 #endif
                 if autoplay, let unit = self.audioUnit {
-                    try self.startOutput(unit, declick: declick, isOutputRetry: isOutputRetry)
+                    try self.startOutput(unit, declick: declick, startAttempt: startAttempt)
                 }
                 guard self.operationToken == token else { return }
                 self.persistSession()
@@ -809,6 +827,9 @@ final class FLACPlayer: ObservableObject {
         renderBinding.context = nil
         if !keepOutput {
             unitRenderRate = nil
+            #if os(macOS)
+            unitDeviceID = nil
+            #endif
             if let unit = audioUnit {
                 AudioUnitUninitialize(unit); AudioComponentInstanceDispose(unit); audioUnit = nil
             }
