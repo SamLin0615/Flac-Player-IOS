@@ -85,7 +85,7 @@ final class EQPresetManager: ObservableObject {
     }
 
     @discardableResult
-    func savePreset(name: String, from player: FLACPlayer) -> EQPreset {
+    @MainActor func savePreset(name: String, from player: FLACPlayer) -> EQPreset {
         precondition(Thread.isMainThread)
         let preset = EQPreset(name: name, preampGainDB: player.preampGainDB,
                               frequencies: player.eqFrequencies, gains: player.eqGains, qs: player.eqQs)
@@ -94,7 +94,7 @@ final class EQPresetManager: ObservableObject {
         return preset
     }
 
-    func updatePreset(_ preset: EQPreset, from player: FLACPlayer) {
+    @MainActor func updatePreset(_ preset: EQPreset, from player: FLACPlayer) {
         precondition(Thread.isMainThread)
         guard !preset.isBuiltIn, let index = userPresets.firstIndex(where: { $0.id == preset.id }) else { return }
         userPresets[index] = EQPreset(id: preset.id, name: userPresets[index].name, preampGainDB: player.preampGainDB,

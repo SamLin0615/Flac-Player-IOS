@@ -5,6 +5,7 @@ import AppKit
 import UIKit
 #endif
 
+@MainActor
 final class NowPlayingManager {
     static let shared = NowPlayingManager()
     private let infoCenter = MPNowPlayingInfoCenter.default()
@@ -35,6 +36,9 @@ final class NowPlayingManager {
             info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: size) { _ in image }
         }
         infoCenter.nowPlayingInfo = info
+        #if os(macOS)
+        infoCenter.playbackState = isPlaying ? .playing : .paused
+        #endif
     }
 
     func update(elapsed: TimeInterval, isPlaying: Bool) {
@@ -42,6 +46,9 @@ final class NowPlayingManager {
         info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsed
         info[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? 1.0 : 0.0
         infoCenter.nowPlayingInfo = info
+        #if os(macOS)
+        infoCenter.playbackState = isPlaying ? .playing : .paused
+        #endif
     }
 
     func updateQueue(index: Int, count: Int) {
@@ -53,6 +60,9 @@ final class NowPlayingManager {
     
     func clear() {
         infoCenter.nowPlayingInfo = nil
+        #if os(macOS)
+        infoCenter.playbackState = .stopped
+        #endif
     }
 
     private func configureRemoteCommands() {

@@ -17,6 +17,9 @@ struct MiniPlayerView: View {
                             }.frame(maxWidth: .infinity, alignment: .leading)
                         }.contentShape(Rectangle())
                     }.buttonStyle(.plain).accessibilityLabel("Open player: \(song.title), \(song.artist)")
+                    #if os(macOS)
+                    if let path = player.signalPath { SignalPathBadge(path: path).frame(maxWidth: 260) }
+                    #endif
                     Button { player.togglePlayPause() } label: {
                         Image(systemName: player.isPlaying ? "pause.fill" : "play.fill").font(.title3).frame(width: 44, height: 44)
                     }.accessibilityLabel(player.isPlaying ? "Pause" : "Play")

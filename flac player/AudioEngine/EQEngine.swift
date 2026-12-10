@@ -23,6 +23,7 @@ final class EQEngine {
     var selectedPresetID: UUID? { didSet { requireMain(); persist() } }
 
     private let maxChannels = 2
+    private let defaults: UserDefaults
     private struct Settings {
         var gain: Float = 1
         var bypass = false
@@ -50,12 +51,13 @@ final class EQEngine {
         let presetID: UUID?
     }
 
-    init() {
+    init(defaults: UserDefaults = .standard) {
         precondition(Thread.isMainThread)
+        self.defaults = defaults
         coefficients.initialize(repeating: BiquadCoefficients(), count: 30)
         settings.initialize(repeating: Settings(), count: 3)
         histories.initialize(repeating: History(), count: 20)
-        if let data = UserDefaults.standard.data(forKey: "EQState.v1"),
+        if let data = defaults.data(forKey: "EQState.v1"),
            let saved = try? JSONDecoder().decode(SavedState.self, from: data),
            Self.valid(frequencies: saved.frequencies, gains: saved.gains, qs: saved.qs), saved.preamp.isFinite {
             bandFreqs = saved.frequencies; bandGains = saved.gains; bandQs = saved.qs
@@ -79,7 +81,7 @@ final class EQEngine {
     private func persist() {
         let state = SavedState(frequencies: bandFreqs, gains: bandGains, qs: bandQs, preamp: preampGainDB,
                                autoPreamp: autoPreamp, bypass: bypassed, presetID: selectedPresetID)
-        if let data = try? JSONEncoder().encode(state) { UserDefaults.standard.set(data, forKey: "EQState.v1") }
+        if let data = try? JSONEncoder().encode(state) { defaults.set(data, forKey: "EQState.v1") }
     }
     private func publish() {
         let coefficients = (0..<bandCount).map {

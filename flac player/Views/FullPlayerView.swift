@@ -33,6 +33,7 @@ struct FullPlayerView: View {
                                 if player.replayGainMode != .off && (song.replayGainTrackDB != nil || song.replayGainAlbumDB != nil) { Text("RG").bold().accessibilityLabel("ReplayGain active") }
                                 if !player.isEQBypassed { Text("EQ").bold().accessibilityLabel("Equalizer enabled") }
                             }.font(.caption).padding(.horizontal, 12).padding(.vertical, 6).background(.quaternary, in: Capsule())
+                            if let path = player.signalPath { SignalPathBadge(path: path) }
                         }
                         VStack(spacing: 8) {
                             WaveformScrubber(duration: song.duration, amplitudes: player.currentAmplitude, currentTime: $seekTime, seeking: $seeking) { player.seek(to: $0) }

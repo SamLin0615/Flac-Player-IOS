@@ -1,0 +1,419 @@
+#if os(macOS)
+import AudioToolbox
+import CoreAudio
+import Darwin
+import Foundation
+import os
+
+struct MacOutputDevice: Identifiable, Equatable, Sendable {
+    let id: AudioDeviceID
+    let uid: String
+    let name: String
+    let physical: Bool
+    let wireless: Bool
+    let airPlay: Bool
+}
+
+@MainActor
+final class MacOutputBackend: OutputBackend {
+    private(set) var devices: [MacOutputDevice] = []
+    private(set) var device: MacOutputDevice?
+    private(set) var manualUID = UserDefaults.standard.string(forKey: "MacOutputDeviceUID")
+    private(set) var exclusive = false
+    private(set) var exclusiveEnabled = UserDefaults.standard.object(forKey: "MacExclusiveOutput") as? Bool ?? true
+    private(set) var releaseWhenPaused = UserDefaults.standard.object(forKey: "MacReleasePausedDevice") as? Bool ?? true
+    var onChange: ((Bool, Bool, Bool) -> Void)?
+    var isPlaybackRequested: (() -> Bool)?
+    private var hoggedDevice: AudioDeviceID?
+    private var systemListeners: [HALListener] = []
+    private var deviceListeners: [HALListener] = []
+    private var jackConnected: Bool?
+    private var refreshTask: Task<Void, Never>?
+    private let configurationQueue = DispatchQueue(label: "flac.hal.configure", qos: .userInitiated)
+
+    func startMonitoring() {
+        guard systemListeners.isEmpty else { return }
+        for selector in [kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyDevices] {
+            if let listener = HALListener(id: HAL.system, address: HAL.address(selector), changed: { [weak self] in
+                self?.scheduleRefresh()
+            }) { systemListeners.append(listener) }
+        }
+        refreshDevices()
+    }
+
+    func stopMonitoring() {
+        refreshTask?.cancel()
+        refreshTask = nil
+        deviceListeners.removeAll()
+        systemListeners.removeAll()
+        releaseHog()
+    }
+
+    func select(_ uid: String?) {
+        manualUID = uid
+        UserDefaults.standard.set(uid, forKey: "MacOutputDeviceUID")
+        refreshDevices()
+    }
+
+    func setExclusiveEnabled(_ enabled: Bool) {
+        exclusiveEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: "MacExclusiveOutput")
+        if !enabled { releaseHog() }
+    }
+
+    func setReleaseWhenPaused(_ release: Bool) {
+        releaseWhenPaused = release
+        UserDefaults.standard.set(release, forKey: "MacReleasePausedDevice")
+    }
+
+    private func scheduleRefresh() {
+        refreshTask?.cancel()
+        refreshTask = Task { [weak self] in
+            // The default and device-alive events may be published in either order.
+            try? await Task.sleep(for: .milliseconds(100))
+            if !Task.isCancelled { self?.refreshDevices() }
+        }
+    }
+
+    private func refreshDevices() {
+        let previous = device
+        devices = HAL.outputDevices()
+        let currentDefault = HAL.get(HAL.system, HAL.address(kAudioHardwarePropertyDefaultOutputDevice), initial: AudioDeviceID(kAudioObjectUnknown))
+        let defaultUID = devices.first { $0.id == currentDefault }?.uid
+        let boundAlive = previous.map { bound in
+            devices.contains { $0.id == bound.id } && HAL.isAlive(bound.id)
+        } ?? true
+        let jackRemoved = jackConnected == true && previous.flatMap { HAL.jackConnected($0.id) } == false
+        let decision = OutputPolicy.deviceChange(manualUID: manualUID, defaultUID: defaultUID,
+                                                 available: Set(devices.map(\.uid)), boundUID: previous?.uid,
+                                                 boundIsAlive: boundAlive, wasPlaying: isPlaybackRequested?() == true)
+        if decision.selectedUID != manualUID {
+            manualUID = decision.selectedUID
+            UserDefaults.standard.set(manualUID, forKey: "MacOutputDeviceUID")
+        }
+        device = devices.first { $0.uid == decision.targetUID }
+        let changed = previous?.id != device?.id
+        jackConnected = device.flatMap { HAL.jackConnected($0.id) }
+        if changed {
+            watchDevice()
+        }
+        onChange?(changed, decision.shouldPause || jackRemoved, decision.shouldResume && !jackRemoved)
+    }
+
+    private func watchDevice() {
+        deviceListeners.removeAll()
+        guard let device else { return }
+        if let listener = HALListener(id: device.id, address: HAL.address(kAudioDevicePropertyDeviceIsAlive), changed: { [weak self] in
+            self?.refreshDevices()
+        }) { deviceListeners.append(listener) }
+        let jack = HAL.address(kAudioDevicePropertyJackIsConnected, scope: kAudioDevicePropertyScopeOutput)
+        if HAL.has(device.id, jack), let listener = HALListener(id: device.id, address: jack, changed: { [weak self] in self?.refreshDevices() }) {
+            deviceListeners.append(listener)
+        }
+        let volume = HAL.volumeAddresses(device.id)
+        let mute = ([kAudioObjectPropertyElementMain] + volume.map(\.mElement)).map {
+            HAL.address(kAudioDevicePropertyMute, scope: kAudioDevicePropertyScopeOutput, element: $0)
+        }.filter { HAL.has(device.id, $0) }
+        let addresses = [HAL.address(kAudioDevicePropertyNominalSampleRate)] + volume + mute
+        for address in addresses {
+            if let listener = HALListener(id: device.id, address: address, changed: { [weak self] in self?.onChange?(false, false, false) }) {
+                deviceListeners.append(listener)
+            }
+        }
+    }
+
+    func configure(for sampleRate: Double, bitDepth: Int, activate: Bool) async throws {
+        guard let device else { throw PlaybackFailure("No Mac audio output is available.") }
+        let id = device.id
+        if activate { try await self.activate(for: sampleRate) }
+        try Task.checkCancellation()
+        await withCheckedContinuation { continuation in
+            configurationQueue.async {
+                HAL.configureRate(id, source: sampleRate)
+                HAL.selectPhysicalFormat(id, bitDepth: bitDepth)
+                continuation.resume()
+            }
+        }
+        try Task.checkCancellation()
+        guard self.device?.id == id else { throw PlaybackFailure("The Mac audio output changed during setup.") }
+    }
+
+    func activate(for sampleRate: Double) async throws {
+        try Task.checkCancellation()
+        guard let device, HAL.isAlive(device.id) else { throw PlaybackFailure("The selected Mac audio output is disconnected.") }
+        guard exclusiveEnabled, device.physical else { releaseHog(); return }
+        let address = HAL.address(kAudioDevicePropertyHogMode)
+        let pid = getpid()
+        if HAL.get(device.id, address, initial: pid_t(-1)) == -1 {
+            HAL.log(HAL.set(device.id, address, value: pid), "Could not take exclusive audio output")
+        }
+        exclusive = HAL.get(device.id, address, initial: pid_t(-1)) == pid
+        hoggedDevice = exclusive ? device.id : nil
+    }
+
+    func pause() {
+        if releaseWhenPaused { releaseHog() }
+    }
+
+    func deactivate() { releaseHog() }
+
+    private func releaseHog() {
+        if let id = hoggedDevice {
+            let address = HAL.address(kAudioDevicePropertyHogMode)
+            if HAL.get(id, address, initial: pid_t(-1)) == getpid() {
+                let status = HAL.set(id, address, value: pid_t(-1))
+                HAL.log(status, "Could not release exclusive audio output")
+                if HAL.get(id, address, initial: pid_t(-1)) == getpid() { return }
+            }
+        }
+        hoggedDevice = nil
+        exclusive = false
+    }
+
+    var actualRate: Double? {
+        guard let device else { return nil }
+        return HAL.nominalRate(device.id)
+    }
+
+    var physicalBitDepth: Int? {
+        guard let device else { return nil }
+        return HAL.physicalBitDepth(device.id)
+    }
+
+    var hardwareVolume: Double? {
+        guard let device else { return nil }
+        let levels = HAL.volumeAddresses(device.id).compactMap { HAL.get(device.id, $0, initial: Float32(0)) }
+        guard !levels.isEmpty else { return nil }
+        return Double(levels.reduce(0, +)) / Double(levels.count)
+    }
+
+    var volumeIsAltered: Bool {
+        guard let device else { return false }
+        let levels = HAL.volumeAddresses(device.id)
+        return levels.contains { (HAL.get(device.id, $0, initial: Float32(1)) ?? 1) != 1 } ||
+            ([kAudioObjectPropertyElementMain] + levels.map(\.mElement)).contains {
+                HAL.get(device.id, HAL.address(kAudioDevicePropertyMute, scope: kAudioDevicePropertyScopeOutput, element: $0),
+                        initial: UInt32(0)) == 1
+            }
+    }
+
+    func setHardwareVolume(_ volume: Double) {
+        guard let device else { return }
+        for address in HAL.volumeAddresses(device.id) {
+            HAL.log(HAL.set(device.id, address, value: Float32(min(1, max(0, volume)))), "Could not set hardware volume")
+        }
+        onChange?(false, false, false)
+    }
+
+    func makeUnit() throws -> AudioComponentInstance {
+        guard let device else { throw PlaybackFailure("No Mac audio output is available.") }
+        var id = device.id
+        let unit = try makeOutputUnit(subtype: kAudioUnitSubType_HALOutput)
+        var disabled: UInt32 = 0
+        do {
+            try PlaybackFailure.check(AudioUnitSetProperty(unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Input, 1,
+                                                          &disabled, UInt32(MemoryLayout<UInt32>.size)),
+                                      "Could not configure the Mac audio output.")
+            try PlaybackFailure.check(AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
+                                                          &id, UInt32(MemoryLayout<AudioDeviceID>.size)),
+                                      "Could not connect to the selected Mac audio output.")
+        } catch {
+            AudioComponentInstanceDispose(unit)
+            throw error
+        }
+        return unit
+    }
+
+    func renderRate(for fileRate: Double, unit: AudioComponentInstance) throws -> Double {
+        var format = AudioStreamBasicDescription()
+        var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        try PlaybackFailure.check(AudioUnitGetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 0, &format, &size),
+                                  "Could not read the audio output format.")
+        guard format.mSampleRate.isFinite, format.mSampleRate > 0 else {
+            throw PlaybackFailure("The audio output reported an invalid sample rate.")
+        }
+        return format.mSampleRate
+    }
+}
+
+@MainActor
+private final class HALListener {
+    let id: AudioObjectID
+    var address: AudioObjectPropertyAddress
+    let block: AudioObjectPropertyListenerBlock
+
+    init?(id: AudioObjectID, address: AudioObjectPropertyAddress, changed: @escaping @MainActor () -> Void) {
+        self.id = id
+        self.address = address
+        block = { _, _ in
+            DispatchQueue.main.async { changed() }
+        }
+        let status = AudioObjectAddPropertyListenerBlock(id, &self.address, .main, block)
+        guard status == noErr else {
+            HAL.log(status, "Could not monitor a Core Audio property")
+            return nil
+        }
+    }
+
+    isolated deinit { AudioObjectRemovePropertyListenerBlock(id, &address, .main, block) }
+}
+
+private enum HAL {
+    static let system = AudioObjectID(kAudioObjectSystemObject)
+
+    static func address(_ selector: AudioObjectPropertySelector,
+                        scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,
+                        element: AudioObjectPropertyElement = kAudioObjectPropertyElementMain) -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: element)
+    }
+
+    static func get<T>(_ id: AudioObjectID, _ address: AudioObjectPropertyAddress, initial: T) -> T? {
+        var address = address
+        var value = initial
+        var size = UInt32(MemoryLayout<T>.size)
+        let status = withUnsafeMutablePointer(to: &value) { AudioObjectGetPropertyData(id, &address, 0, nil, &size, $0) }
+        return status == noErr ? value : nil
+    }
+
+    static func set<T>(_ id: AudioObjectID, _ address: AudioObjectPropertyAddress, value: T) -> OSStatus {
+        var address = address
+        var value = value
+        return withUnsafePointer(to: &value) { AudioObjectSetPropertyData(id, &address, 0, nil, UInt32(MemoryLayout<T>.size), $0) }
+    }
+
+    static func has(_ id: AudioObjectID, _ address: AudioObjectPropertyAddress) -> Bool {
+        var address = address
+        return AudioObjectHasProperty(id, &address)
+    }
+
+    static func jackConnected(_ id: AudioDeviceID) -> Bool? {
+        get(id, address(kAudioDevicePropertyJackIsConnected, scope: kAudioDevicePropertyScopeOutput), initial: UInt32(0)).map { $0 != 0 }
+    }
+
+    static func array<T>(_ id: AudioObjectID, _ address: AudioObjectPropertyAddress, initial: T) -> [T] {
+        var address = address
+        var size: UInt32 = 0
+        let stride = MemoryLayout<T>.stride
+        guard AudioObjectGetPropertyDataSize(id, &address, 0, nil, &size) == noErr, Int(size) >= stride else { return [] }
+        var values = [T](repeating: initial, count: Int(size) / stride)
+        let status = values.withUnsafeMutableBufferPointer { data in
+            AudioObjectGetPropertyData(id, &address, 0, nil, &size, data.baseAddress!)
+        }
+        return status == noErr ? Array(values.prefix(Int(size) / stride)) : []
+    }
+
+    static func log(_ status: OSStatus, _ operation: String) {
+        guard status != noErr else { return }
+        Logger(subsystem: "sam.flac-player", category: "CoreAudio")
+            .warning("\(operation, privacy: .public): \(NSOSStatusErrorDomain, privacy: .public) code \(status, privacy: .public)")
+    }
+
+    static func isAlive(_ id: AudioDeviceID) -> Bool {
+        get(id, address(kAudioDevicePropertyDeviceIsAlive), initial: UInt32(0)) == 1
+    }
+
+    static func nominalRate(_ id: AudioDeviceID) -> Double? {
+        guard let rate = get(id, address(kAudioDevicePropertyNominalSampleRate), initial: 0.0), rate.isFinite, rate > 0 else { return nil }
+        return rate
+    }
+
+    static func outputDevices() -> [MacOutputDevice] {
+        array(system, address(kAudioHardwarePropertyDevices), initial: AudioDeviceID(kAudioObjectUnknown)).compactMap { id in
+            guard isAlive(id), !outputStreams(id).isEmpty,
+                  let uid = string(id, kAudioDevicePropertyDeviceUID),
+                  let name = string(id, kAudioObjectPropertyName) else { return nil }
+            let transport = get(id, address(kAudioDevicePropertyTransportType), initial: UInt32(0)) ?? 0
+            let physical = transport != 0 && transport != kAudioDeviceTransportTypeVirtual && transport != kAudioDeviceTransportTypeAggregate
+            return MacOutputDevice(id: id, uid: uid, name: name,
+                                   physical: physical, wireless: transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE,
+                                   airPlay: transport == kAudioDeviceTransportTypeAirPlay)
+        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    private static func string(_ id: AudioObjectID, _ selector: AudioObjectPropertySelector) -> String? {
+        guard let result = get(id, address(selector), initial: nil as Unmanaged<CFString>?), let value = result else { return nil }
+        return value.takeRetainedValue() as String
+    }
+
+    static func configureRate(_ id: AudioDeviceID, source: Double) {
+        let available = array(id, address(kAudioDevicePropertyAvailableNominalSampleRates), initial: AudioValueRange()).compactMap { range in
+            range.mMinimum <= range.mMaximum ? range.mMinimum...range.mMaximum : nil
+        }
+        guard let target = OutputPolicy.sampleRate(for: source, supported: available), nominalRate(id) != target else { return }
+        var property = address(kAudioDevicePropertyNominalSampleRate)
+        let ready = DispatchSemaphore(value: 0)
+        let queue = DispatchQueue(label: "flac.hal.rate-listener")
+        let listener: AudioObjectPropertyListenerBlock = { _, _ in
+            if nominalRate(id) == target { ready.signal() }
+        }
+        let status = AudioObjectAddPropertyListenerBlock(id, &property, queue, listener)
+        log(status, "Could not listen for the hardware rate change")
+        guard status == noErr else { return }
+        defer { AudioObjectRemovePropertyListenerBlock(id, &property, queue, listener) }
+        // Another process may have switched the device since the first read.
+        guard nominalRate(id) != target else { return }
+        let setStatus = set(id, property, value: target)
+        log(setStatus, "Could not set the hardware sample rate")
+        if setStatus == noErr, ready.wait(timeout: .now() + .seconds(1)) == .timedOut, nominalRate(id) != target {
+            Logger(subsystem: "sam.flac-player", category: "CoreAudio").warning("Hardware sample rate did not settle at \(target, privacy: .public) Hz")
+        }
+    }
+
+    private static func outputStreams(_ id: AudioDeviceID) -> [AudioStreamID] {
+        array(id, address(kAudioDevicePropertyStreams, scope: kAudioDevicePropertyScopeOutput), initial: AudioStreamID(0))
+    }
+
+    static func selectPhysicalFormat(_ id: AudioDeviceID, bitDepth: Int) {
+        guard let rate = nominalRate(id) else { return }
+        let property = address(kAudioStreamPropertyPhysicalFormat)
+        for stream in outputStreams(id) {
+            guard let current = get(stream, property, initial: AudioStreamBasicDescription()),
+                  current.mBitsPerChannel != bitDepth || current.mFormatID != kAudioFormatLinearPCM else { continue }
+            let formats = array(stream, address(kAudioStreamPropertyAvailablePhysicalFormats), initial: AudioStreamRangedDescription())
+            let match = formats.first {
+                let format = $0.mFormat
+                return format.mFormatID == kAudioFormatLinearPCM && format.mBitsPerChannel == bitDepth &&
+                    format.mChannelsPerFrame == current.mChannelsPerFrame &&
+                    $0.mSampleRateRange.mMinimum <= rate && rate <= $0.mSampleRateRange.mMaximum
+            }
+            if var format = match?.mFormat {
+                format.mSampleRate = rate
+                log(set(stream, property, value: format), "Could not select the matching physical format")
+            }
+        }
+    }
+
+    static func physicalBitDepth(_ id: AudioDeviceID) -> Int? {
+        let streams = outputStreams(id)
+        let depths = streams.compactMap { stream -> Int? in
+            guard let format = get(stream, address(kAudioStreamPropertyPhysicalFormat), initial: AudioStreamBasicDescription()),
+                  format.mFormatID == kAudioFormatLinearPCM, format.mBitsPerChannel > 0 else { return nil }
+            if format.mFormatFlags & kAudioFormatFlagIsFloat != 0 {
+                if format.mBitsPerChannel == 32 { return 24 }
+                if format.mBitsPerChannel == 64 { return 53 }
+                return nil
+            }
+            return Int(format.mBitsPerChannel)
+        }
+        return depths.count == streams.count ? depths.min() : nil
+    }
+
+    static func volumeAddresses(_ id: AudioDeviceID) -> [AudioObjectPropertyAddress] {
+        func volume(_ element: AudioObjectPropertyElement) -> AudioObjectPropertyAddress? {
+            var property = address(kAudioDevicePropertyVolumeScalar, scope: kAudioDevicePropertyScopeOutput, element: element)
+            var settable = DarwinBoolean(false)
+            return AudioObjectIsPropertySettable(id, &property, &settable) == noErr && settable.boolValue ? property : nil
+        }
+        if let master = volume(kAudioObjectPropertyElementMain) { return [master] }
+        var configuration = address(kAudioDevicePropertyStreamConfiguration, scope: kAudioDevicePropertyScopeOutput)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(id, &configuration, 0, nil, &size) == noErr, size > 0 else { return [] }
+        let storage = UnsafeMutableRawPointer.allocate(byteCount: Int(size), alignment: MemoryLayout<AudioBufferList>.alignment)
+        defer { storage.deallocate() }
+        guard AudioObjectGetPropertyData(id, &configuration, 0, nil, &size, storage) == noErr else { return [] }
+        let list = UnsafeMutableAudioBufferListPointer(storage.assumingMemoryBound(to: AudioBufferList.self))
+        let count = list.reduce(0) { $0 + $1.mNumberChannels }
+        return (0..<count).compactMap { volume($0 + 1) }
+    }
+}
+#endif

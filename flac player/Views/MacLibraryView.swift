@@ -15,7 +15,10 @@ struct MacLibraryView: View {
                 .tabItem { Label("Search", systemImage: "magnifyingglass") }
         }
         .safeAreaInset(edge: .bottom) {
-            if player.currentSong != nil { MiniPlayerView { showingPlayer = true } }
+            VStack(spacing: 0) {
+                MacOutputControls()
+                if player.currentSong != nil { MiniPlayerView { showingPlayer = true } }
+            }
         }
         .sheet(isPresented: $showingPlayer) { FullPlayerView() }
         .frame(minWidth: 620, minHeight: 480)

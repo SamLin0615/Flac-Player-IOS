@@ -200,6 +200,72 @@ final class FoundationTests: XCTestCase {
         XCTAssertEqual(QueueSelection.previousIndex(before: 1, count: 5, wraps: false, isAvailable: available.contains), 1)
     }
 
+    func testOutputRatePolicyPrefersExactThenHighestMultipleThenHighestRate() {
+        let rates: [ClosedRange<Double>] = [44_100...44_100, 48_000...48_000, 96_000...96_000, 176_400...176_400, 192_000...192_000]
+        XCTAssertEqual(OutputPolicy.sampleRate(for: 44_100, supported: rates), 44_100)
+        XCTAssertEqual(OutputPolicy.sampleRate(for: 88_200, supported: rates), 176_400)
+        XCTAssertEqual(OutputPolicy.sampleRate(for: 24_000, supported: [90_000...100_000, 110_000...115_000]), 96_000)
+        XCTAssertEqual(OutputPolicy.sampleRate(for: 96_000, supported: [90_000...100_000, 192_000...192_000]), 96_000)
+        XCTAssertEqual(OutputPolicy.sampleRate(for: 32_000, supported: [44_100...44_100, 48_000...48_000]), 48_000)
+        XCTAssertNil(OutputPolicy.sampleRate(for: 44_100, supported: []))
+    }
+
+    func testOutputDevicePolicyFollowsDefaultOnlyWhenNotOverriddenAndRemovalWins() {
+        func route(_ manual: String?, defaultUID: String?, available: Set<String> = ["A", "B"], alive: Bool = true,
+                   playing: Bool = true) -> OutputPolicy.DeviceDecision {
+            OutputPolicy.deviceChange(manualUID: manual, defaultUID: defaultUID, available: available,
+                                      boundUID: "A", boundIsAlive: alive, wasPlaying: playing)
+        }
+        XCTAssertEqual(route(nil, defaultUID: "B"), .init(selectedUID: nil, targetUID: "B", shouldPause: false, shouldResume: true))
+        XCTAssertEqual(route(nil, defaultUID: "B", playing: false), .init(selectedUID: nil, targetUID: "B", shouldPause: false, shouldResume: false))
+        XCTAssertEqual(route("A", defaultUID: "B"), .init(selectedUID: "A", targetUID: "A", shouldPause: false, shouldResume: false))
+        XCTAssertEqual(route("A", defaultUID: "B", available: ["B"], alive: false),
+                       .init(selectedUID: nil, targetUID: "B", shouldPause: true, shouldResume: false))
+        XCTAssertEqual(route(nil, defaultUID: "B", available: ["B"], alive: false),
+                       .init(selectedUID: nil, targetUID: "B", shouldPause: true, shouldResume: false))
+    }
+
+    func testUnityRenderingIsBitExactFor16And24BitPCMWithFlatOrBypassedEQ() throws {
+        let frames = 512
+        let suite = "RenderBitExact.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let eq = EQEngine(defaults: defaults)
+        let source = PCMPlanes(channels: 2, frames: frames)
+        let destination = PCMPlanes(channels: 2, frames: frames)
+        for depth in [16, 24] {
+            let scale = 1 << (depth - 1)
+            for channel in 0..<2 {
+                for frame in 0..<frames {
+                    let sample = (frame * (2 * channel + 71) + channel) % (2 * scale) - scale
+                    source.pointers[channel][frame] = Float(sample) / Float(scale)
+                }
+                source.pointers[channel][1] = -0.0
+                source.pointers[channel][2] = Float(scale - 1) / Float(scale)
+            }
+            for bypass in [false, true] {
+                eq.setBypass(bypass)
+                if bypass { eq.updateBand(index: 1, gainDB: 3) }
+                else { eq.updateBand(index: 1, gainDB: 0) }
+                let transport = PCMTransport(capacity: frames, channels: 2)
+                let command = try XCTUnwrap(transport.seek.load())
+                transport.beginSeek(generation: command.generation)
+                XCTAssertEqual(transport.ring.write(source.pointers, count: frames), frames)
+                transport.markReady(generation: command.generation)
+                let pulled = transport.pull(destination.pointers, frames: frames)
+                XCTAssertEqual(pulled, frames)
+                eq.beginRender(resetHistory: true)
+                for channel in 0..<2 {
+                    eq.process(channel: channel, buffer: destination.pointers[channel], frames: pulled)
+                    let mismatch = (0..<frames).first {
+                        source.pointers[channel][$0].bitPattern != destination.pointers[channel][$0].bitPattern
+                    }
+                    XCTAssertNil(mismatch, "\(depth)-bit channel \(channel), EQ bypassed: \(bypass)")
+                }
+            }
+        }
+    }
+
     private func flacMetadata() -> Data {
         let packed = (UInt64(48_000) << 44) | (UInt64(1) << 41) | (UInt64(23) << 36) | UInt64(96_000)
         let stream = [UInt8](repeating: 0, count: 10) +
