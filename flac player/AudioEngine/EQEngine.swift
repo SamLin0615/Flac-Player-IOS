@@ -1,5 +1,5 @@
 import Foundation
-import os
+import Synchronization
 
 enum EQFilterType { case lowShelf, peaking, highShelf, lowPass, highPass }
 
@@ -23,24 +23,22 @@ final class EQEngine {
     var selectedPresetID: UUID? { didSet { requireMain(); persist() } }
 
     private let maxChannels = 2
-    private let lock: UnsafeMutablePointer<os_unfair_lock> = {
-        let pointer = UnsafeMutablePointer<os_unfair_lock>.allocate(capacity: 1)
-        pointer.initialize(to: os_unfair_lock())
-        return pointer
-    }()
-    private var target = [BiquadCoefficients](repeating: BiquadCoefficients(), count: 10)
-    private var targetGain: Float = 1
-    private var targetBypass = false
-    private var resetVersion = 0
-    // Only the render thread touches the following state.
-    private var renderCoefficients = [BiquadCoefficients](repeating: BiquadCoefficients(), count: 10)
-    private var renderGain: Float = 1
-    private var renderBypass = false
+    private struct Settings {
+        var gain: Float = 1
+        var bypass = false
+    }
+    private let coefficients = UnsafeMutablePointer<BiquadCoefficients>.allocate(capacity: 30)
+    private let settings = UnsafeMutablePointer<Settings>.allocate(capacity: 3)
+    // One producer slot, one render slot, and one exchange slot (bit 2 = new snapshot).
+    private let exchangeSlot = Atomic<Int>(1)
+    private let resetVersion = Atomic<Int>(0)
+    private var publishSlot = 2
+    private var renderSlot = 0
     private var renderResetVersion = -1
     private struct History {
         var x1: Double = 0, x2: Double = 0, y1: Double = 0, y2: Double = 0
     }
-    private var histories = [History](repeating: History(), count: 20)
+    private let histories = UnsafeMutablePointer<History>.allocate(capacity: 20)
 
     private struct SavedState: Codable {
         let frequencies: [Double]
@@ -54,6 +52,9 @@ final class EQEngine {
 
     init() {
         precondition(Thread.isMainThread)
+        coefficients.initialize(repeating: BiquadCoefficients(), count: 30)
+        settings.initialize(repeating: Settings(), count: 3)
+        histories.initialize(repeating: History(), count: 20)
         if let data = UserDefaults.standard.data(forKey: "EQState.v1"),
            let saved = try? JSONDecoder().decode(SavedState.self, from: data),
            Self.valid(frequencies: saved.frequencies, gains: saved.gains, qs: saved.qs), saved.preamp.isFinite {
@@ -63,7 +64,11 @@ final class EQEngine {
         publish()
     }
 
-    deinit { lock.deinitialize(count: 1); lock.deallocate() }
+    deinit {
+        coefficients.deinitialize(count: 30); coefficients.deallocate()
+        settings.deinitialize(count: 3); settings.deallocate()
+        histories.deinitialize(count: 20); histories.deallocate()
+    }
 
     private func requireMain() { precondition(Thread.isMainThread, "EQ controls must run on main") }
     private static func valid(frequencies: [Double], gains: [Double], qs: [Double]) -> Bool {
@@ -89,11 +94,9 @@ final class EQEngine {
             }
         }
         effectivePreampDB = (preampGainDB.isFinite ? preampGainDB : 0) - boost
-        os_unfair_lock_lock(lock)
-        target = coefficients
-        targetGain = Float(pow(10, effectivePreampDB / 20))
-        targetBypass = bypassed
-        os_unfair_lock_unlock(lock)
+        for band in 0..<bandCount { self.coefficients[publishSlot * bandCount + band] = coefficients[band] }
+        settings[publishSlot] = Settings(gain: Float(pow(10, effectivePreampDB / 20)), bypass: bypassed)
+        publishSlot = exchangeSlot.exchange(publishSlot | 4, ordering: .acquiringAndReleasing) & 3
     }
 
     func setSampleRate(_ rate: Double) {
@@ -101,7 +104,7 @@ final class EQEngine {
         sampleRate = rate; publish(); reset()
     }
     func setBypass(_ bypass: Bool) { requireMain(); bypassed = bypass; publish(); persist() }
-    func reset() { requireMain(); os_unfair_lock_lock(lock); resetVersion += 1; os_unfair_lock_unlock(lock) }
+    func reset() { requireMain(); _ = resetVersion.wrappingAdd(1, ordering: .releasing) }
     func updateBand(index: Int, frequency: Double? = nil, gainDB: Double? = nil, q: Double? = nil) {
         requireMain(); guard (0..<bandCount).contains(index) else { return }
         if let frequency = frequency, frequency.isFinite { bandFreqs[index] = min(20000, max(20, frequency)) }
@@ -119,21 +122,24 @@ final class EQEngine {
     }
 
     // Called once per render quantum, before any channels are processed.
-    func beginRender() {
-        guard os_unfair_lock_trylock(lock) else { return }
-        for index in 0..<10 { renderCoefficients[index] = target[index] }
-        renderGain = targetGain; renderBypass = targetBypass
-        if renderResetVersion != resetVersion {
-            for index in histories.indices { histories[index] = History() }
-            renderResetVersion = resetVersion
+    func beginRender(resetHistory: Bool) {
+        if exchangeSlot.load(ordering: .relaxed) & 4 != 0 {
+            renderSlot = exchangeSlot.exchange(renderSlot, ordering: .acquiringAndReleasing) & 3
         }
-        os_unfair_lock_unlock(lock)
+        let version = resetVersion.load(ordering: .acquiring)
+        if resetHistory || renderResetVersion != version {
+            histories.update(repeating: History(), count: 20)
+            renderResetVersion = version
+        }
     }
     func process(channel: Int, buffer: UnsafeMutablePointer<Float>, frames: Int) {
-        guard channel >= 0, channel < maxChannels, frames > 0, !renderBypass else { return }
-        for frame in 0..<frames { buffer[frame] *= renderGain }
+        let setting = settings[renderSlot]
+        guard channel >= 0, channel < maxChannels, frames > 0, !setting.bypass else { return }
+        if setting.gain != 1 {
+            for frame in 0..<frames { buffer[frame] *= setting.gain }
+        }
         for band in 0..<10 {
-            let coefficient = renderCoefficients[band]
+            let coefficient = coefficients[renderSlot * 10 + band]
             if coefficient.b0 == 1 && coefficient.b1 == 0 && coefficient.b2 == 0 && coefficient.a1 == 0 && coefficient.a2 == 0 { continue }
             let index = channel * 10 + band
             var state = histories[index]

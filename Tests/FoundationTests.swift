@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import XCTest
 
 final class FoundationTests: XCTestCase {
@@ -42,24 +43,136 @@ final class FoundationTests: XCTestCase {
         XCTAssertNil(FLACMetadataReader.read(url: url))
     }
 
-    func testRingBufferPreservesSampleOrderAcrossWrapAndReset() {
-        let ring = RingBuffer(capacityInFrames: 4)
+    func testRingBufferPreservesSampleOrderAcrossWrapAndDiscard() {
+        let ring = RingBuffer(capacityInFrames: 4, channels: 1)
+        let buffer = PCMPlanes(channels: 1, frames: 4)
         func write(_ values: [Float]) -> Int {
-            values.withUnsafeBufferPointer { ring.write($0.baseAddress!, count: $0.count) }
+            values.withUnsafeBufferPointer { buffer.pointers[0].update(from: $0.baseAddress!, count: $0.count) }
+            return ring.write(buffer.pointers, count: values.count)
         }
         func read(_ count: Int) -> [Float] {
-            var values = [Float](repeating: 0, count: count)
-            let length = values.withUnsafeMutableBufferPointer { ring.read($0.baseAddress!, count: count) }
-            return Array(values.prefix(length))
+            let length = ring.read(buffer.pointers, count: count)
+            return Array(UnsafeBufferPointer(start: buffer.pointers[0], count: length))
         }
         XCTAssertEqual(write([1, 2, 3]), 3)
         XCTAssertEqual(read(2), [1, 2])
         XCTAssertEqual(write([4, 5, 6, 7]), 3)
         XCTAssertEqual(read(4), [3, 4, 5, 6])
         XCTAssertEqual(write([8, 9]), 2)
-        ring.reset()
+        ring.discard(upTo: ring.producerIndex)
         XCTAssertEqual(read(2), [])
         XCTAssertEqual(ring.availableSpace, 4)
+    }
+
+    func testPCMTransportFlushesSeekWithoutCountingItAsUnderrun() throws {
+        let transport = PCMTransport(capacity: 4, channels: 1)
+        let buffer = PCMPlanes(channels: 1, frames: 4)
+        let initial = try XCTUnwrap(transport.seek.load())
+        transport.beginSeek(generation: initial.generation)
+        buffer.pointers[0].update(repeating: 1, count: 4)
+        XCTAssertEqual(transport.ring.write(buffer.pointers, count: 4), 4)
+        transport.markReady(generation: initial.generation)
+        XCTAssertEqual(transport.pull(buffer.pointers, frames: 2), 2)
+
+        transport.seek.publish(100)
+        transport.seek.publish(200)
+        let seek = try XCTUnwrap(transport.seek.load())
+        XCTAssertEqual(transport.position, 200)
+        transport.beginSeek(generation: seek.generation)
+        XCTAssertEqual(transport.pull(buffer.pointers, frames: 4), 0)
+        XCTAssertEqual(Array(UnsafeBufferPointer(start: buffer.pointers[0], count: 4)), [0, 0, 0, 0])
+        XCTAssertEqual(transport.ring.availableSpace, 4)
+        XCTAssertEqual(transport.dropouts.load(ordering: .relaxed), 0)
+        buffer.pointers[0].update(repeating: 2, count: 2)
+        XCTAssertEqual(transport.ring.write(buffer.pointers, count: 2), 2)
+        transport.markReady(generation: seek.generation)
+        XCTAssertEqual(transport.pull(buffer.pointers, frames: 4), 2)
+        XCTAssertEqual(Array(UnsafeBufferPointer(start: buffer.pointers[0], count: 4)), [2, 2, 0, 0])
+        XCTAssertEqual(transport.position, 202)
+        XCTAssertEqual(transport.playedFrames.load(ordering: .relaxed), 4)
+        XCTAssertEqual(transport.dropouts.load(ordering: .relaxed), 1)
+        transport.markEOF(generation: seek.generation)
+        XCTAssertEqual(transport.pull(buffer.pointers, frames: 4), 0)
+        XCTAssertTrue(transport.ended)
+        XCTAssertEqual(transport.dropouts.load(ordering: .relaxed), 1)
+    }
+
+    func testPCMTransportIsBitExactAtRealtimeCadenceWithConcurrentStatePolling() throws {
+        let quantum = 512
+        let quanta = 260
+        let totalFrames = quantum * quanta
+        let capacity = quantum * 16
+        let transport = PCMTransport(capacity: capacity, channels: 2)
+        let generation = try XCTUnwrap(transport.seek.load()).generation
+        let input = PCMPlanes(channels: 2, frames: totalFrames)
+        let actual = PCMPlanes(channels: 2, frames: totalFrames)
+        for frame in 0..<totalFrames {
+            input.pointers[0][frame] = Float(1 + frame % 32_767) / 32_768
+            input.pointers[1][frame] = -Float(1 + (frame * 113) % 8_388_607) / 8_388_608
+        }
+        let primed = DispatchSemaphore(value: 0)
+        let group = DispatchGroup()
+        let state = PCMTestState()
+        let queue = DispatchQueue.global(qos: .userInitiated)
+        queue.async(group: group) {
+            let source = PCMPlanes(channels: 2, frames: 1)
+            transport.beginSeek(generation: generation)
+            var offset = 0
+            while offset < totalFrames && !state.stop.load(ordering: .acquiring) {
+                let count = min(1024, totalFrames - offset, transport.ring.availableSpace)
+                if count == 0 {
+                    Thread.sleep(forTimeInterval: 0.001)
+                    continue
+                }
+                for channel in 0..<2 { source.pointers[channel] = input.pointers[channel] + offset }
+                offset += transport.ring.write(source.pointers, count: count)
+                if offset == capacity {
+                    transport.markReady(generation: generation)
+                    primed.signal()
+                }
+            }
+            if offset == totalFrames { transport.markEOF(generation: generation) }
+        }
+        queue.async(group: group) {
+            defer { state.stop.store(true, ordering: .releasing) }
+            guard primed.wait(timeout: .now() + .seconds(3)) == .success else {
+                state.stalled.store(true, ordering: .relaxed)
+                return
+            }
+            let destination = PCMPlanes(channels: 2, frames: 1)
+            let start = DispatchTime.now().uptimeNanoseconds
+            for index in 0..<quanta {
+                let deadline = start + UInt64(Double(index * quantum) / 44_100 * 1_000_000_000)
+                let now = DispatchTime.now().uptimeNanoseconds
+                if deadline > now { Thread.sleep(forTimeInterval: Double(deadline - now) / 1_000_000_000) }
+                for channel in 0..<2 { destination.pointers[channel] = actual.pointers[channel] + index * quantum }
+                _ = transport.pull(destination.pointers, frames: quantum)
+            }
+        }
+        queue.async(group: group) {
+            while !state.stop.load(ordering: .acquiring) {
+                _ = transport.position
+                _ = transport.playedFrames.load(ordering: .relaxed)
+                _ = transport.ended
+                _ = transport.dropouts.load(ordering: .relaxed)
+                _ = state.polls.wrappingAdd(1, ordering: .relaxed)
+                Thread.sleep(forTimeInterval: 0.001)
+            }
+        }
+        guard group.wait(timeout: .now() + .seconds(10)) == .success else {
+            state.stop.store(true, ordering: .releasing)
+            return XCTFail("PCM workers did not complete")
+        }
+        XCTAssertFalse(state.stalled.load(ordering: .relaxed))
+        XCTAssertGreaterThan(state.polls.load(ordering: .relaxed), 1)
+        XCTAssertEqual(transport.playedFrames.load(ordering: .relaxed), Int64(totalFrames))
+        XCTAssertEqual(transport.dropouts.load(ordering: .relaxed), 0)
+        for channel in 0..<2 {
+            let mismatch = (0..<totalFrames).first {
+                input.pointers[channel][$0].bitPattern != actual.pointers[channel][$0].bitPattern
+            }
+            XCTAssertNil(mismatch, "Channel \(channel) first mismatching frame: \(String(describing: mismatch))")
+        }
     }
 
     func testQueueSelectionSkipsUnavailableTracksAndWrapsOnlyWhenRequested() {
@@ -82,5 +195,34 @@ final class FoundationTests: XCTestCase {
             comments += [UInt8(value.utf8.count), 0, 0, 0] + Array(value.utf8)
         }
         return Data(Array("fLaC".utf8) + [0, 0, 0, 34] + stream + [0x84, 0, 0, UInt8(comments.count)] + comments)
+    }
+}
+
+private final class PCMTestState: Sendable {
+    let stop = Atomic<Bool>(false)
+    let polls = Atomic<Int>(0)
+    let stalled = Atomic<Bool>(false)
+}
+
+private final class PCMPlanes: @unchecked Sendable {
+    let pointers: UnsafeMutablePointer<UnsafeMutablePointer<Float>>
+    private let storage: UnsafeMutablePointer<Float>
+    private let sampleCount: Int
+    private let channels: Int
+
+    init(channels: Int, frames: Int) {
+        self.channels = channels
+        sampleCount = channels * frames
+        storage = .allocate(capacity: sampleCount)
+        storage.initialize(repeating: 0, count: sampleCount)
+        pointers = .allocate(capacity: channels)
+        for channel in 0..<channels { (pointers + channel).initialize(to: storage + channel * frames) }
+    }
+
+    deinit {
+        pointers.deinitialize(count: channels)
+        pointers.deallocate()
+        storage.deinitialize(count: sampleCount)
+        storage.deallocate()
     }
 }

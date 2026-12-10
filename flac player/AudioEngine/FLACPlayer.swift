@@ -8,7 +8,7 @@ import AppKit
 import AVFAudio
 import UIKit
 #endif
-import os
+import Synchronization
 
 enum RepeatMode: String, Codable {
     case off, all, one
@@ -19,41 +19,55 @@ enum RepeatMode: String, Codable {
 
 enum ReplayGainMode: String, CaseIterable { case off, track, album }
 
-private final class PlaybackContext {
+private final class PlaybackContext: @unchecked Sendable {
     let file: ExtAudioFileRef
     let sampleRate: Double
     let channels: Int
     let totalFrames: Int64
-    let buffers: [RingBuffer]
-    let lock: UnsafeMutablePointer<os_unfair_lock> = {
-        let pointer = UnsafeMutablePointer<os_unfair_lock>.allocate(capacity: 1)
-        pointer.initialize(to: os_unfair_lock())
-        return pointer
-    }()
+    let transport: PCMTransport
+    let destinations: UnsafeMutablePointer<UnsafeMutablePointer<Float>>
+    let eq: EQEngine
     let wake = DispatchSemaphore(value: 0)
     let readers = DispatchGroup()
-    var exiting = false
-    var pendingSeek: Int64?
-    var seekGeneration = 0
-    var eof = false
-    var endSignaled = false
-    var elapsedFrames: Int64 = 0
-    var playedFrames: Int64 = 0
-    var gain: Float = 1
-    var fadeRemaining: Int64 = 0
-    var fadeTotal: Int64 = 0
-    var fadeFinished = false
+    let exiting = Atomic<Bool>(false)
+    private var eqGeneration: Int64 = 0
+    #if DEBUG
+    var lastLoggedDropouts: Int64 = -1
+    #endif
 
-    init(file: ExtAudioFileRef, sampleRate: Double, channels: Int, totalFrames: Int64, position: Int64) {
+    init(file: ExtAudioFileRef, sampleRate: Double, channels: Int, totalFrames: Int64,
+         position: Int64, played: Int64, eq: EQEngine) {
         self.file = file
         self.sampleRate = sampleRate
         self.channels = channels
         self.totalFrames = totalFrames
-        buffers = (0..<channels).map { _ in RingBuffer(capacityInFrames: max(4096, Int(sampleRate) * 4)) }
-        pendingSeek = position
-        elapsedFrames = position
+        transport = PCMTransport(capacity: max(4096, Int(sampleRate) * 4), channels: channels,
+                                 position: position, played: played)
+        destinations = .allocate(capacity: channels)
+        self.eq = eq
     }
-    deinit { lock.deinitialize(count: 1); lock.deallocate() }
+    deinit { destinations.deallocate() }
+
+    func render(data: UnsafeMutablePointer<AudioBufferList>?, frames: Int) -> OSStatus {
+        guard let data else { return kAudio_ParamError }
+        let output = UnsafeMutableAudioBufferListPointer(data)
+        guard output.count == channels else { return kAudio_ParamError }
+        for channel in 0..<channels {
+            let buffer = output[channel]
+            guard let pointer = buffer.mData, Int(buffer.mDataByteSize) >= frames * MemoryLayout<Float>.stride else {
+                return kAudio_ParamError
+            }
+            (destinations + channel).initialize(to: pointer.assumingMemoryBound(to: Float.self))
+        }
+        let count = transport.pull(destinations, frames: frames)
+        if count > 0 {
+            let generation = transport.renderGeneration
+            eq.beginRender(resetHistory: generation != eqGeneration)
+            eqGeneration = generation
+            for channel in 0..<channels { eq.process(channel: channel, buffer: destinations[channel], frames: count) }
+        }
+        return noErr
+    }
 }
 
 final class FLACPlayer: ObservableObject {
@@ -246,12 +260,7 @@ final class FLACPlayer: ObservableObject {
             if let currentIndex { prepare(index: currentIndex, position: currentTime, autoplay: true) }
             return
         }
-        if let context = context {
-            os_unfair_lock_lock(context.lock)
-            let ended = context.endSignaled && context.pendingSeek == nil
-            os_unfair_lock_unlock(context.lock)
-            if ended { seek(to: 0) }
-        }
+        if context?.transport.ended == true { seek(to: 0) }
         do { try output.activate(for: song.sampleRate) }
         catch { return }
         guard AudioOutputUnitStart(unit) == noErr else { return }
@@ -277,15 +286,10 @@ final class FLACPlayer: ObservableObject {
         requireMain()
         guard time.isFinite, let context = context else { return }
         let position = min(max(0, time), Double(context.totalFrames) / context.sampleRate)
-        os_unfair_lock_lock(context.lock)
-        context.pendingSeek = Int64(position * context.sampleRate)
-        context.seekGeneration += 1
-        context.endSignaled = false
-        os_unfair_lock_unlock(context.lock)
+        context.transport.seek.publish(Int64(position * context.sampleRate))
         endHandled = false
         currentTime = position
         context.wake.signal()
-        eqEngine.reset()
         NowPlayingManager.shared.update(elapsed: position, isPlaying: isPlaying)
         persistSession()
     }
@@ -389,9 +393,7 @@ final class FLACPlayer: ObservableObject {
         let previouslyCounted = countedPlay
         var playedSeconds = 0.0
         if continuingPlay, let context = context {
-            os_unfair_lock_lock(context.lock)
-            playedSeconds = Double(context.playedFrames) / context.sampleRate
-            os_unfair_lock_unlock(context.lock)
+            playedSeconds = Double(context.transport.playedFrames.load(ordering: .relaxed)) / context.sampleRate
         }
         tearDown()
         isPlaying = false
@@ -415,8 +417,8 @@ final class FLACPlayer: ObservableObject {
         var size = UInt32(MemoryLayout.size(ofValue: length))
         if ExtAudioFileGetProperty(opened, kExtAudioFileProperty_FileLengthFrames, &size, &length) != noErr { length = Int64(song.duration * song.sampleRate) }
         let context = PlaybackContext(file: opened, sampleRate: song.sampleRate, channels: song.channels,
-                                      totalFrames: length, position: min(length, Int64(currentTime * song.sampleRate)))
-        context.playedFrames = Int64(playedSeconds * song.sampleRate)
+                                      totalFrames: length, position: min(length, Int64(currentTime * song.sampleRate)),
+                                      played: Int64(playedSeconds * song.sampleRate), eq: eqEngine)
         self.context = context
         eqEngine.setSampleRate(song.sampleRate)
         eqEngine.reset()
@@ -433,7 +435,7 @@ final class FLACPlayer: ObservableObject {
     private func tearDown() {
         if let unit = audioUnit { AudioOutputUnitStop(unit) }
         if let context = context {
-            os_unfair_lock_lock(context.lock); context.exiting = true; os_unfair_lock_unlock(context.lock)
+            context.exiting.store(true, ordering: .releasing)
             context.wake.signal()
             context.readers.wait()
         }
@@ -455,14 +457,14 @@ final class FLACPlayer: ObservableObject {
     }
 
     private func setupAudioUnit(sampleRate: Double, channels: UInt32) -> Bool {
-        guard let unit = output.makeUnit() else { return false }
+        guard let context, let unit = output.makeUnit() else { return false }
         audioUnit = unit
         guard let renderRate = output.renderRate(for: sampleRate, unit: unit) else { return false }
         var format = Self.format(sampleRate: renderRate, channels: channels)
         guard AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &format, UInt32(MemoryLayout.size(ofValue: format))) == noErr else { return false }
         var callback = AURenderCallbackStruct(inputProc: { ref, _, _, _, frames, data in
-            Unmanaged<FLACPlayer>.fromOpaque(ref).takeUnretainedValue().render(data: data, frames: Int(frames))
-        }, inputProcRefCon: Unmanaged.passUnretained(self).toOpaque())
+            Unmanaged<PlaybackContext>.fromOpaque(ref).takeUnretainedValue().render(data: data, frames: Int(frames))
+        }, inputProcRefCon: Unmanaged.passUnretained(context).toOpaque())
         if renderRate != sampleRate {
             var description = AudioComponentDescription(componentType: kAudioUnitType_FormatConverter,
                 componentSubType: kAudioUnitSubType_AUConverter, componentManufacturer: kAudioUnitManufacturer_Apple,
@@ -478,84 +480,59 @@ final class FLACPlayer: ObservableObject {
                                        UInt32(MemoryLayout<AURenderCallbackStruct>.size)) == noErr,
                   AudioUnitInitialize(converter) == noErr else { return false }
             callback = AURenderCallbackStruct(inputProc: { ref, flags, timestamp, _, frames, data in
-                guard let converter = Unmanaged<FLACPlayer>.fromOpaque(ref).takeUnretainedValue().rateConverter,
-                      let data else { return kAudio_ParamError }
-                return AudioUnitRender(converter, flags, timestamp, 0, frames, data)
-            }, inputProcRefCon: Unmanaged.passUnretained(self).toOpaque())
+                guard let data else { return kAudio_ParamError }
+                return AudioUnitRender(OpaquePointer(ref), flags, timestamp, 0, frames, data)
+            }, inputProcRefCon: UnsafeMutableRawPointer(converter))
         }
         guard AudioUnitSetProperty(unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &callback,
                                    UInt32(MemoryLayout.size(ofValue: callback))) == noErr else { return false }
         return AudioUnitInitialize(unit) == noErr
     }
 
-    private func render(data: UnsafeMutablePointer<AudioBufferList>?, frames: Int) -> OSStatus {
-        guard let data = data else { return noErr }
-        let output = UnsafeMutableAudioBufferListPointer(data)
-        for buffer in output { if let pointer = buffer.mData { memset(pointer, 0, Int(buffer.mDataByteSize)) } }
-        guard let context = context, os_unfair_lock_trylock(context.lock) else { return noErr }
-        defer { os_unfair_lock_unlock(context.lock) }
-        guard !context.exiting, context.pendingSeek == nil, output.count >= context.channels else { return noErr }
-        var available = Int.max
-        for buffer in context.buffers { available = min(available, buffer.availableToRead) }
-        let count = min(frames, available)
-        eqEngine.beginRender()
-        let fadeStart = context.fadeRemaining
-        for channel in 0..<context.channels {
-            guard let pointer = output[channel].mData?.assumingMemoryBound(to: Float.self) else { continue }
-            _ = context.buffers[channel].read(pointer, count: count)
-            for frame in 0..<count {
-                let fade: Float = context.fadeTotal > 0 ? Float(max(0, fadeStart - Int64(frame))) / Float(context.fadeTotal) : 1
-                pointer[frame] *= context.gain * fade
-            }
-            eqEngine.process(channel: channel, buffer: pointer, frames: count)
-        }
-        context.elapsedFrames += Int64(count)
-        context.playedFrames += Int64(count)
-        if context.fadeTotal > 0 {
-            context.fadeRemaining = max(0, fadeStart - Int64(frames))
-            if context.fadeRemaining == 0 { context.fadeFinished = true }
-        }
-        if context.eof && available <= frames && !context.endSignaled { context.endSignaled = true }
-        return noErr
-    }
-
     private static func readFileLoop(_ context: PlaybackContext) {
         let capacity = 4096
-        let pointers = (0..<context.channels).map { _ in UnsafeMutablePointer<Float>.allocate(capacity: capacity) }
+        let transport = context.transport
+        let pointers = UnsafeMutablePointer<UnsafeMutablePointer<Float>>.allocate(capacity: context.channels)
         let list = AudioBufferList.allocate(maximumBuffers: context.channels)
-        defer { pointers.forEach { $0.deallocate() }; free(list.unsafeMutablePointer) }
-        for channel in 0..<context.channels {
-            list[channel].mNumberChannels = 1
-            list[channel].mData = UnsafeMutableRawPointer(pointers[channel])
+        defer {
+            for channel in 0..<context.channels { pointers[channel].deallocate() }
+            pointers.deinitialize(count: context.channels)
+            pointers.deallocate()
+            free(list.unsafeMutablePointer)
         }
-        while true {
-            os_unfair_lock_lock(context.lock)
-            if context.exiting { os_unfair_lock_unlock(context.lock); return }
-            if let target = context.pendingSeek {
-                // The reader alone seeks; the render trylock emits silence throughout this flush.
-                let status = ExtAudioFileSeek(context.file, target)
-                context.buffers.forEach { $0.reset() }
-                context.elapsedFrames = target
-                context.eof = status != noErr
-                context.endSignaled = false
-                context.pendingSeek = nil
+        for channel in 0..<context.channels {
+            let pointer = UnsafeMutablePointer<Float>.allocate(capacity: capacity)
+            (pointers + channel).initialize(to: pointer)
+            list[channel].mNumberChannels = 1
+            list[channel].mData = UnsafeMutableRawPointer(pointer)
+        }
+        var generation: Int64 = 0
+        var eof = false
+        var ready = false
+        while !context.exiting.load(ordering: .acquiring) {
+            guard let request = transport.seek.load() else { continue }
+            if request.generation != generation {
+                generation = request.generation
+                transport.beginSeek(generation: generation)
+                eof = ExtAudioFileSeek(context.file, request.frames) != noErr
+                ready = false
+                if eof { transport.markEOF(generation: generation) }
             }
-            let generation = context.seekGeneration
-            let eof = context.eof
-            let space = context.buffers.map { $0.availableSpace }.min() ?? 0
-            os_unfair_lock_unlock(context.lock)
+            let space = transport.ring.availableSpace
             if eof || space == 0 { _ = context.wake.wait(timeout: .now() + .milliseconds(10)); continue }
             var frames = UInt32(min(capacity, space))
-            for channel in 0..<context.channels { list[channel].mDataByteSize = UInt32(capacity * MemoryLayout<Float>.size) }
+            for channel in 0..<context.channels { list[channel].mDataByteSize = frames * UInt32(MemoryLayout<Float>.stride) }
             let status = ExtAudioFileRead(context.file, &frames, list.unsafeMutablePointer)
-            os_unfair_lock_lock(context.lock)
-            if !context.exiting && context.pendingSeek == nil && context.seekGeneration == generation {
-                if status != noErr || frames == 0 { context.eof = true }
-                else {
-                    for channel in 0..<context.channels { _ = context.buffers[channel].write(pointers[channel], count: Int(frames)) }
+            if status != noErr || frames == 0 {
+                eof = true
+                transport.markEOF(generation: generation)
+            } else {
+                transport.ring.write(pointers, count: Int(frames))
+                if !ready {
+                    transport.markReady(generation: generation)
+                    ready = true
                 }
             }
-            os_unfair_lock_unlock(context.lock)
         }
     }
 
@@ -565,10 +542,8 @@ final class FLACPlayer: ObservableObject {
     }
     private func updateTimeAndStats() {
         guard let context = context else { return }
-        os_unfair_lock_lock(context.lock)
-        let elapsed = context.pendingSeek ?? context.elapsedFrames
-        let played = context.playedFrames
-        os_unfair_lock_unlock(context.lock)
+        let elapsed = context.transport.position
+        let played = context.transport.playedFrames.load(ordering: .relaxed)
         currentTime = Double(elapsed) / context.sampleRate
         if !countedPlay, let song = currentSong, song.duration > 0,
            Double(played) / context.sampleRate >= min(30, song.duration * 0.5) {
@@ -579,14 +554,17 @@ final class FLACPlayer: ObservableObject {
     private func tick() {
         updateTimeAndStats()
         guard let context = context else { return }
-        os_unfair_lock_lock(context.lock)
-        let ended = context.endSignaled
-        let faded = context.fadeFinished
-        let fading = context.fadeTotal > 0
-        os_unfair_lock_unlock(context.lock)
-        if faded { pause(); cancelSleepTimer(); return }
-        if sleepAtEndOfTrack, let song = currentSong, song.duration - currentTime <= 5, !fading { beginFade() }
-        if ended && !endHandled { endHandled = true; advance(natural: true); return }
+        let transport = context.transport
+        #if DEBUG
+        let dropouts = transport.dropouts.load(ordering: .relaxed)
+        if dropouts != context.lastLoggedDropouts {
+            print("Playback underrun buffers: \(dropouts)")
+            context.lastLoggedDropouts = dropouts
+        }
+        #endif
+        if transport.fadeFinished { pause(); cancelSleepTimer(); return }
+        if sleepAtEndOfTrack, let song = currentSong, song.duration - currentTime <= 5, !transport.fading { beginFade() }
+        if transport.ended && !endHandled { endHandled = true; advance(natural: true); return }
         if Date().timeIntervalSince(lastPersist) >= 10 { persistSession() }
     }
 
@@ -639,7 +617,7 @@ final class FLACPlayer: ObservableObject {
             gain = pow(10, min(120, max(-120, db + replayGainPreampDB)) / 20)
             if let peak = peak, peak.isFinite, peak > 0 { gain = min(gain, 1 / peak) }
         }
-        os_unfair_lock_lock(context.lock); context.gain = Float(gain); os_unfair_lock_unlock(context.lock)
+        context.transport.gain.store(Float(gain).bitPattern, ordering: .relaxed)
     }
 
     func setEQBand(index: Int, frequency: Double? = nil, gainDB: Double? = nil, q: Double? = nil) {
@@ -671,13 +649,11 @@ final class FLACPlayer: ObservableObject {
     }
     private func beginFade() {
         guard isPlaying, let context = context else { cancelSleepTimer(); return }
-        os_unfair_lock_lock(context.lock)
-        context.fadeTotal = Int64(context.sampleRate * 5); context.fadeRemaining = context.fadeTotal; context.fadeFinished = false
-        os_unfair_lock_unlock(context.lock)
+        context.transport.fade.publish(Int64(context.sampleRate * 5))
     }
     private func resetFade() {
         guard let context = context else { return }
-        os_unfair_lock_lock(context.lock); context.fadeTotal = 0; context.fadeRemaining = 0; context.fadeFinished = false; os_unfair_lock_unlock(context.lock)
+        context.transport.fade.publish(0)
     }
 
     private struct SavedEntry: Codable { let songID: String; let token: UUID }
@@ -703,9 +679,7 @@ final class FLACPlayer: ObservableObject {
         guard !changingQueue, let index = currentIndex, queue.indices.contains(index) else { return }
         var position = currentTime
         if let context = context {
-            os_unfair_lock_lock(context.lock)
-            position = Double(context.pendingSeek ?? context.elapsedFrames) / context.sampleRate
-            os_unfair_lock_unlock(context.lock)
+            position = Double(context.transport.position) / context.sampleRate
         }
         func entry(_ song: Song, _ token: UUID) -> SavedEntry {
             SavedEntry(songID: resolveSong?(song.id)?.id ?? song.id, token: token)
