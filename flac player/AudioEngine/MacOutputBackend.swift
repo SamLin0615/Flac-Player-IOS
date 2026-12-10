@@ -22,6 +22,7 @@ final class MacOutputBackend: OutputBackend {
     private(set) var exclusive = false
     private(set) var exclusiveEnabled = UserDefaults.standard.object(forKey: "MacExclusiveOutput") as? Bool ?? true
     private(set) var releaseWhenPaused = UserDefaults.standard.object(forKey: "MacReleasePausedDevice") as? Bool ?? true
+    private(set) var muteOtherOutputs = UserDefaults.standard.object(forKey: "MacMuteOtherOutputs") as? Bool ?? true
     var onChange: ((Bool, Bool, Bool) -> Void)?
     var isPlaybackRequested: (() -> Bool)?
     var willRebind: (() -> Void)?
@@ -31,13 +32,18 @@ final class MacOutputBackend: OutputBackend {
     private var deviceListeners: [HALListener] = []
     private var jackConnected: Bool?
     private var refreshTask: Task<Void, Never>?
+    private let muter = OtherOutputsMuter()
+    private var expectedMuteDefaultID: AudioDeviceID?
     private let configurationQueue = DispatchQueue(label: "flac.hal.configure", qos: .userInitiated)
 
     func startMonitoring() {
         guard systemListeners.isEmpty else { return }
+        muter.start(devices: HAL.outputDevices())
         for selector in [kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyDevices] {
             if let listener = HALListener(id: HAL.system, address: HAL.address(selector), changed: { [weak self] in
-                self?.scheduleRefresh()
+                guard let self else { return }
+                if selector == kAudioHardwarePropertyDefaultOutputDevice, self.ignoreSelfMuteDefaultChange() { return }
+                self.scheduleRefresh()
             }) { systemListeners.append(listener) }
         }
         refreshDevices()
@@ -49,6 +55,7 @@ final class MacOutputBackend: OutputBackend {
         deviceListeners.removeAll()
         systemListeners.removeAll()
         releaseHog()
+        muter.finish(devices: HAL.outputDevices())
     }
 
     func select(_ uid: String?) {
@@ -68,6 +75,30 @@ final class MacOutputBackend: OutputBackend {
         UserDefaults.standard.set(release, forKey: "MacReleasePausedDevice")
     }
 
+    func setMuteOtherOutputs(_ enabled: Bool) {
+        muteOtherOutputs = enabled
+        UserDefaults.standard.set(enabled, forKey: "MacMuteOtherOutputs")
+        updateOtherMutes()
+    }
+
+    private func ignoreSelfMuteDefaultChange() -> Bool {
+        guard let expectedMuteDefaultID else { return false }
+        self.expectedMuteDefaultID = nil
+        return HAL.defaultOutput() == expectedMuteDefaultID
+    }
+
+    private func updateOtherMutes() {
+        let before = HAL.defaultOutput()
+        let outputs = HAL.outputDevices()
+        if muteOtherOutputs, let hoggedDevice {
+            muter.mute(outputs.filter { $0.id != hoggedDevice })
+        } else {
+            muter.restore(outputs)
+        }
+        let after = HAL.defaultOutput()
+        if before != after { expectedMuteDefaultID = after }
+    }
+
     private func scheduleRefresh() {
         refreshTask?.cancel()
         refreshTask = Task { [weak self] in
@@ -80,7 +111,7 @@ final class MacOutputBackend: OutputBackend {
     private func refreshDevices(event: OutputPolicy.DeviceEvent = .hardwareChanged) {
         let previous = device
         devices = HAL.outputDevices()
-        let currentDefault = HAL.get(HAL.system, HAL.address(kAudioHardwarePropertyDefaultOutputDevice), initial: AudioDeviceID(kAudioObjectUnknown))
+        let currentDefault = HAL.defaultOutput()
         let defaultUID = devices.first { $0.id == currentDefault }?.uid
         let boundAlive = previous.map { bound in
             devices.contains { $0.id == bound.id } && HAL.isAlive(bound.id)
@@ -109,6 +140,7 @@ final class MacOutputBackend: OutputBackend {
         if changed {
             watchDevice()
         }
+        updateOtherMutes()
         onChange?(changed, decision.shouldPause || jackRemoved, decision.shouldResume && !jackRemoved)
     }
 
@@ -169,6 +201,7 @@ final class MacOutputBackend: OutputBackend {
         }
         exclusive = HAL.get(device.id, address, initial: pid_t(-1)) == pid
         hoggedDevice = exclusive ? device.id : nil
+        updateOtherMutes()
     }
 
     func pause() {
@@ -189,6 +222,7 @@ final class MacOutputBackend: OutputBackend {
         hoggedDevice = nil
         exclusive = false
         configuredRate = nil
+        updateOtherMutes()
     }
 
     var actualRate: Double? {
@@ -279,8 +313,73 @@ private final class HALListener {
     isolated deinit { AudioObjectRemovePropertyListenerBlock(id, &address, .main, block) }
 }
 
+@MainActor
+private final class OtherOutputsMuter {
+    private let defaults = UserDefaults.standard
+    private let key = "MacOtherOutputMuteJournal.v1"
+    private var ledger = OutputMuteLedger()
+
+    func start(devices: [MacOutputDevice]) {
+        if let data = defaults.data(forKey: key), let saved = try? JSONDecoder().decode(OutputMuteLedger.self, from: data) {
+            ledger = saved
+            if !ledger.recoveryControls.isEmpty { restore(devices) }
+        }
+        ledger.beginSession()
+        persist()
+    }
+
+    func finish(devices: [MacOutputDevice]) {
+        restore(devices)
+        ledger.endSession()
+        persist()
+    }
+
+    func mute(_ devices: [MacOutputDevice]) {
+        for device in devices {
+            for address in HAL.muteAddresses(device.id) {
+                let control = OutputMuteLedger.Control(uid: device.uid, element: address.mElement)
+                guard HAL.get(device.id, address, initial: UInt32(0)) == 0 else { continue }
+                ledger.record(control)
+                persist()
+                let status = HAL.set(device.id, address, value: UInt32(1))
+                if status != noErr {
+                    HAL.log(status, "Could not mute another output")
+                    ledger.remove(control)
+                    persist()
+                }
+            }
+        }
+    }
+
+    func restore(_ devices: [MacOutputDevice]) {
+        for control in ledger.controls {
+            guard let device = devices.first(where: { $0.uid == control.uid }) else { continue }
+            let address = HAL.address(kAudioDevicePropertyMute, scope: kAudioDevicePropertyScopeOutput, element: control.element)
+            guard let muted = HAL.get(device.id, address, initial: UInt32(0)) else { continue }
+            if muted != 0 {
+                let status = HAL.set(device.id, address, value: UInt32(0))
+                HAL.log(status, "Could not restore another output's mute")
+                guard status == noErr else { continue }
+            }
+            ledger.remove(control)
+            persist()
+        }
+    }
+
+    private func persist() {
+        if let data = try? JSONEncoder().encode(ledger) {
+            defaults.set(data, forKey: key)
+            defaults.synchronize()
+        }
+    }
+}
+
 private enum HAL {
     static let system = AudioObjectID(kAudioObjectSystemObject)
+
+    static func defaultOutput() -> AudioDeviceID {
+        get(system, address(kAudioHardwarePropertyDefaultOutputDevice), initial: AudioDeviceID(kAudioObjectUnknown)) ?? AudioDeviceID(kAudioObjectUnknown)
+    }
 
     static func address(_ selector: AudioObjectPropertySelector,
                         scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,
@@ -420,12 +519,20 @@ private enum HAL {
     }
 
     static func volumeAddresses(_ id: AudioDeviceID) -> [AudioObjectPropertyAddress] {
-        func volume(_ element: AudioObjectPropertyElement) -> AudioObjectPropertyAddress? {
-            var property = address(kAudioDevicePropertyVolumeScalar, scope: kAudioDevicePropertyScopeOutput, element: element)
+        settableOutputAddresses(id, selector: kAudioDevicePropertyVolumeScalar)
+    }
+
+    static func muteAddresses(_ id: AudioDeviceID) -> [AudioObjectPropertyAddress] {
+        settableOutputAddresses(id, selector: kAudioDevicePropertyMute)
+    }
+
+    private static func settableOutputAddresses(_ id: AudioDeviceID, selector: AudioObjectPropertySelector) -> [AudioObjectPropertyAddress] {
+        func control(_ element: AudioObjectPropertyElement) -> AudioObjectPropertyAddress? {
+            var property = address(selector, scope: kAudioDevicePropertyScopeOutput, element: element)
             var settable = DarwinBoolean(false)
             return AudioObjectIsPropertySettable(id, &property, &settable) == noErr && settable.boolValue ? property : nil
         }
-        if let master = volume(kAudioObjectPropertyElementMain) { return [master] }
+        if let master = control(kAudioObjectPropertyElementMain) { return [master] }
         var configuration = address(kAudioDevicePropertyStreamConfiguration, scope: kAudioDevicePropertyScopeOutput)
         var size: UInt32 = 0
         guard AudioObjectGetPropertyDataSize(id, &configuration, 0, nil, &size) == noErr, size > 0 else { return [] }
@@ -434,7 +541,7 @@ private enum HAL {
         guard AudioObjectGetPropertyData(id, &configuration, 0, nil, &size, storage) == noErr else { return [] }
         let list = UnsafeMutableAudioBufferListPointer(storage.assumingMemoryBound(to: AudioBufferList.self))
         let count = list.reduce(0) { $0 + $1.mNumberChannels }
-        return (0..<count).compactMap { volume($0 + 1) }
+        return (0..<count).compactMap { control($0 + 1) }
     }
 }
 #endif

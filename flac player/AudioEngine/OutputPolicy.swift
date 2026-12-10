@@ -46,3 +46,21 @@ enum OutputPolicy {
                               releaseHog: state.holdsHog && (shouldPause || rebind || event == .exclusiveDisabled))
     }
 }
+
+struct OutputMuteLedger: Codable {
+    struct Control: Codable, Hashable {
+        let uid: String
+        let element: UInt32
+    }
+
+    private(set) var controls: Set<Control> = []
+    private(set) var cleanExit = true
+
+    mutating func beginSession() { cleanExit = false }
+    mutating func endSession() { cleanExit = controls.isEmpty }
+
+    mutating func record(_ control: Control) { controls.insert(control) }
+    mutating func remove(_ control: Control) { controls.remove(control) }
+
+    var recoveryControls: Set<Control> { cleanExit ? [] : controls }
+}

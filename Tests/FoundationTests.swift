@@ -269,6 +269,25 @@ final class FoundationTests: XCTestCase {
                        .init(selectedUID: nil, targetUID: "B", shouldPause: false, shouldResume: true, releaseHog: true))
     }
 
+    func testOutputMuteJournalRecoversOnlyOutstandingControls() throws {
+        let restored = OutputMuteLedger.Control(uid: "speakers", element: 0)
+        let unplugged = OutputMuteLedger.Control(uid: "headphones", element: 1)
+        var ledger = OutputMuteLedger()
+        ledger.beginSession()
+        ledger.record(restored)
+        ledger.record(unplugged)
+        ledger.record(unplugged)
+        ledger.remove(restored)
+        ledger.endSession()
+        let data = try JSONEncoder().encode(ledger)
+        var recovered = try JSONDecoder().decode(OutputMuteLedger.self, from: data)
+        XCTAssertEqual(recovered.recoveryControls, [unplugged])
+        recovered.remove(unplugged)
+        recovered.endSession()
+        XCTAssertTrue(recovered.cleanExit)
+        XCTAssertTrue(recovered.recoveryControls.isEmpty)
+    }
+
     func testUnityRenderingIsBitExactFor16And24BitPCMWithFlatOrBypassedEQ() throws {
         let frames = 512
         let suite = "RenderBitExact.\(UUID().uuidString)"

@@ -288,10 +288,15 @@ final class FLACPlayer: ObservableObject {
     var selectedOutputName: String? { output.device?.name }
     var exclusiveOutputEnabled: Bool { output.exclusiveEnabled }
     var releasePausedOutput: Bool { output.releaseWhenPaused }
+    var muteOtherOutputs: Bool { output.muteOtherOutputs }
     var hardwareVolume: Double? { output.hardwareVolume }
 
     func selectOutput(_ uid: String?) { output.select(uid) }
     func setHardwareVolume(_ value: Double) { output.setHardwareVolume(value) }
+    func setMuteOtherOutputs(_ enabled: Bool) {
+        output.setMuteOtherOutputs(enabled)
+        objectWillChange.send()
+    }
     func setExclusiveOutputEnabled(_ enabled: Bool) {
         output.setExclusiveEnabled(enabled)
         if enabled && (wantsPlayback || isPlaying) { outputChanged(changed: true, removed: false) }
