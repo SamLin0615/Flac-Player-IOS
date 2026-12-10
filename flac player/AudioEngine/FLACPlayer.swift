@@ -27,6 +27,7 @@ private final class PlaybackContext: @unchecked Sendable {
     let transport: PCMTransport
     let destinations: UnsafeMutablePointer<UnsafeMutablePointer<Float>>
     let eq: EQEngine
+    var rateConverter: AudioComponentInstance?
     let wake = DispatchSemaphore(value: 0)
     let readers = DispatchGroup()
     let exiting = Atomic<Bool>(false)
@@ -103,7 +104,6 @@ final class FLACPlayer: ObservableObject {
     private var changingQueue = false
     private var restored = false
     private var audioUnit: AudioComponentInstance?
-    private var rateConverter: AudioComponentInstance?
     #if os(macOS)
     private let output: OutputBackend = MacOutputBackend()
     #else
@@ -442,8 +442,8 @@ final class FLACPlayer: ObservableObject {
         if let unit = audioUnit {
             AudioUnitUninitialize(unit); AudioComponentInstanceDispose(unit); audioUnit = nil
         }
-        if let converter = rateConverter {
-            AudioUnitUninitialize(converter); AudioComponentInstanceDispose(converter); rateConverter = nil
+        if let converter = context?.rateConverter {
+            AudioUnitUninitialize(converter); AudioComponentInstanceDispose(converter); context?.rateConverter = nil
         }
         if let context = context { ExtAudioFileDispose(context.file) }
         context = nil
@@ -470,8 +470,8 @@ final class FLACPlayer: ObservableObject {
                 componentSubType: kAudioUnitSubType_AUConverter, componentManufacturer: kAudioUnitManufacturer_Apple,
                 componentFlags: 0, componentFlagsMask: 0)
             guard let component = AudioComponentFindNext(nil, &description),
-                  AudioComponentInstanceNew(component, &rateConverter) == noErr,
-                  let converter = rateConverter else { return false }
+                  AudioComponentInstanceNew(component, &context.rateConverter) == noErr,
+                  let converter = context.rateConverter else { return false }
             var source = Self.format(sampleRate: sampleRate, channels: channels)
             let size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
             guard AudioUnitSetProperty(converter, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &source, size) == noErr,
@@ -480,9 +480,10 @@ final class FLACPlayer: ObservableObject {
                                        UInt32(MemoryLayout<AURenderCallbackStruct>.size)) == noErr,
                   AudioUnitInitialize(converter) == noErr else { return false }
             callback = AURenderCallbackStruct(inputProc: { ref, flags, timestamp, _, frames, data in
-                guard let data else { return kAudio_ParamError }
-                return AudioUnitRender(OpaquePointer(ref), flags, timestamp, 0, frames, data)
-            }, inputProcRefCon: UnsafeMutableRawPointer(converter))
+                let context = Unmanaged<PlaybackContext>.fromOpaque(ref).takeUnretainedValue()
+                guard let converter = context.rateConverter, let data else { return kAudio_ParamError }
+                return AudioUnitRender(converter, flags, timestamp, 0, frames, data)
+            }, inputProcRefCon: Unmanaged.passUnretained(context).toOpaque())
         }
         guard AudioUnitSetProperty(unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &callback,
                                    UInt32(MemoryLayout.size(ofValue: callback))) == noErr else { return false }

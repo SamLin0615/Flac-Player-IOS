@@ -17,8 +17,9 @@ struct flac_playerApp: App {
                 .environmentObject(library)
                 .environmentObject(player)
                 .environmentObject(presets)
-                .onAppear { [weak library, weak player] in
-                    guard let library, let player else { return }
+                .onAppear {
+                    let library = self.library
+                    let player = self.player
                     player.onTrackPlayed = { [weak library] song in library?.recordPlay(song) }
                     player.resolveSong = { [weak library] id in
                         guard let library else { return nil }
