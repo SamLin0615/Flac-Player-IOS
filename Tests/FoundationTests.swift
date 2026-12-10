@@ -59,6 +59,15 @@ final class FoundationTests: XCTestCase {
         XCTAssertNil(FLACMetadataReader.read(url: url))
     }
 
+    func testRingBufferRefillDelayTracksTimeToHalfFull() {
+        let ring = RingBuffer(capacityInFrames: 192_000, channels: 1)
+        XCTAssertEqual(ring.refillDelay(availableSpace: 0, sampleRate: 48_000), 2)
+        XCTAssertEqual(ring.refillDelay(availableSpace: 48_000, sampleRate: 48_000), 1)
+        XCTAssertEqual(ring.refillDelay(availableSpace: 96_000, sampleRate: 48_000), 0)
+        XCTAssertEqual(ring.refillDelay(availableSpace: 144_000, sampleRate: 48_000), 0)
+        XCTAssertEqual(ring.refillDelay(availableSpace: 0, sampleRate: 96_000), 1)
+    }
+
     func testRingBufferPreservesSampleOrderAcrossWrapAndDiscard() {
         let ring = RingBuffer(capacityInFrames: 4, channels: 1)
         let buffer = PCMPlanes(channels: 1, frames: 4)
@@ -95,7 +104,9 @@ final class FoundationTests: XCTestCase {
         let seek = try XCTUnwrap(transport.seek.load())
         XCTAssertEqual(transport.position, 200)
         transport.beginSeek(generation: seek.generation)
+        XCTAssertFalse(transport.hasAppliedSeek(seek.generation))
         XCTAssertEqual(transport.pull(buffer.pointers, frames: 4), 0)
+        XCTAssertTrue(transport.hasAppliedSeek(seek.generation))
         XCTAssertEqual(Array(UnsafeBufferPointer(start: buffer.pointers[0], count: 4)), [0, 0, 0, 0])
         XCTAssertEqual(transport.ring.availableSpace, 4)
         XCTAssertEqual(transport.dropouts.load(ordering: .relaxed), 0)

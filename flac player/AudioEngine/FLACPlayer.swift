@@ -33,6 +33,7 @@ private final class PlaybackContext: @unchecked Sendable {
     let wake = DispatchSemaphore(value: 0)
     let readers = DispatchGroup()
     let exiting = Atomic<Bool>(false)
+    let outputRunning = Atomic<Bool>(false)
     private var eqGeneration: Int64 = 0
     #if DEBUG
     var lastLoggedDropouts: Int64 = -1
@@ -134,8 +135,26 @@ final class FLACPlayer: ObservableObject {
     private var wantsPlayback = false
     private let readerQueue = DispatchQueue(label: "flac.reader", qos: .userInitiated)
     private let waveformQueue = DispatchQueue(label: "player.waveform", qos: .utility)
+    private struct WaveformRequest: Hashable {
+        let id: String
+        let url: URL
+        let modified: Date?
+        let size: Int?
+
+        init(_ song: Song) {
+            id = song.id
+            url = song.url
+            modified = song.modified
+            size = song.fileSize
+        }
+    }
+    private var pendingWaveforms: Set<WaveformRequest> = []
     private let eqEngine = EQEngine()
-    private var timer: AnyCancellable?
+    private var uiTimer: AnyCancellable?
+    #if os(iOS)
+    private var backgroundTimer: AnyCancellable?
+    private var isInBackground = UIApplication.shared.applicationState == .background
+    #endif
     private var observers = Set<AnyCancellable>()
     private var sleepWork: DispatchWorkItem?
     private var interruptionWasPlaying = false
@@ -214,6 +233,8 @@ final class FLACPlayer: ObservableObject {
             player.prepare(index: index, position: position, autoplay: playing, continuingPlay: true)
         }
         observe(UIApplication.willResignActiveNotification) { $0.persistSession() }
+        observe(UIApplication.didEnterBackgroundNotification) { $0.setBackgrounded(true) }
+        observe(UIApplication.willEnterForegroundNotification) { $0.setBackgrounded(false) }
         #else
         observe(NSApplication.willResignActiveNotification) { $0.persistSession() }
         output.isPlaybackRequested = { [weak self] in self?.wantsPlayback == true }
@@ -226,7 +247,7 @@ final class FLACPlayer: ObservableObject {
 
     isolated deinit {
         operation?.cancel()
-        timer?.cancel()
+        stopTimers()
         sleepWork?.cancel()
         tearDown()
         output.deactivate()
@@ -333,12 +354,16 @@ final class FLACPlayer: ObservableObject {
         cancelOperation()
         wantsPlayback = false
         if let unit = audioUnit { AudioOutputUnitStop(unit) }
+        if let context {
+            context.outputRunning.store(false, ordering: .releasing)
+            context.wake.signal()
+        }
         if cancelPendingActivation { output.deactivate() }
         else { output.pause() }
         isPlaying = false
         updateTimeAndStats()
         resetFade()
-        timer?.cancel(); timer = nil
+        stopTimers()
         NowPlayingManager.shared.update(elapsed: currentTime, isPlaying: false)
         persistSession()
         publishSignalPath()
@@ -372,10 +397,15 @@ final class FLACPlayer: ObservableObject {
     private func startOutput(_ unit: AudioComponentInstance) throws {
         if context?.transport.ended == true { seek(to: 0) }
         try PlaybackFailure.check(AudioOutputUnitStart(unit), "Could not start the audio output.")
+        if let context {
+            context.outputRunning.store(true, ordering: .releasing)
+            context.wake.signal()
+        }
         playbackError = nil
         isPlaying = true
         NowPlayingManager.shared.update(elapsed: currentTime, isPlaying: true)
-        startTimer()
+        startTimers()
+        if let song = currentSong { requestWaveform(for: song) }
         if let end = sleepTimerEndDate, end <= Date() { beginFade() }
         publishSignalPath()
     }
@@ -511,16 +541,16 @@ final class FLACPlayer: ObservableObject {
         tearDown()
         output.deactivate()
         isPlaying = false
-        timer?.cancel(); timer = nil
+        stopTimers()
         currentIndex = index
         let song = resolveSong?(queue[index].id) ?? queue[index]
         currentSong = song
+        currentAmplitude = song.amplitudeData
         currentTime = max(0, min(position, song.duration))
         countedPlay = continuingPlay && previouslyCounted; endHandled = false
         NowPlayingManager.shared.setNowPlaying(song: song, elapsed: currentTime, isPlaying: false, queueIndex: index, queueCount: queue.count)
         persistSession()
         publishSignalPath()
-        loadAmplitude(for: song)
         let token = operationToken
         operation = Task { [weak self] in
             guard let self, self.operationToken == token else { return }
@@ -679,8 +709,9 @@ final class FLACPlayer: ObservableObject {
     }
 
     private nonisolated static func readFileLoop(_ context: PlaybackContext, onFailure: (PlaybackFailure, Int64) -> Void) {
-        let capacity = 4096
+        let chunkFrames = 16_384
         let transport = context.transport
+        let prefillTarget = min(chunkFrames, transport.ring.capacity)
         let pointers = UnsafeMutablePointer<UnsafeMutablePointer<Float>>.allocate(capacity: context.channels)
         let list = AudioBufferList.allocate(maximumBuffers: context.channels)
         defer {
@@ -690,14 +721,15 @@ final class FLACPlayer: ObservableObject {
             free(list.unsafeMutablePointer)
         }
         for channel in 0..<context.channels {
-            let pointer = UnsafeMutablePointer<Float>.allocate(capacity: capacity)
+            let pointer = UnsafeMutablePointer<Float>.allocate(capacity: chunkFrames)
             (pointers + channel).initialize(to: pointer)
             list[channel].mNumberChannels = 1
             list[channel].mData = UnsafeMutableRawPointer(pointer)
         }
         var generation: Int64 = 0
         var eof = false
-        var ready = false
+        var prefilled = 0
+        var refilling = true
         while !context.exiting.load(ordering: .acquiring) {
             guard let request = transport.seek.load() else { continue }
             if request.generation != generation {
@@ -705,15 +737,31 @@ final class FLACPlayer: ObservableObject {
                 transport.beginSeek(generation: generation)
                 let status = ExtAudioFileSeek(context.file, request.frames)
                 eof = status != noErr
-                ready = false
+                prefilled = 0
+                refilling = true
                 if eof {
                     onFailure(PlaybackFailure("Could not seek in the audio file.", status: status), generation)
                     continue
                 }
             }
+            if eof { context.wake.wait(); continue }
+            let seekApplied = transport.hasAppliedSeek(generation)
             let space = transport.ring.availableSpace
-            if eof || space == 0 { _ = context.wake.wait(timeout: .now() + .milliseconds(10)); continue }
-            var frames = UInt32(min(capacity, space))
+            if seekApplied && space == 0 { refilling = false }
+            if space == 0 || !refilling {
+                if !context.outputRunning.load(ordering: .acquiring) {
+                    context.wake.wait()
+                    continue
+                }
+                // A seek can discard a full ring on the next output callback.
+                let delay = seekApplied ? transport.ring.refillDelay(availableSpace: space, sampleRate: context.sampleRate) : 0.02
+                if delay > 0 {
+                    _ = context.wake.wait(timeout: .now() + delay)
+                    continue
+                }
+                refilling = true
+            }
+            var frames = UInt32(min(chunkFrames, space))
             for channel in 0..<context.channels { list[channel].mDataByteSize = frames * UInt32(MemoryLayout<Float>.stride) }
             let status = ExtAudioFileRead(context.file, &frames, list.unsafeMutablePointer)
             if status != noErr {
@@ -721,39 +769,76 @@ final class FLACPlayer: ObservableObject {
                 onFailure(PlaybackFailure("Could not decode the audio file.", status: status), generation)
             } else if frames == 0 {
                 eof = true
-                if !ready && (request.frames == 0 || request.frames < context.totalFrames) {
+                if prefilled == 0 && (request.frames == 0 || request.frames < context.totalFrames) {
                     onFailure(PlaybackFailure("No audio could be decoded from this position."), generation)
                 } else {
                     transport.markEOF(generation: generation)
                 }
             } else {
-                transport.ring.write(pointers, count: Int(frames))
-                if !ready {
-                    transport.markReady(generation: generation)
-                    ready = true
+                let written = transport.ring.write(pointers, count: Int(frames))
+                if prefilled < prefillTarget {
+                    prefilled += written
+                    if prefilled >= prefillTarget {
+                        transport.markReady(generation: generation)
+                    }
                 }
             }
         }
     }
 
-    private func startTimer() {
-        timer?.cancel()
-        timer = Timer.publish(every: 0.25, on: .main, in: .common).autoconnect().sink { [weak self] _ in self?.tick() }
+    private func stopTimers() {
+        uiTimer?.cancel(); uiTimer = nil
+        #if os(iOS)
+        backgroundTimer?.cancel(); backgroundTimer = nil
+        #endif
     }
+
+    private func startTimers() {
+        stopTimers()
+        #if os(iOS)
+        if isInBackground {
+            backgroundTimer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+                .sink { [weak self] _ in self?.servicePlayback() }
+            return
+        }
+        #endif
+        uiTimer = Timer.publish(every: 0.25, on: .main, in: .common).autoconnect()
+            .sink { [weak self] _ in self?.refreshPlaybackUI() }
+    }
+
+    #if os(iOS)
+    private func setBackgrounded(_ backgrounded: Bool) {
+        isInBackground = backgrounded
+        if backgrounded { persistSession() }
+        else if isPlaying { refreshPlaybackUI() }
+        if isPlaying { startTimers() }
+        else { stopTimers() }
+    }
+    #endif
+
     private func updateTimeAndStats() {
-        guard let context = context else { return }
-        let elapsed = context.transport.position
+        guard let context else { return }
+        currentTime = Double(context.transport.position) / context.sampleRate
+        recordPlayIfNeeded(context)
+    }
+
+    private func recordPlayIfNeeded(_ context: PlaybackContext) {
         let played = context.transport.playedFrames.load(ordering: .relaxed)
-        currentTime = Double(elapsed) / context.sampleRate
         if !countedPlay, let song = currentSong, song.duration > 0,
            Double(played) / context.sampleRate >= min(30, song.duration * 0.5) {
             countedPlay = true
             onTrackPlayed?(song)
         }
     }
-    private func tick() {
-        updateTimeAndStats()
-        guard let context = context else { return }
+    private func refreshPlaybackUI() {
+        if let context { currentTime = Double(context.transport.position) / context.sampleRate }
+        servicePlayback()
+        publishSignalPath()
+    }
+
+    private func servicePlayback() {
+        guard let context else { return }
+        recordPlayIfNeeded(context)
         let transport = context.transport
         #if DEBUG
         let dropouts = transport.dropouts.load(ordering: .relaxed)
@@ -769,22 +854,24 @@ final class FLACPlayer: ObservableObject {
         }
         #endif
         if transport.fadeFinished { pause(); cancelSleepTimer(); return }
-        if sleepAtEndOfTrack, let song = currentSong, song.duration - currentTime <= 5, !transport.fading { beginFade() }
         if transport.ended && !endHandled { endHandled = true; advance(natural: true); return }
-        publishSignalPath()
+        if sleepAtEndOfTrack {
+            let remaining = Double(context.totalFrames - transport.position) / context.sampleRate
+            if remaining <= 5, !transport.fading { beginFade() }
+        }
         if Date().timeIntervalSince(lastPersist) >= 10 { persistSession() }
     }
 
-    func loadAmplitude(for song: Song) {
-        requireMain()
-        currentAmplitude = song.amplitudeData
-        guard song.amplitudeData.isEmpty else { return }
+    private func requestWaveform(for song: Song) {
+        let request = WaveformRequest(song)
+        guard currentAmplitude.isEmpty, pendingWaveforms.insert(request).inserted else { return }
         waveformQueue.async { [weak self] in
             let data = AmplitudeEngine.compute(for: song.url)
             DispatchQueue.main.async {
                 guard let self else { return }
+                self.pendingWaveforms.remove(request)
                 self.onAmplitudeComputed?(song, data)
-                if self.currentSong?.id == song.id { self.currentAmplitude = data }
+                if let current = self.currentSong, WaveformRequest(current) == request { self.currentAmplitude = data }
             }
         }
     }

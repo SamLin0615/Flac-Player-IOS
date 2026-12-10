@@ -32,11 +32,9 @@ class MusicLibrary: ObservableObject {
     private let indexURL: URL
     private var legacyCache: [String: [Float]] = [:]
     private var amplitudeCache: [String: [Float]] = [:]
-    private var pending: Set<String> = []
     private var completedAmplitudes: [String: [Float]] = [:]
     private var cacheSave: DispatchWorkItem?
     private var completedSinceSave = 0
-    private let amplitudeQueue = DispatchQueue(label: "amplitude", qos: .utility)
 
     var recentlyAdded: [Song] { Array(songs.sorted { $0.dateAdded > $1.dateAdded }.prefix(50)) }
     var recentlyPlayed: [Song] {
@@ -263,9 +261,6 @@ class MusicLibrary: ObservableObject {
                 self.activeScan = nil
                 self.isScanning = false
                 self.onScanFinished?()
-                for song in self.songs where song.isAvailable && song.sourceID == SongIdentity.documents {
-                    self.computeAndCacheAmplitude(for: song)
-                }
                 if self.pendingRescan { self.pendingRescan = false; self.refresh() }
             }
         }
@@ -322,22 +317,11 @@ class MusicLibrary: ObservableObject {
         if let data = try? JSONEncoder().encode(amplitudeCache) { try? data.write(to: cacheURL, options: .atomic) }
     }
 
-    private func computeAndCacheAmplitude(for song: Song) {
-        guard amplitudeCache[song.id] == nil, pending.insert(song.id).inserted else { return }
-        amplitudeQueue.async { [weak self] in
-            let data = AmplitudeEngine.compute(for: song.url)
-            DispatchQueue.main.async {
-                guard let self = self else { return }
-                self.pending.remove(song.id)
-                self.cacheAmplitude(data, for: song)
-            }
-        }
-    }
-
     func cacheAmplitude(_ data: [Float], for song: Song) {
         guard !data.isEmpty, let current = songsByID[song.id], current.modified == song.modified,
               current.fileSize == song.fileSize, amplitudeCache[song.id] == nil else { return }
         amplitudeCache[song.id] = data
+        songsByID[song.id]?.amplitudeData = data
         completedAmplitudes[song.id] = data
         completedSinceSave += 1
         cacheSave?.cancel()

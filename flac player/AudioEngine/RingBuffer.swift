@@ -2,7 +2,7 @@ import Synchronization
 
 final class RingBuffer: @unchecked Sendable {
     let channels: Int
-    private let capacity: Int
+    let capacity: Int
     private let samples: UnsafeMutablePointer<Float>
     private let readIndex = Atomic<Int64>(0)
     private let writeIndex = Atomic<Int64>(0)
@@ -23,6 +23,9 @@ final class RingBuffer: @unchecked Sendable {
     // Producer only.
     var availableSpace: Int {
         capacity - Int(producerIndex - readIndex.load(ordering: .acquiring))
+    }
+    func refillDelay(availableSpace: Int, sampleRate: Double) -> Double {
+        Double(max(0, capacity - availableSpace - capacity / 2)) / sampleRate
     }
     var producerIndex: Int64 { writeIndex.load(ordering: .relaxed) }
 
@@ -128,6 +131,9 @@ final class PCMTransport: @unchecked Sendable {
     var fadeFinished: Bool { fade.load()?.generation == finishedFadeGeneration.load(ordering: .acquiring) }
     var fading: Bool { (fade.load()?.frames ?? 0) > 0 }
     var renderGeneration: Int64 { appliedSeek }
+    func hasAppliedSeek(_ generation: Int64) -> Bool {
+        elapsedGeneration.load(ordering: .acquiring) == generation
+    }
 
     // Producer publishes the boundary before it writes any frames from the new position.
     func beginSeek(generation: Int64) {
