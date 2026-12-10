@@ -20,45 +20,119 @@ enum OutputPolicy {
         return multiples.max() ?? rates.map(\.upperBound).max()
     }
 
-    enum DeviceEvent {
-        case hardwareChanged, jackUnplugged, pickerChanged, exclusiveDisabled
+    enum RouteKind: Equatable {
+        case external, builtInHeadphones, builtInSpeakers, manualOnly
     }
 
-    static func startRetryTarget(defaultUID: String?, alreadyRetried: Bool) -> String? {
-        alreadyRetried ? nil : defaultUID
+    struct RouteDevice: Equatable {
+        let uid: String
+        let id: UInt32
+        let kind: RouteKind
     }
 
-    struct DeviceState {
-        let manualUID: String?
-        let defaultUID: String?
-        let available: Set<String>
-        let boundUID: String?
-        let boundIsAlive: Bool
-        let wasPlaying: Bool
-        var holdsHog = false
-        var defaultChangeMayBeSelfCaused = false
-        var topologyChanged = false
+    struct RouteTarget: Equatable {
+        let device: RouteDevice
+        let jackConnected: Bool
     }
 
-    struct DeviceDecision: Equatable {
-        let selectedUID: String?
-        let targetUID: String?
-        let shouldPause: Bool
-        let shouldResume: Bool
-        var releaseHog = false
+    enum RouteEvent {
+        case snapshot([RouteDevice], jacks: [String: Bool])
+        case evaluate
+        case pick(String?)
+        case exclusiveChanged(Bool)
+        case startFailed(alreadyRetried: Bool)
     }
 
-    static func deviceChange(_ event: DeviceEvent, state: DeviceState) -> DeviceDecision {
-        let selected = state.manualUID.flatMap { state.available.contains($0) ? $0 : nil }
-        let removed = (state.boundUID != nil && !state.boundIsAlive) || (state.manualUID != nil && selected == nil)
-        let shouldPause = removed || event == .jackUnplugged
-        let holdBinding = state.defaultChangeMayBeSelfCaused && !state.topologyChanged &&
-                          event == .hardwareChanged && !removed
-        let target = holdBinding ? state.boundUID : selected ?? state.defaultUID.flatMap { state.available.contains($0) ? $0 : nil }
-        let rebind = target != state.boundUID
-        return DeviceDecision(selectedUID: selected, targetUID: target, shouldPause: shouldPause,
-                              shouldResume: state.wasPlaying && !shouldPause && target != nil && rebind,
-                              releaseHog: state.holdsHog && (shouldPause || rebind || event == .exclusiveDisabled))
+    enum RouteAction: Equatable {
+        case bind(RouteTarget?, dropOutput: Bool)
+        case changeExclusive(Bool)
+    }
+
+    struct Router {
+        private(set) var manualUID: String?
+        private(set) var target: RouteTarget?
+        private(set) var reason = "no physical output"
+        private var devices: [RouteDevice] = []
+        private var jacks: [String: Bool] = [:]
+        private var connectionOrder: [String: Int] = [:]
+        private var sequence = 0
+        private var hasSnapshot = false
+        private var activeRouteWasLost = false
+        private var recoveringAutomatically = false
+
+        init(manualUID: String?) { self.manualUID = manualUID }
+
+        mutating func invalidateBinding() { target = nil }
+
+        mutating func receive(_ event: RouteEvent) -> [RouteAction] {
+            switch event {
+            case .snapshot(let current, let jackStates):
+                if devices != current || jacks != jackStates { recoveringAutomatically = false }
+                if hasSnapshot {
+                    let previous = Dictionary(uniqueKeysWithValues: devices.map { ($0.uid, $0.id) })
+                    for device in current.sorted(by: { $0.id < $1.id }) where previous[device.uid] != device.id {
+                        sequence += 1
+                        connectionOrder[device.uid] = sequence
+                    }
+                }
+                devices = current
+                jacks = jackStates
+                hasSnapshot = true
+                if let target, !isAvailable(target) { activeRouteWasLost = true }
+                return []
+            case .evaluate:
+                return evaluate()
+            case .pick(let uid):
+                manualUID = uid
+                recoveringAutomatically = false
+                return evaluate()
+            case .exclusiveChanged(let enabled):
+                return evaluate() + [.changeExclusive(enabled)]
+            case .startFailed(let alreadyRetried):
+                guard !alreadyRetried else { return [] }
+                recoveringAutomatically = true
+                return evaluate(force: true)
+            }
+        }
+
+        func isAvailable(_ route: RouteTarget) -> Bool {
+            guard devices.contains(route.device), isEligible(route.device) else { return false }
+            return route.device.kind != .builtInSpeakers || !route.jackConnected || jackConnected(for: route.device)
+        }
+
+        private func jackConnected(for device: RouteDevice) -> Bool {
+            if let connected = jacks[device.uid] { return connected }
+            return jacks.values.contains(true) || (jacks.isEmpty && device.kind == .builtInHeadphones)
+        }
+
+        private func isEligible(_ device: RouteDevice) -> Bool {
+            device.kind != .builtInHeadphones || jackConnected(for: device)
+        }
+
+        private mutating func evaluate(force: Bool = false) -> [RouteAction] {
+            let manual = recoveringAutomatically ? nil : devices.first { $0.uid == manualUID && isEligible($0) }
+            let external = devices.filter { $0.kind == .external }.max {
+                let left = connectionOrder[$0.uid] ?? 0
+                let right = connectionOrder[$1.uid] ?? 0
+                return left == right ? $0.id < $1.id : left < right
+            }
+            let headphones = devices.filter { $0.kind == .builtInHeadphones && isEligible($0) }.max { $0.id < $1.id }
+            let speakers = devices.filter { $0.kind == .builtInSpeakers }.max { $0.id < $1.id }
+            let selected = manual ?? external ?? headphones ?? speakers
+            let next = selected.map {
+                RouteTarget(device: $0, jackConnected: $0.kind == .builtInSpeakers && jackConnected(for: $0))
+            }
+            reason = manual != nil ? "manual selection" :
+                     external != nil ? "most recent physical output" :
+                     headphones != nil || next?.jackConnected == true ? "built-in jack connected" :
+                     speakers != nil ? "built-in speakers" : "no physical output"
+            if force { reason = "start retry: " + reason }
+            guard next != target || activeRouteWasLost || (force && next != nil) else { return [] }
+            let drop = activeRouteWasLost
+            target = next
+            activeRouteWasLost = false
+            return [.bind(next, dropOutput: drop)]
+        }
     }
 }
 

@@ -37,6 +37,17 @@ private final class PlaybackContext: @unchecked Sendable {
     let outputQuantum = Atomic<UInt32>(0)
     #if os(macOS)
     let declick = DeclickRamp()
+    let routeSilent = Atomic<Bool>(false)
+
+    func silenceIfRouteLost(_ data: UnsafeMutablePointer<AudioBufferList>?) -> Bool {
+        guard routeSilent.load(ordering: .acquiring) else { return false }
+        if let data {
+            for buffer in UnsafeMutableAudioBufferListPointer(data) {
+                if let bytes = buffer.mData { memset(bytes, 0, Int(buffer.mDataByteSize)) }
+            }
+        }
+        return true
+    }
 
     func applyDeclick(_ data: UnsafeMutablePointer<AudioBufferList>?, frames: Int) {
         guard let data else { return }
@@ -266,11 +277,17 @@ final class FLACPlayer: ObservableObject {
         observe(NSApplication.willResignActiveNotification) { $0.persistSession() }
         observe(NSApplication.didBecomeActiveNotification) { $0.volumeKeys.refresh() }
         output.isPlaybackRequested = { [weak self] in self?.wantsPlayback == true }
-        output.willRebind = { [weak self] in self?.stopOutput(declick: true) }
+        output.onRouteLost = { [weak self] in
+            guard let self else { return }
+            self.context?.routeSilent.store(true, ordering: .releasing)
+            self.cancelOperation()
+            self.cancelEndOfTrack()
+        }
+        output.willRebind = { [weak self] lost in self?.stopForRouteSwitch(lost: lost) }
         output.onHogChange = { [weak self] in self?.volumeKeys.setExclusive($0) }
         volumeKeys.onAction = { [weak self] in self?.handleVolumeKey($0) }
-        output.onChange = { [weak self] changed, removed, resume in
-            self?.outputChanged(changed: changed, removed: removed, resume: resume)
+        output.onChange = { [weak self] changed, resume in
+            self?.outputChanged(changed: changed, resume: resume)
         }
         output.startMonitoring()
         #endif
@@ -317,13 +334,11 @@ final class FLACPlayer: ObservableObject {
     }
     func setExclusiveOutputEnabled(_ enabled: Bool) {
         output.setExclusiveEnabled(enabled)
-        if enabled && (wantsPlayback || isPlaying) { outputChanged(changed: true, removed: false) }
-        else { outputChanged(changed: false, removed: false) }
     }
     func setReleasePausedOutput(_ release: Bool) {
         output.setReleaseWhenPaused(release)
         if release && !wantsPlayback { output.pause() }
-        outputChanged(changed: false, removed: false)
+        outputChanged(changed: false, resume: false)
     }
 
     func systemWillSleep() {
@@ -337,21 +352,28 @@ final class FLACPlayer: ObservableObject {
         output.stopMonitoring()
     }
 
-    private func outputChanged(changed: Bool, removed: Bool, resume: Bool? = nil) {
-        let shouldResume = resume ?? (wantsPlayback && !removed)
-        if removed {
-            pause()
-            output.deactivate()
+    private func stopForRouteSwitch(lost: Bool) {
+        if lost { context?.routeSilent.store(true, ordering: .releasing) }
+        stopOutput(declick: !lost)
+        updateTimeAndStats()
+        if lost, let context {
+            context.exiting.store(true, ordering: .releasing)
+            context.wake.signal()
+            context.readers.wait()
+            context.transport.ring.discard(upTo: context.transport.ring.producerIndex)
         }
+    }
+
+    private func outputChanged(changed: Bool, resume: Bool) {
         objectWillChange.send()
         if changed, let index = currentIndex, queue.indices.contains(index), isAvailable(queue[index]), output.device != nil {
-            stopOutput(declick: true)
-            updateTimeAndStats()
-            prepare(index: index, position: currentTime, autoplay: shouldResume, continuingPlay: true)
+            prepare(index: index, position: currentTime, autoplay: resume, continuingPlay: true, forceOutputRebuild: true)
         } else if changed {
-            pause()
+            cancelOperation()
             tearDown()
-            output.deactivate()
+            isPlaying = false
+            stopTimers()
+            NowPlayingManager.shared.update(elapsed: currentTime, isPlaying: false)
         }
         publishSignalPath()
     }
@@ -423,7 +445,7 @@ final class FLACPlayer: ObservableObject {
         requireMain()
         guard let song = currentSong, isAvailable(song) else { return }
         if wantsPlayback { return }
-        guard let unit = audioUnit else {
+        guard let unit = audioUnit, unitRenderRate != nil, context != nil else {
             if let currentIndex { prepare(index: currentIndex, position: currentTime, autoplay: true) }
             return
         }
@@ -630,7 +652,7 @@ final class FLACPlayer: ObservableObject {
     }
 
     private func prepare(index: Int, position: TimeInterval = 0, autoplay: Bool, continuingPlay: Bool = false,
-                         declick: Bool = true, isOutputRetry: Bool = false) {
+                         declick: Bool = true, isOutputRetry: Bool = false, forceOutputRebuild: Bool = false) {
         requireMain()
         guard queue.indices.contains(index), isAvailable(queue[index]) else { return }
         cancelOperation()
@@ -644,7 +666,7 @@ final class FLACPlayer: ObservableObject {
         }
         let song = resolveSong?(queue[index].id) ?? queue[index]
         #if os(macOS)
-        let keepOutput = !isOutputRetry && audioUnit != nil && unitDeviceID == output.device?.id &&
+        let keepOutput = !forceOutputRebuild && !isOutputRetry && audioUnit != nil && unitDeviceID == output.device?.id &&
             context?.sampleRate == song.sampleRate && context?.channels == song.channels &&
             currentSong?.bitDepth == song.bitDepth && context?.renderRate == output.actualRate
         tearDown(keepOutput: keepOutput)
@@ -669,9 +691,19 @@ final class FLACPlayer: ObservableObject {
             defer { if self.operationToken == token { self.operation = nil } }
             do {
                 guard song.sampleRate.isFinite, song.sampleRate > 0 else { throw PlaybackFailure("This track has an invalid sample rate.") }
+                #if os(macOS)
+                if self.audioUnit == nil {
+                    self.audioUnit = try self.output.makeUnit()
+                    self.unitDeviceID = self.output.device?.id
+                }
+                #endif
                 try await self.output.configure(for: song.sampleRate, bitDepth: song.bitDepth, activate: autoplay)
                 guard self.operationToken == token, !Task.isCancelled else { return }
                 try self.prepareAudio(for: song, playedSeconds: playedSeconds)
+                #if os(macOS)
+                if autoplay { try await self.output.activate(for: song.sampleRate) }
+                guard self.operationToken == token, !Task.isCancelled else { return }
+                #endif
                 if autoplay, let unit = self.audioUnit {
                     try self.startOutput(unit, declick: declick, isOutputRetry: isOutputRetry)
                 }
@@ -679,7 +711,7 @@ final class FLACPlayer: ObservableObject {
                 self.persistSession()
                 self.publishSignalPath()
             } catch {
-                guard self.operationToken == token, !Task.isCancelled else { return }
+                guard self.operationToken == token, !Task.isCancelled, !(error is CancellationError) else { return }
                 self.failPlayback(error)
             }
         }
@@ -718,7 +750,7 @@ final class FLACPlayer: ObservableObject {
         eqEngine.reset()
         publishReplayGain()
         renderBinding.context = Unmanaged.passUnretained(context)
-        if audioUnit == nil {
+        if unitRenderRate == nil {
             try setupAudioUnit(context, channels: channels)
         } else {
             context.renderRate = unitRenderRate
@@ -772,6 +804,7 @@ final class FLACPlayer: ObservableObject {
         }
         renderBinding.context = nil
         if !keepOutput {
+            unitRenderRate = nil
             if let unit = audioUnit {
                 AudioUnitUninitialize(unit); AudioComponentInstanceDispose(unit); audioUnit = nil
             }
@@ -791,7 +824,7 @@ final class FLACPlayer: ObservableObject {
     }
 
     private func setupAudioUnit(_ context: PlaybackContext, channels: UInt32) throws {
-        let unit = try output.makeUnit()
+        let unit = try audioUnit ?? output.makeUnit()
         audioUnit = unit
         #if os(macOS)
         unitDeviceID = output.device?.id
@@ -810,6 +843,9 @@ final class FLACPlayer: ObservableObject {
         var callback = AURenderCallbackStruct(inputProc: { ref, _, _, _, frames, data in
             let binding = Unmanaged<RenderBinding>.fromOpaque(ref).takeUnretainedValue()
             guard let context = binding.context?.takeUnretainedValue() else { return kAudio_ParamError }
+            #if os(macOS)
+            if context.silenceIfRouteLost(data) { return noErr }
+            #endif
             if context.rateConverter == nil { context.outputQuantum.store(frames, ordering: .relaxed) }
             #if DEBUG
             let start = DispatchTime.now().uptimeNanoseconds
@@ -817,6 +853,7 @@ final class FLACPlayer: ObservableObject {
             #endif
             let status = context.render(data: data, frames: Int(frames))
             #if os(macOS)
+            if context.silenceIfRouteLost(data) { return noErr }
             if status == noErr && context.rateConverter == nil { context.applyDeclick(data, frames: Int(frames)) }
             #endif
             return status
@@ -844,6 +881,9 @@ final class FLACPlayer: ObservableObject {
             callback = AURenderCallbackStruct(inputProc: { ref, flags, timestamp, _, frames, data in
                 let binding = Unmanaged<RenderBinding>.fromOpaque(ref).takeUnretainedValue()
                 guard let context = binding.context?.takeUnretainedValue() else { return kAudio_ParamError }
+                #if os(macOS)
+                if context.silenceIfRouteLost(data) { return noErr }
+                #endif
                 guard let converter = context.rateConverter, let data else { return kAudio_ParamError }
                 context.outputQuantum.store(frames, ordering: .relaxed)
                 #if DEBUG
@@ -852,6 +892,7 @@ final class FLACPlayer: ObservableObject {
                 #endif
                 let status = AudioUnitRender(converter, flags, timestamp, 0, frames, data)
                 #if os(macOS)
+                if context.silenceIfRouteLost(data) { return noErr }
                 if status == noErr { context.applyDeclick(data, frames: Int(frames)) }
                 #endif
                 return status

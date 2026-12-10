@@ -9,13 +9,16 @@ struct MacOutputControls: View {
     var body: some View {
         HStack {
             Picker("Output", selection: Binding(get: { player.manualOutputUID }, set: { player.selectOutput($0) })) {
-                Text("System Default").tag(nil as String?)
+                Text("Automatic").tag(nil as String?)
+                if let saved = player.manualOutputUID, !player.outputDevices.contains(where: { $0.uid == saved }) {
+                    Text("Saved Output (Unavailable)").tag(Optional(saved))
+                }
                 ForEach(player.outputDevices) { device in
                     Text(device.name).tag(Optional(device.uid))
                 }
             }
             .frame(maxWidth: 280)
-            if player.manualOutputUID == nil, let name = player.selectedOutputName {
+            if let name = player.selectedOutputName {
                 Text(name).font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer()

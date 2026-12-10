@@ -3,6 +3,7 @@ import AudioToolbox
 import CoreAudio
 import Darwin
 import Foundation
+import Synchronization
 import os
 
 struct MacOutputDevice: Identifiable, Equatable, Sendable {
@@ -11,56 +12,54 @@ struct MacOutputDevice: Identifiable, Equatable, Sendable {
     let name: String
     let physical: Bool
     let builtIn: Bool
+    let builtInHeadphones: Bool
     let wireless: Bool
     let airPlay: Bool
+
+    var route: OutputPolicy.RouteDevice {
+        let kind: OutputPolicy.RouteKind = !physical ? .manualOnly :
+            builtInHeadphones ? .builtInHeadphones : builtIn ? .builtInSpeakers : .external
+        return .init(uid: uid, id: id, kind: kind)
+    }
 }
 
 @MainActor
 final class MacOutputBackend: OutputBackend {
     private(set) var devices: [MacOutputDevice] = []
     private(set) var device: MacOutputDevice?
-    private(set) var manualUID = UserDefaults.standard.string(forKey: "MacOutputDeviceUID")
+    var manualUID: String? { router.manualUID }
     private(set) var exclusive = false
     private(set) var exclusiveEnabled = UserDefaults.standard.object(forKey: "MacExclusiveOutput") as? Bool ?? true
     private(set) var releaseWhenPaused = UserDefaults.standard.object(forKey: "MacReleasePausedDevice") as? Bool ?? true
     private(set) var muteOtherOutputs = UserDefaults.standard.object(forKey: "MacMuteOtherOutputs") as? Bool ?? true
-    var onChange: ((Bool, Bool, Bool) -> Void)?
+    var onChange: ((Bool, Bool) -> Void)?
     var isPlaybackRequested: (() -> Bool)?
-    var willRebind: (() -> Void)?
+    var willRebind: ((Bool) -> Void)?
     var onHogChange: ((Bool) -> Void)?
     private var hoggedDevice: AudioDeviceID?
     private var configuredRate: (device: AudioDeviceID, source: Double, depth: Int, nominal: Double?)?
     private var systemListeners: [HALListener] = []
     private var deviceListeners: [HALListener] = []
     private var jackListeners: [AudioDeviceID: HALListener] = [:]
-    private var jackStates: [AudioDeviceID: Bool] = [:]
-    private var observedDefault: AudioDeviceID?
-    private var pendingTopology: (added: Set<AudioDeviceID>, jackChanged: Bool, deadline: DispatchTime)?
-    private var refreshTask: Task<Void, Never>?
-    private let muter = OtherOutputsMuter()
-    private struct DefaultExpectation {
-        let outputs: Set<AudioDeviceID>
-        let previousDefault: AudioDeviceID
-        let deadline: DispatchTime
-        let observedResult: AudioDeviceID?
-    }
-    private var expectedDefault: DefaultExpectation?
     private let configurationQueue = DispatchQueue(label: "flac.hal.configure", qos: .userInitiated)
+    nonisolated private let routeGeneration = Atomic<UInt64>(0)
+    private var refreshTask: Task<Void, Never>?
+    private var pendingTriggers: Set<String> = []
+    private let muter = OtherOutputsMuter()
+    private var router = OutputPolicy.Router(manualUID: UserDefaults.standard.string(forKey: "MacOutputDeviceUID"))
+    var onRouteLost: (() -> Void)?
 
     func startMonitoring() {
         guard systemListeners.isEmpty else { return }
         muter.start(devices: HAL.outputDevices())
-        for selector in [kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyDevices] {
-            if let listener = HALListener(id: HAL.system, address: HAL.address(selector), changed: { [weak self] in
-                self?.scheduleRefresh()
-            }) { systemListeners.append(listener) }
-        }
-        refreshDevices()
+        if let listener = HALListener(id: HAL.system, address: HAL.address(kAudioHardwarePropertyDevices), changed: { [weak self] in
+            self?.scheduleRouting("device list")
+        }) { systemListeners.append(listener) }
+        evaluate(.evaluate, trigger: "launch")
     }
 
     func stopMonitoring() {
         refreshTask?.cancel()
-        refreshTask = nil
         deviceListeners.removeAll()
         jackListeners.removeAll()
         systemListeners.removeAll()
@@ -69,15 +68,14 @@ final class MacOutputBackend: OutputBackend {
     }
 
     func select(_ uid: String?) {
-        manualUID = uid
         UserDefaults.standard.set(uid, forKey: "MacOutputDeviceUID")
-        refreshDevices(event: .pickerChanged)
+        evaluate(.pick(uid), trigger: "picker")
     }
 
     func setExclusiveEnabled(_ enabled: Bool) {
         exclusiveEnabled = enabled
         UserDefaults.standard.set(enabled, forKey: "MacExclusiveOutput")
-        if !enabled { refreshDevices(event: .exclusiveDisabled) }
+        evaluate(.exclusiveChanged(enabled), trigger: "exclusive toggle")
     }
 
     func setReleaseWhenPaused(_ release: Bool) {
@@ -91,176 +89,134 @@ final class MacOutputBackend: OutputBackend {
         updateOtherMutes()
     }
 
-    private func trackDefaultEffect(_ action: () -> Bool) {
-        let ids = Set(HAL.outputDevices().map(\.id))
-        let before = HAL.defaultOutput()
-        guard action() else { return }
-        let after = HAL.defaultOutput()
-        expectedDefault = DefaultExpectation(outputs: ids, previousDefault: before,
-                                             deadline: .now() + .seconds(1),
-                                             observedResult: before != after ? after : expectedDefault.flatMap {
-                                                 $0.outputs == ids && $0.observedResult == before ? before : nil
-                                             })
-    }
-
     private func updateOtherMutes() {
         let outputs = HAL.outputDevices()
-        trackDefaultEffect {
-            if muteOtherOutputs, let hoggedDevice {
-                return muter.mute(outputs.filter { $0.id != hoggedDevice })
-            } else {
-                return muter.restore(outputs)
-            }
+        if muteOtherOutputs, let hoggedDevice {
+            _ = muter.mute(outputs.filter { $0.id != hoggedDevice })
+        } else {
+            _ = muter.restore(outputs)
         }
     }
 
-    private func scheduleRefresh() {
+    private func snapshot() -> [String: Bool] {
+        devices = HAL.outputDevices()
+        let jacks = Dictionary(uniqueKeysWithValues: devices.filter(\.builtIn).compactMap { device in
+            HAL.jackConnected(device.id).map { (device.uid, $0) }
+        })
+        _ = router.receive(.snapshot(devices.map(\.route), jacks: jacks))
+        if let active = router.target, !router.isAvailable(active) { onRouteLost?() }
+        watchJacks()
+        return jacks
+    }
+
+    private func scheduleRouting(_ trigger: String) {
+        _ = snapshot()
+        pendingTriggers.insert(trigger)
         refreshTask?.cancel()
         refreshTask = Task { [weak self] in
-            // The default and device-alive events may be published in either order.
-            try? await Task.sleep(for: .milliseconds(100))
-            if !Task.isCancelled { self?.refreshDevices() }
+            try? await Task.sleep(for: .milliseconds(150))
+            guard let self, !Task.isCancelled else { return }
+            self.evaluate(.evaluate, trigger: self.pendingTriggers.sorted().joined(separator: ", "))
         }
     }
 
-    private func refreshDevices(event: OutputPolicy.DeviceEvent = .hardwareChanged) {
-        let previous = device
-        let previousIDs = Set(devices.map(\.id))
-        devices = HAL.outputDevices()
-        let ids = Set(devices.map(\.id))
-        let currentDefault = HAL.defaultOutput()
-        let defaultChanged = observedDefault != currentDefault
-        observedDefault = currentDefault
-        let defaultUID = devices.first { $0.id == currentDefault }?.uid
-        let boundAlive = previous.map { bound in
-            devices.contains { $0.id == bound.id } && HAL.isAlive(bound.id)
-        } ?? true
-        let newJackStates = Dictionary(uniqueKeysWithValues: devices.filter { $0.builtIn || $0.id == previous?.id }.compactMap { device in
-            HAL.jackConnected(device.id).map { (device.id, $0) }
-        })
-        let jackChanged = newJackStates.contains { id, connected in
-            jackStates[id].map { $0 != connected } ?? false
-        }
-        let jackRemoved = previous.map { jackStates[$0.id] == true && newJackStates[$0.id] == false } ?? false
-        jackStates = newJackStates
-        let now = DispatchTime.now()
-        if let pendingTopology, pendingTopology.deadline < now { self.pendingTopology = nil }
-        let defaultFollowsTopology = defaultChanged && pendingTopology.map {
-            $0.added.contains(currentDefault) || $0.jackChanged
-        } == true
-        if previous != nil, !defaultChanged {
-            let added = ids.subtracting(previousIDs)
-            let jackAwaitsDefault = jackChanged && previous?.id == currentDefault
-            if !added.isEmpty || jackAwaitsDefault {
-                pendingTopology = (added.union(pendingTopology?.added ?? []),
-                                   jackAwaitsDefault || pendingTopology?.jackChanged == true, now + .seconds(1))
-            }
-        } else if defaultFollowsTopology {
-            pendingTopology = nil
-        }
-        let topologyChanged = ids != previousIDs || jackChanged || !boundAlive || defaultFollowsTopology
-        let expected = expectedDefault
-        if topologyChanged || defaultChanged { expectedDefault = nil }
-        let possiblySelfCaused = expected.map {
-            now <= $0.deadline && $0.outputs == ids &&
-            ($0.observedResult.map { $0 == currentDefault } ?? ($0.previousDefault != currentDefault))
-        } ?? false
-        let defaultWasAdded = ids.contains(currentDefault) && !previousIDs.contains(currentDefault)
-        let manualIsAvailable = manualUID.map { uid in devices.contains { $0.uid == uid } } ?? true
-        if event == .hardwareChanged, previous != nil, boundAlive,
-           manualIsAvailable, !defaultChanged, !jackChanged, !defaultWasAdded {
-            watchJacks()
-            updateOtherMutes()
-            onChange?(false, false, false)
-            return
-        }
-        let decision = OutputPolicy.deviceChange(jackRemoved ? .jackUnplugged : event,
-            state: .init(manualUID: manualUID, defaultUID: defaultUID, available: Set(devices.map(\.uid)),
-                         boundUID: previous?.uid, boundIsAlive: boundAlive, wasPlaying: isPlaybackRequested?() == true,
-                         holdsHog: hoggedDevice != nil, defaultChangeMayBeSelfCaused: possiblySelfCaused,
-                         topologyChanged: topologyChanged))
-        let target = devices.first { $0.uid == decision.targetUID }
-        if previous != nil && (decision.shouldPause || previous?.id != target?.id) { willRebind?() }
-        if decision.releaseHog || previous?.id != target?.id {
-            releaseHog()
-            if hoggedDevice != nil && target?.id != previous?.id {
-                onChange?(false, true, false)
-                return
+    @discardableResult
+    private func evaluate(_ event: OutputPolicy.RouteEvent, trigger: String, startRetry: Bool = false) -> Bool {
+        refreshTask?.cancel()
+        refreshTask = nil
+        pendingTriggers.removeAll()
+        let jacks = snapshot()
+        var next = router
+        let actions = next.receive(event)
+        #if DEBUG
+        let list = devices.map { "\($0.name)/\($0.uid)/\($0.id)" }.joined(separator: ", ")
+        let jackStates = jacks.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: ", ")
+        let target = next.target.map { "\($0.device.uid)/\($0.device.id)" } ?? "none"
+        Logger(subsystem: "sam.flac-player", category: "Routing").debug("Routing: trigger=\(trigger, privacy: .public) devices=[\(list, privacy: .public)] jacks=[\(jackStates, privacy: .public)] target=\(target, privacy: .public) reason=\(next.reason, privacy: .public)")
+        #else
+        _ = jacks
+        #endif
+        let shouldResume = isPlaybackRequested?() == true
+        var switched = false
+        var retried = false
+        for action in actions {
+            switch action {
+            case .bind(let route, let dropOutput):
+                if startRetry && route == nil { continue }
+                if device != nil { willRebind?(dropOutput) }
+                _ = routeGeneration.wrappingAdd(1, ordering: .releasing)
+                releaseHog()
+                guard hoggedDevice == nil else { return false }
+                device = route.flatMap { HAL.outputDevice(uid: $0.device.uid) }
+                if route != nil && device == nil {
+                    next.invalidateBinding()
+                    scheduleRouting("device changed during switch")
+                }
+                watchDevice()
+                switched = true
+                retried = startRetry && device != nil
+            case .changeExclusive(let enabled):
+                if !enabled { releaseHog() }
+                else if !switched && shouldResume { switched = true }
             }
         }
-        if decision.selectedUID != manualUID {
-            manualUID = decision.selectedUID
-            UserDefaults.standard.set(manualUID, forKey: "MacOutputDeviceUID")
-        }
-        device = target
-        let changed = previous?.id != device?.id
-        if changed {
-            watchDevice()
-        }
-        watchJacks()
+        router = next
         updateOtherMutes()
-        onChange?(changed, decision.shouldPause, decision.shouldResume)
+        if !startRetry { onChange?(switched, shouldResume) }
+        return retried
     }
 
     private func watchDevice() {
         deviceListeners.removeAll()
         guard let device else { return }
         if let listener = HALListener(id: device.id, address: HAL.address(kAudioDevicePropertyDeviceIsAlive), changed: { [weak self] in
-            self?.scheduleRefresh()
+            self?.scheduleRouting("active device availability")
         }) { deviceListeners.append(listener) }
-        let volume = HAL.volumeAddresses(device.id)
-        let mute = HAL.muteAddresses(device.id)
-        let addresses = [HAL.address(kAudioDevicePropertyNominalSampleRate)] + volume + mute
+        let addresses = [HAL.address(kAudioDevicePropertyNominalSampleRate)] + HAL.volumeAddresses(device.id) + HAL.muteAddresses(device.id)
         for address in addresses {
-            if let listener = HALListener(id: device.id, address: address, changed: { [weak self] in self?.onChange?(false, false, false) }) {
+            if let listener = HALListener(id: device.id, address: address, changed: { [weak self] in self?.onChange?(false, false) }) {
                 deviceListeners.append(listener)
             }
         }
     }
 
     private func watchJacks() {
-        let ids = Set(devices.filter { $0.builtIn || $0.id == device?.id }.map(\.id))
+        let ids = Set(devices.filter(\.builtIn).map(\.id))
         jackListeners = jackListeners.filter { ids.contains($0.key) }
-        jackStates = jackStates.filter { ids.contains($0.key) }
         let jack = HAL.address(kAudioDevicePropertyJackIsConnected, scope: kAudioDevicePropertyScopeOutput)
         for id in ids where jackListeners[id] == nil && HAL.has(id, jack) {
-            jackStates[id] = HAL.jackConnected(id)
-            jackListeners[id] = HALListener(id: id, address: jack, changed: { [weak self] in self?.scheduleRefresh() })
+            jackListeners[id] = HALListener(id: id, address: jack, changed: { [weak self] in self?.scheduleRouting("built-in jack") })
         }
     }
 
     func rebindAfterFailedStart(alreadyRetried: Bool) -> Bool {
-        let refreshed = HAL.outputDevices()
-        let currentDefault = HAL.defaultOutput()
-        let defaultUID = refreshed.first { $0.id == currentDefault }?.uid
-        guard let uid = OutputPolicy.startRetryTarget(defaultUID: defaultUID, alreadyRetried: alreadyRetried),
-              let target = refreshed.first(where: { $0.uid == uid }) else { return false }
-        devices = refreshed
-        releaseHog()
-        guard hoggedDevice == nil, HAL.isPresent(target.id) else { return false }
-        device = target
-        observedDefault = currentDefault
-        watchDevice()
-        watchJacks()
-        return true
+        evaluate(.startFailed(alreadyRetried: alreadyRetried), trigger: "start failure", startRetry: true)
     }
 
     func configure(for sampleRate: Double, bitDepth: Int, activate: Bool) async throws {
         guard let device else { throw PlaybackFailure("No Mac audio output is available.") }
         let id = device.id
-        if activate { try await self.activate(for: sampleRate) }
         try Task.checkCancellation()
         if let configuredRate, configuredRate.device == id, configuredRate.source == sampleRate, configuredRate.depth == bitDepth,
            configuredRate.nominal == HAL.nominalRate(id) { return }
+        let generation = routeGeneration.load(ordering: .acquiring)
         let nominal: Double? = await withCheckedContinuation { continuation in
-            configurationQueue.async {
+            configurationQueue.async { [self] in
+                guard routeGeneration.load(ordering: .acquiring) == generation else {
+                    continuation.resume(returning: nil)
+                    return
+                }
                 HAL.configureRate(id, source: sampleRate)
-                HAL.selectPhysicalFormat(id, bitDepth: bitDepth)
+                if routeGeneration.load(ordering: .acquiring) == generation {
+                    HAL.selectPhysicalFormat(id, bitDepth: bitDepth)
+                }
                 continuation.resume(returning: HAL.nominalRate(id))
             }
         }
         try Task.checkCancellation()
-        guard self.device?.id == id else { throw PlaybackFailure("The Mac audio output changed during setup.") }
+        guard routeGeneration.load(ordering: .acquiring) == generation, self.device?.id == id else {
+            throw CancellationError()
+        }
         configuredRate = (id, sampleRate, bitDepth, nominal)
     }
 
@@ -276,11 +232,7 @@ final class MacOutputBackend: OutputBackend {
         let pid = getpid()
         if hoggedDevice == device.id && HAL.get(device.id, address, initial: pid_t(-1)) == pid { return }
         if HAL.get(device.id, address, initial: pid_t(-1)) == -1 {
-            trackDefaultEffect {
-                let status = HAL.set(device.id, address, value: pid, onDevice: device.id)
-                HAL.log(status, "Could not take exclusive audio output")
-                return status == noErr
-            }
+            HAL.log(HAL.set(device.id, address, value: pid, onDevice: device.id), "Could not take exclusive audio output")
         }
         exclusive = HAL.get(device.id, address, initial: pid_t(-1)) == pid
         hoggedDevice = exclusive ? device.id : nil
@@ -299,11 +251,7 @@ final class MacOutputBackend: OutputBackend {
         if let id = hoggedDevice {
             let address = HAL.address(kAudioDevicePropertyHogMode)
             if HAL.isPresent(id), HAL.get(id, address, initial: pid_t(-1)) == getpid() {
-                trackDefaultEffect {
-                    let status = HAL.set(id, address, value: pid_t(-1), onDevice: id)
-                    HAL.log(status, "Could not release exclusive audio output")
-                    return status == noErr
-                }
+                HAL.log(HAL.set(id, address, value: pid_t(-1), onDevice: id), "Could not release exclusive audio output")
                 if HAL.isPresent(id), HAL.get(id, address, initial: pid_t(-1)) == getpid() { return }
             }
         }
@@ -350,18 +298,12 @@ final class MacOutputBackend: OutputBackend {
 
     func setHardwareMute(_ muted: Bool) {
         guard let device, HAL.isPresent(device.id) else { return }
-        trackDefaultEffect {
-            let desired = UInt32(muted ? 1 : 0)
-            var changed = false
-            for address in HAL.muteAddresses(device.id) {
-                guard let current = HAL.get(device.id, address, initial: UInt32(0)), current != desired else { continue }
-                let status = HAL.set(device.id, address, value: desired, onDevice: device.id)
-                HAL.log(status, "Could not set hardware mute")
-                if status == noErr { changed = true }
-            }
-            return changed
+        let desired = UInt32(muted ? 1 : 0)
+        for address in HAL.muteAddresses(device.id) {
+            guard let current = HAL.get(device.id, address, initial: UInt32(0)), current != desired else { continue }
+            HAL.log(HAL.set(device.id, address, value: desired, onDevice: device.id), "Could not set hardware mute")
         }
-        onChange?(false, false, false)
+        onChange?(false, false)
     }
 
     func setHardwareVolume(_ volume: Double) {
@@ -370,26 +312,48 @@ final class MacOutputBackend: OutputBackend {
             HAL.log(HAL.set(device.id, address, value: Float32(OutputPolicy.boundedHardwareVolume(volume)), onDevice: device.id),
                     "Could not set hardware volume")
         }
-        onChange?(false, false, false)
+        onChange?(false, false)
     }
 
     func makeUnit() throws -> AudioComponentInstance {
         guard let device else { throw PlaybackFailure("No Mac audio output is available.") }
-        var id = device.id
+        guard let current = HAL.outputDevice(uid: device.uid), current.id == device.id else {
+            scheduleRouting("device changed before binding")
+            throw CancellationError()
+        }
         let unit = try makeOutputUnit(subtype: kAudioUnitSubType_HALOutput)
         var disabled: UInt32 = 0
         do {
             try PlaybackFailure.check(AudioUnitSetProperty(unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Input, 1,
                                                           &disabled, UInt32(MemoryLayout<UInt32>.size)),
                                       "Could not configure the Mac audio output.")
-            try PlaybackFailure.check(AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
-                                                          &id, UInt32(MemoryLayout<AudioDeviceID>.size)),
-                                      "Could not connect to the selected Mac audio output.")
+            try bind(unit, device: current)
         } catch {
             AudioComponentInstanceDispose(unit)
             throw error
         }
         return unit
+    }
+
+    private func bind(_ unit: AudioComponentInstance, device: MacOutputDevice) throws {
+        for attempt in 0...1 {
+            var expected = device.id
+            var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+            try PlaybackFailure.check(AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
+                                                          &expected, size),
+                                      "Could not connect to the selected Mac audio output.")
+            var actual = AudioDeviceID(kAudioObjectUnknown)
+            try PlaybackFailure.check(AudioUnitGetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
+                                                          &actual, &size), "Could not verify the selected Mac audio output.")
+            if actual == expected { return }
+            Logger(subsystem: "sam.flac-player", category: "Routing")
+                .warning("AUHAL bind mismatch for \(device.uid, privacy: .public): expected \(expected), got \(actual); retrying: \(attempt == 0)")
+            if let current = HAL.outputDevice(uid: device.uid), current.id != device.id {
+                scheduleRouting("device ID changed during binding")
+                throw CancellationError()
+            }
+        }
+        throw PlaybackFailure("Could not verify the selected Mac audio output.")
     }
 
     func renderRate(for fileRate: Double, unit: AudioComponentInstance) throws -> Double {
@@ -504,10 +468,6 @@ private final class OtherOutputsMuter {
 private enum HAL {
     static let system = AudioObjectID(kAudioObjectSystemObject)
 
-    static func defaultOutput() -> AudioDeviceID {
-        get(system, address(kAudioHardwarePropertyDefaultOutputDevice), initial: AudioDeviceID(kAudioObjectUnknown)) ?? AudioDeviceID(kAudioObjectUnknown)
-    }
-
     static func address(_ selector: AudioObjectPropertySelector,
                         scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,
                         element: AudioObjectPropertyElement = kAudioObjectPropertyElementMain) -> AudioObjectPropertyAddress {
@@ -580,11 +540,22 @@ private enum HAL {
                   let name = string(id, kAudioObjectPropertyName) else { return nil }
             let transport = get(id, address(kAudioDevicePropertyTransportType), initial: UInt32(0)) ?? 0
             let physical = transport != 0 && transport != kAudioDeviceTransportTypeVirtual && transport != kAudioDeviceTransportTypeAggregate
+            let builtIn = transport == kAudioDeviceTransportTypeBuiltIn
+            let headphones = builtIn && (uid == "BuiltInHeadphoneOutputDevice" || outputStreams(id).contains {
+                get($0, address(kAudioStreamPropertyTerminalType), initial: UInt32(0)) == kAudioStreamTerminalTypeHeadphones
+            })
             return MacOutputDevice(id: id, uid: uid, name: name,
-                                   physical: physical, builtIn: transport == kAudioDeviceTransportTypeBuiltIn,
+                                   physical: physical, builtIn: builtIn, builtInHeadphones: headphones,
                                    wireless: transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE,
                                    airPlay: transport == kAudioDeviceTransportTypeAirPlay)
-        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        }.sorted {
+            let order = $0.name.localizedStandardCompare($1.name)
+            return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
+        }
+    }
+
+    static func outputDevice(uid: String) -> MacOutputDevice? {
+        outputDevices().first { $0.uid == uid }
     }
 
     private static func string(_ id: AudioObjectID, _ selector: AudioObjectPropertySelector) -> String? {

@@ -254,39 +254,85 @@ final class FoundationTests: XCTestCase {
         XCTAssertNil(OutputPolicy.sampleRate(for: 44_100, supported: []))
     }
 
-    func testOutputDevicePolicyFollowsDefaultOnlyWhenNotOverriddenAndRemovalWins() {
-        func route(_ manual: String?, defaultUID: String?, available: Set<String> = ["A", "B"], alive: Bool = true,
-                   playing: Bool = true, hog: Bool = false, selfCaused: Bool = false, topologyChanged: Bool = false,
-                   event: OutputPolicy.DeviceEvent = .hardwareChanged) -> OutputPolicy.DeviceDecision {
-            OutputPolicy.deviceChange(event, state: .init(manualUID: manual, defaultUID: defaultUID, available: available,
-                                                          boundUID: "A", boundIsAlive: alive, wasPlaying: playing, holdsHog: hog,
-                                                          defaultChangeMayBeSelfCaused: selfCaused, topologyChanged: topologyChanged))
+    private typealias RouteDevice = OutputPolicy.RouteDevice
+    private let speakers = RouteDevice(uid: "speakers", id: 5, kind: .builtInSpeakers)
+    private let headphones = RouteDevice(uid: "headphones", id: 8, kind: .builtInHeadphones)
+
+    func testAutomaticRoutingReplaysJackChangesAndIgnoresDefaultFlips() {
+        var router = OutputPolicy.Router(manualUID: nil)
+        for (index, plugged) in [true, false, true, false, true].enumerated() {
+            let hardware: OutputPolicy.RouteEvent = .snapshot([speakers, headphones], jacks: ["headphones": plugged])
+            XCTAssertTrue(router.receive(hardware).isEmpty)
+            XCTAssertEqual(router.receive(.evaluate), [.bind(.init(device: plugged ? headphones : speakers, jackConnected: false),
+                                                           dropOutput: index > 0 && !plugged)])
+            // A default flip supplies no router input; unchanged hardware snapshots still do nothing.
+            XCTAssertTrue(router.receive(hardware).isEmpty)
+            XCTAssertTrue(router.receive(.evaluate).isEmpty)
         }
-        XCTAssertEqual(route(nil, defaultUID: "B"), .init(selectedUID: nil, targetUID: "B", shouldPause: false, shouldResume: true))
-        XCTAssertEqual(route(nil, defaultUID: "B", playing: false), .init(selectedUID: nil, targetUID: "B", shouldPause: false, shouldResume: false))
-        XCTAssertEqual(route("A", defaultUID: "B"), .init(selectedUID: "A", targetUID: "A", shouldPause: false, shouldResume: false))
-        XCTAssertEqual(route("A", defaultUID: "B", available: ["B"], alive: false),
-                       .init(selectedUID: nil, targetUID: "B", shouldPause: true, shouldResume: false))
-        XCTAssertEqual(route(nil, defaultUID: "B", available: ["B"], alive: false),
-                       .init(selectedUID: nil, targetUID: "B", shouldPause: true, shouldResume: false))
-        XCTAssertEqual(route(nil, defaultUID: "B", hog: true, selfCaused: true),
-                       .init(selectedUID: nil, targetUID: "A", shouldPause: false, shouldResume: false))
-        XCTAssertEqual(route(nil, defaultUID: "B", hog: true, selfCaused: true, topologyChanged: true),
-                       .init(selectedUID: nil, targetUID: "B", shouldPause: false, shouldResume: true, releaseHog: true))
-        XCTAssertEqual(route(nil, defaultUID: "B", hog: true),
-                       .init(selectedUID: nil, targetUID: "B", shouldPause: false, shouldResume: true, releaseHog: true))
-        XCTAssertEqual(route(nil, defaultUID: "B", hog: true, event: .jackUnplugged),
-                       .init(selectedUID: nil, targetUID: "B", shouldPause: true, shouldResume: false, releaseHog: true))
-        XCTAssertEqual(route("B", defaultUID: "A", hog: true, event: .pickerChanged),
-                       .init(selectedUID: "B", targetUID: "B", shouldPause: false, shouldResume: true, releaseHog: true))
-        XCTAssertEqual(route(nil, defaultUID: "B", hog: true, event: .exclusiveDisabled),
-                       .init(selectedUID: nil, targetUID: "B", shouldPause: false, shouldResume: true, releaseHog: true))
     }
 
-    func testOutputStartFailureRetriesOnDefaultThenStops() {
-        XCTAssertEqual(OutputPolicy.startRetryTarget(defaultUID: "headphones", alreadyRetried: false), "headphones")
-        XCTAssertNil(OutputPolicy.startRetryTarget(defaultUID: "headphones", alreadyRetried: true))
-        XCTAssertNil(OutputPolicy.startRetryTarget(defaultUID: nil, alreadyRetried: false))
+    func testManualRouteFallsBackAndReturnsByUID() {
+        let dac = RouteDevice(uid: "DAC", id: 12, kind: .external)
+        let replugged = RouteDevice(uid: dac.uid, id: 18, kind: .external)
+        var router = OutputPolicy.Router(manualUID: nil)
+        _ = router.receive(.snapshot([speakers, dac], jacks: [:]))
+        _ = router.receive(.pick(dac.uid))
+        XCTAssertEqual(router.target?.device, dac)
+        _ = router.receive(.snapshot([speakers], jacks: [:]))
+        XCTAssertEqual(router.receive(.evaluate), [.bind(.init(device: speakers, jackConnected: false), dropOutput: true)])
+        XCTAssertEqual(router.manualUID, dac.uid)
+        _ = router.receive(.snapshot([speakers, replugged], jacks: [:]))
+        XCTAssertEqual(router.receive(.evaluate), [.bind(.init(device: replugged, jackConnected: false), dropOutput: false)])
+    }
+
+    func testAirPodsTakeOverFromBuiltInJack() {
+        var router = OutputPolicy.Router(manualUID: nil)
+        let airPods = RouteDevice(uid: "AirPods", id: 12, kind: .external)
+        _ = router.receive(.snapshot([speakers, headphones], jacks: ["headphones": true]))
+        _ = router.receive(.evaluate)
+        XCTAssertEqual(router.target?.device, headphones)
+        _ = router.receive(.snapshot([speakers, headphones, airPods], jacks: ["headphones": true]))
+        XCTAssertEqual(router.receive(.evaluate), [.bind(.init(device: airPods, jackConnected: false), dropOutput: false)])
+    }
+
+    func testNewPhysicalOutputsBeatLaunchDevicesAndVirtualRequiresManualPick() {
+        let launch = RouteDevice(uid: "launch DAC", id: 50, kind: .external)
+        let older = RouteDevice(uid: "older DAC", id: 25, kind: .external)
+        let next = RouteDevice(uid: "new DAC", id: 10, kind: .external)
+        let virtual = RouteDevice(uid: "loopback", id: 95, kind: .manualOnly)
+        var router = OutputPolicy.Router(manualUID: nil)
+        _ = router.receive(.snapshot([speakers, launch, older, virtual], jacks: [:]))
+        _ = router.receive(.evaluate)
+        XCTAssertEqual(router.target?.device, launch)
+        _ = router.receive(.snapshot([speakers, launch, older, virtual, next], jacks: [:]))
+        _ = router.receive(.evaluate)
+        XCTAssertEqual(router.target?.device, next)
+        _ = router.receive(.pick(virtual.uid))
+        XCTAssertEqual(router.target?.device, virtual)
+    }
+
+    func testOutputBurstCoalescesToLatestRouteAndPreservesRemoval() {
+        var router = OutputPolicy.Router(manualUID: nil)
+        let first = RouteDevice(uid: "first", id: 20, kind: .external)
+        let last = RouteDevice(uid: "last", id: 15, kind: .external)
+        _ = router.receive(.snapshot([first], jacks: [:]))
+        _ = router.receive(.evaluate)
+        XCTAssertTrue(router.receive(.snapshot([speakers], jacks: [:])).isEmpty)
+        XCTAssertTrue(router.receive(.snapshot([speakers, first], jacks: [:])).isEmpty)
+        XCTAssertTrue(router.receive(.snapshot([speakers, first, last], jacks: [:])).isEmpty)
+        XCTAssertEqual(router.receive(.evaluate), [.bind(.init(device: last, jackConnected: false), dropOutput: true)])
+        XCTAssertTrue(router.receive(.evaluate).isEmpty)
+    }
+
+    func testOutputStartFailureRetriesAutomaticThenStops() {
+        let manual = RouteDevice(uid: "manual", id: 25, kind: .manualOnly)
+        var router = OutputPolicy.Router(manualUID: manual.uid)
+        _ = router.receive(.snapshot([speakers, manual], jacks: [:]))
+        _ = router.receive(.evaluate)
+        XCTAssertEqual(router.receive(.startFailed(alreadyRetried: false)),
+                       [.bind(.init(device: speakers, jackConnected: false), dropOutput: false)])
+        XCTAssertEqual(router.manualUID, manual.uid)
+        XCTAssertTrue(router.receive(.startFailed(alreadyRetried: true)).isEmpty)
     }
 
     func testOutputMuteJournalRecoversOnlyOutstandingControls() throws {
