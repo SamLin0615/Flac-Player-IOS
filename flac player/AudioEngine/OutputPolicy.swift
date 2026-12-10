@@ -12,19 +12,37 @@ enum OutputPolicy {
         return multiples.max() ?? rates.map(\.upperBound).max()
     }
 
+    enum DeviceEvent {
+        case hardwareChanged, jackUnplugged, pickerChanged, exclusiveDisabled
+    }
+
+    struct DeviceState {
+        let manualUID: String?
+        let defaultUID: String?
+        let available: Set<String>
+        let boundUID: String?
+        let boundIsAlive: Bool
+        let wasPlaying: Bool
+        var holdsHog = false
+    }
+
     struct DeviceDecision: Equatable {
         let selectedUID: String?
         let targetUID: String?
         let shouldPause: Bool
         let shouldResume: Bool
+        var releaseHog = false
     }
 
-    static func deviceChange(manualUID: String?, defaultUID: String?, available: Set<String>,
-                             boundUID: String?, boundIsAlive: Bool, wasPlaying: Bool) -> DeviceDecision {
-        let selected = manualUID.flatMap { available.contains($0) ? $0 : nil }
-        let target = selected ?? defaultUID.flatMap { available.contains($0) ? $0 : nil }
-        let removed = (boundUID != nil && !boundIsAlive) || (manualUID != nil && selected == nil)
-        return DeviceDecision(selectedUID: selected, targetUID: target, shouldPause: removed,
-                              shouldResume: wasPlaying && !removed && target != nil && target != boundUID)
+    static func deviceChange(_ event: DeviceEvent, state: DeviceState) -> DeviceDecision {
+        let selected = state.manualUID.flatMap { state.available.contains($0) ? $0 : nil }
+        let removed = (state.boundUID != nil && !state.boundIsAlive) || (state.manualUID != nil && selected == nil)
+        let shouldPause = removed || event == .jackUnplugged
+        let holdBinding = state.holdsHog && event == .hardwareChanged && !removed
+        let target = holdBinding ? state.boundUID : selected ?? state.defaultUID.flatMap { state.available.contains($0) ? $0 : nil }
+        let rebind = target != state.boundUID
+        return DeviceDecision(selectedUID: selected, targetUID: target, shouldPause: shouldPause,
+                              shouldResume: state.wasPlaying && !shouldPause && target != nil && rebind,
+                              releaseHog: state.holdsHog && (shouldPause || rebind || event == .exclusiveDisabled))
     }
 }

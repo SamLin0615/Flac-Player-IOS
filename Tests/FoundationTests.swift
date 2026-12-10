@@ -248,9 +248,9 @@ final class FoundationTests: XCTestCase {
 
     func testOutputDevicePolicyFollowsDefaultOnlyWhenNotOverriddenAndRemovalWins() {
         func route(_ manual: String?, defaultUID: String?, available: Set<String> = ["A", "B"], alive: Bool = true,
-                   playing: Bool = true) -> OutputPolicy.DeviceDecision {
-            OutputPolicy.deviceChange(manualUID: manual, defaultUID: defaultUID, available: available,
-                                      boundUID: "A", boundIsAlive: alive, wasPlaying: playing)
+                   playing: Bool = true, hog: Bool = false, event: OutputPolicy.DeviceEvent = .hardwareChanged) -> OutputPolicy.DeviceDecision {
+            OutputPolicy.deviceChange(event, state: .init(manualUID: manual, defaultUID: defaultUID, available: available,
+                                                          boundUID: "A", boundIsAlive: alive, wasPlaying: playing, holdsHog: hog))
         }
         XCTAssertEqual(route(nil, defaultUID: "B"), .init(selectedUID: nil, targetUID: "B", shouldPause: false, shouldResume: true))
         XCTAssertEqual(route(nil, defaultUID: "B", playing: false), .init(selectedUID: nil, targetUID: "B", shouldPause: false, shouldResume: false))
@@ -259,6 +259,14 @@ final class FoundationTests: XCTestCase {
                        .init(selectedUID: nil, targetUID: "B", shouldPause: true, shouldResume: false))
         XCTAssertEqual(route(nil, defaultUID: "B", available: ["B"], alive: false),
                        .init(selectedUID: nil, targetUID: "B", shouldPause: true, shouldResume: false))
+        XCTAssertEqual(route(nil, defaultUID: "B", hog: true),
+                       .init(selectedUID: nil, targetUID: "A", shouldPause: false, shouldResume: false))
+        XCTAssertEqual(route(nil, defaultUID: "B", hog: true, event: .jackUnplugged),
+                       .init(selectedUID: nil, targetUID: "B", shouldPause: true, shouldResume: false, releaseHog: true))
+        XCTAssertEqual(route("B", defaultUID: "A", hog: true, event: .pickerChanged),
+                       .init(selectedUID: "B", targetUID: "B", shouldPause: false, shouldResume: true, releaseHog: true))
+        XCTAssertEqual(route(nil, defaultUID: "B", hog: true, event: .exclusiveDisabled),
+                       .init(selectedUID: nil, targetUID: "B", shouldPause: false, shouldResume: true, releaseHog: true))
     }
 
     func testUnityRenderingIsBitExactFor16And24BitPCMWithFlatOrBypassedEQ() throws {

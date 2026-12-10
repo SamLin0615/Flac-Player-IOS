@@ -25,6 +25,7 @@ final class MacOutputBackend: OutputBackend {
     var onChange: ((Bool, Bool, Bool) -> Void)?
     var isPlaybackRequested: (() -> Bool)?
     private var hoggedDevice: AudioDeviceID?
+    private var configuredRate: (device: AudioDeviceID, source: Double, depth: Int, nominal: Double?)?
     private var systemListeners: [HALListener] = []
     private var deviceListeners: [HALListener] = []
     private var jackConnected: Bool?
@@ -52,13 +53,13 @@ final class MacOutputBackend: OutputBackend {
     func select(_ uid: String?) {
         manualUID = uid
         UserDefaults.standard.set(uid, forKey: "MacOutputDeviceUID")
-        refreshDevices()
+        refreshDevices(event: .pickerChanged)
     }
 
     func setExclusiveEnabled(_ enabled: Bool) {
         exclusiveEnabled = enabled
         UserDefaults.standard.set(enabled, forKey: "MacExclusiveOutput")
-        if !enabled { releaseHog() }
+        if !enabled { refreshDevices(event: .exclusiveDisabled) }
     }
 
     func setReleaseWhenPaused(_ release: Bool) {
@@ -75,7 +76,7 @@ final class MacOutputBackend: OutputBackend {
         }
     }
 
-    private func refreshDevices() {
+    private func refreshDevices(event: OutputPolicy.DeviceEvent = .hardwareChanged) {
         let previous = device
         devices = HAL.outputDevices()
         let currentDefault = HAL.get(HAL.system, HAL.address(kAudioHardwarePropertyDefaultOutputDevice), initial: AudioDeviceID(kAudioObjectUnknown))
@@ -84,14 +85,23 @@ final class MacOutputBackend: OutputBackend {
             devices.contains { $0.id == bound.id } && HAL.isAlive(bound.id)
         } ?? true
         let jackRemoved = jackConnected == true && previous.flatMap { HAL.jackConnected($0.id) } == false
-        let decision = OutputPolicy.deviceChange(manualUID: manualUID, defaultUID: defaultUID,
-                                                 available: Set(devices.map(\.uid)), boundUID: previous?.uid,
-                                                 boundIsAlive: boundAlive, wasPlaying: isPlaybackRequested?() == true)
+        let decision = OutputPolicy.deviceChange(jackRemoved ? .jackUnplugged : event,
+            state: .init(manualUID: manualUID, defaultUID: defaultUID, available: Set(devices.map(\.uid)),
+                         boundUID: previous?.uid, boundIsAlive: boundAlive, wasPlaying: isPlaybackRequested?() == true,
+                         holdsHog: hoggedDevice != nil))
+        let target = devices.first { $0.uid == decision.targetUID }
+        if decision.releaseHog || previous?.id != target?.id {
+            releaseHog()
+            if hoggedDevice != nil && target?.id != previous?.id {
+                onChange?(false, decision.shouldPause, false)
+                return
+            }
+        }
         if decision.selectedUID != manualUID {
             manualUID = decision.selectedUID
             UserDefaults.standard.set(manualUID, forKey: "MacOutputDeviceUID")
         }
-        device = devices.first { $0.uid == decision.targetUID }
+        device = target
         let changed = previous?.id != device?.id
         jackConnected = device.flatMap { HAL.jackConnected($0.id) }
         if changed {
@@ -127,23 +137,31 @@ final class MacOutputBackend: OutputBackend {
         let id = device.id
         if activate { try await self.activate(for: sampleRate) }
         try Task.checkCancellation()
-        await withCheckedContinuation { continuation in
+        if let configuredRate, configuredRate.device == id, configuredRate.source == sampleRate, configuredRate.depth == bitDepth,
+           configuredRate.nominal == HAL.nominalRate(id) { return }
+        let nominal: Double? = await withCheckedContinuation { continuation in
             configurationQueue.async {
                 HAL.configureRate(id, source: sampleRate)
                 HAL.selectPhysicalFormat(id, bitDepth: bitDepth)
-                continuation.resume()
+                continuation.resume(returning: HAL.nominalRate(id))
             }
         }
         try Task.checkCancellation()
         guard self.device?.id == id else { throw PlaybackFailure("The Mac audio output changed during setup.") }
+        configuredRate = (id, sampleRate, bitDepth, nominal)
     }
 
     func activate(for sampleRate: Double) async throws {
         try Task.checkCancellation()
         guard let device, HAL.isAlive(device.id) else { throw PlaybackFailure("The selected Mac audio output is disconnected.") }
         guard exclusiveEnabled, device.physical else { releaseHog(); return }
+        if hoggedDevice != nil && hoggedDevice != device.id {
+            releaseHog()
+            guard hoggedDevice == nil else { throw PlaybackFailure("Could not release the previous exclusive output.") }
+        }
         let address = HAL.address(kAudioDevicePropertyHogMode)
         let pid = getpid()
+        if hoggedDevice == device.id && HAL.get(device.id, address, initial: pid_t(-1)) == pid { return }
         if HAL.get(device.id, address, initial: pid_t(-1)) == -1 {
             HAL.log(HAL.set(device.id, address, value: pid), "Could not take exclusive audio output")
         }
@@ -168,6 +186,7 @@ final class MacOutputBackend: OutputBackend {
         }
         hoggedDevice = nil
         exclusive = false
+        configuredRate = nil
     }
 
     var actualRate: Double? {

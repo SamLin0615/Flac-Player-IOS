@@ -90,6 +90,10 @@ private final class PlaybackContext: @unchecked Sendable {
 
 @MainActor
 final class FLACPlayer: ObservableObject {
+    private final class RenderBinding {
+        var context: Unmanaged<PlaybackContext>?
+    }
+
     @Published private(set) var playbackError: String?
     @Published private(set) var signalPath: SignalPath?
     @Published private(set) var isPlaying = false
@@ -125,8 +129,12 @@ final class FLACPlayer: ObservableObject {
     private var changingQueue = false
     private var restored = false
     private var audioUnit: AudioComponentInstance?
+    private let renderBinding = RenderBinding()
+    private var rateConverter: AudioComponentInstance?
+    private var unitRenderRate: Double?
     #if os(macOS)
     private let output = MacOutputBackend()
+    private var unitDeviceID: UInt32?
     #else
     private let output: OutputBackend = IOSOutputBackend()
     #endif
@@ -270,7 +278,7 @@ final class FLACPlayer: ObservableObject {
     func setHardwareVolume(_ value: Double) { output.setHardwareVolume(value) }
     func setExclusiveOutputEnabled(_ enabled: Bool) {
         output.setExclusiveEnabled(enabled)
-        if wantsPlayback || isPlaying { outputChanged(changed: true, removed: false) }
+        if enabled && (wantsPlayback || isPlaying) { outputChanged(changed: true, removed: false) }
         else { outputChanged(changed: false, removed: false) }
     }
     func setReleasePausedOutput(_ release: Bool) {
@@ -550,12 +558,20 @@ final class FLACPlayer: ObservableObject {
         if continuingPlay, let context = context {
             playedSeconds = Double(context.transport.playedFrames.load(ordering: .relaxed)) / context.sampleRate
         }
+        let song = resolveSong?(queue[index].id) ?? queue[index]
+        #if os(macOS)
+        let keepOutput = audioUnit != nil && unitDeviceID == output.device?.id &&
+            context?.sampleRate == song.sampleRate && context?.channels == song.channels &&
+            currentSong?.bitDepth == song.bitDepth && context?.renderRate == output.actualRate
+        tearDown(keepOutput: keepOutput)
+        if !autoplay { output.pause() }
+        #else
         tearDown()
         output.deactivate()
+        #endif
         isPlaying = false
         stopTimers()
         currentIndex = index
-        let song = resolveSong?(queue[index].id) ?? queue[index]
         currentSong = song
         currentAmplitude = song.amplitudeData
         currentTime = max(0, min(position, song.duration))
@@ -614,7 +630,19 @@ final class FLACPlayer: ObservableObject {
         eqEngine.setSampleRate(song.sampleRate)
         eqEngine.reset()
         publishReplayGain()
-        try setupAudioUnit(context, channels: channels)
+        renderBinding.context = Unmanaged.passUnretained(context)
+        if audioUnit == nil {
+            try setupAudioUnit(context, channels: channels)
+        } else {
+            context.renderRate = unitRenderRate
+            context.rateConverter = rateConverter
+            if let rateConverter {
+                try PlaybackFailure.check(AudioUnitReset(rateConverter, kAudioUnitScope_Global, 0), "Could not reset the sample-rate converter.")
+            }
+            #if DEBUG
+            context.deadlineRate = context.renderRate ?? context.sampleRate
+            #endif
+        }
         let onReadFailure: @Sendable (PlaybackFailure, Int64) -> Void = { [weak self] failure, generation in
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.context === context, context.transport.seek.load()?.generation == generation else { return }
@@ -645,7 +673,7 @@ final class FLACPlayer: ObservableObject {
         publishSignalPath()
     }
 
-    private func tearDown() {
+    private func tearDown(keepOutput: Bool = false) {
         cancelEndOfTrack()
         cancelSleepFadeWork()
         if let unit = audioUnit { AudioOutputUnitStop(unit) }
@@ -655,11 +683,14 @@ final class FLACPlayer: ObservableObject {
             context.wake.signal()
             context.readers.wait()
         }
-        if let unit = audioUnit {
-            AudioUnitUninitialize(unit); AudioComponentInstanceDispose(unit); audioUnit = nil
-        }
-        if let converter = context?.rateConverter {
-            AudioUnitUninitialize(converter); AudioComponentInstanceDispose(converter); context?.rateConverter = nil
+        renderBinding.context = nil
+        if !keepOutput {
+            if let unit = audioUnit {
+                AudioUnitUninitialize(unit); AudioComponentInstanceDispose(unit); audioUnit = nil
+            }
+            if let converter = rateConverter {
+                AudioUnitUninitialize(converter); AudioComponentInstanceDispose(converter); rateConverter = nil
+            }
         }
         if let context = context { ExtAudioFileDispose(context.file) }
         context = nil
@@ -675,8 +706,12 @@ final class FLACPlayer: ObservableObject {
     private func setupAudioUnit(_ context: PlaybackContext, channels: UInt32) throws {
         let unit = try output.makeUnit()
         audioUnit = unit
+        #if os(macOS)
+        unitDeviceID = output.device?.id
+        #endif
         let sampleRate = context.sampleRate
         let renderRate = try output.renderRate(for: sampleRate, unit: unit)
+        unitRenderRate = renderRate
         context.renderRate = renderRate
         #if DEBUG
         context.deadlineRate = renderRate
@@ -686,14 +721,15 @@ final class FLACPlayer: ObservableObject {
                                                        &format, UInt32(MemoryLayout.size(ofValue: format))),
                                   "Could not set the audio output format.")
         var callback = AURenderCallbackStruct(inputProc: { ref, _, _, _, frames, data in
-            let context = Unmanaged<PlaybackContext>.fromOpaque(ref).takeUnretainedValue()
+            let binding = Unmanaged<RenderBinding>.fromOpaque(ref).takeUnretainedValue()
+            guard let context = binding.context?.takeUnretainedValue() else { return kAudio_ParamError }
             if context.rateConverter == nil { context.outputQuantum.store(frames, ordering: .relaxed) }
             #if DEBUG
             let start = DispatchTime.now().uptimeNanoseconds
             defer { if context.rateConverter == nil { context.recordRender(start: start, frames: Int(frames)) } }
             #endif
             return context.render(data: data, frames: Int(frames))
-        }, inputProcRefCon: Unmanaged.passUnretained(context).toOpaque())
+        }, inputProcRefCon: Unmanaged.passUnretained(renderBinding).toOpaque())
         if renderRate != sampleRate {
             var description = AudioComponentDescription(componentType: kAudioUnitType_FormatConverter,
                 componentSubType: kAudioUnitSubType_AUConverter, componentManufacturer: kAudioUnitManufacturer_Apple,
@@ -701,7 +737,8 @@ final class FLACPlayer: ObservableObject {
             guard let component = AudioComponentFindNext(nil, &description) else {
                 throw PlaybackFailure("The system sample-rate converter is unavailable.")
             }
-            try PlaybackFailure.check(AudioComponentInstanceNew(component, &context.rateConverter), "Could not create the sample-rate converter.")
+            try PlaybackFailure.check(AudioComponentInstanceNew(component, &rateConverter), "Could not create the sample-rate converter.")
+            context.rateConverter = rateConverter
             guard let converter = context.rateConverter else { throw PlaybackFailure("The system did not return a sample-rate converter.") }
             var source = Self.format(sampleRate: sampleRate, channels: channels)
             let size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
@@ -714,7 +751,8 @@ final class FLACPlayer: ObservableObject {
                                       "Could not connect the sample-rate converter.")
             try PlaybackFailure.check(AudioUnitInitialize(converter), "Could not initialize the sample-rate converter.")
             callback = AURenderCallbackStruct(inputProc: { ref, flags, timestamp, _, frames, data in
-                let context = Unmanaged<PlaybackContext>.fromOpaque(ref).takeUnretainedValue()
+                let binding = Unmanaged<RenderBinding>.fromOpaque(ref).takeUnretainedValue()
+                guard let context = binding.context?.takeUnretainedValue() else { return kAudio_ParamError }
                 guard let converter = context.rateConverter, let data else { return kAudio_ParamError }
                 context.outputQuantum.store(frames, ordering: .relaxed)
                 #if DEBUG
@@ -722,7 +760,7 @@ final class FLACPlayer: ObservableObject {
                 defer { context.recordRender(start: start, frames: Int(frames)) }
                 #endif
                 return AudioUnitRender(converter, flags, timestamp, 0, frames, data)
-            }, inputProcRefCon: Unmanaged.passUnretained(context).toOpaque())
+            }, inputProcRefCon: Unmanaged.passUnretained(renderBinding).toOpaque())
         }
         try PlaybackFailure.check(AudioUnitSetProperty(unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0,
                                                        &callback, UInt32(MemoryLayout.size(ofValue: callback))),
