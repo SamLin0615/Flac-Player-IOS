@@ -22,6 +22,10 @@ enum OutputPolicy {
 
     enum RouteKind: Hashable {
         case external, builtInHeadphones, builtInSpeakers, manualOnly, airPlay, display
+
+        func allowsHog(enabled: Bool, physical: Bool, builtIn: Bool) -> Bool {
+            enabled && physical && self != .builtInSpeakers && (!builtIn || self == .builtInHeadphones)
+        }
     }
 
     struct RouteDevice: Hashable {
@@ -48,6 +52,13 @@ enum OutputPolicy {
     enum RouteAction: Equatable {
         case bind(RouteTarget?, dropOutput: Bool)
         case changeExclusive(Bool)
+    }
+
+    @discardableResult
+    static func replaceBinding(releaseHog: () -> Bool, bind: () -> Void) -> Bool {
+        guard releaseHog() else { return false }
+        bind()
+        return true
     }
 
     struct Router {
@@ -221,8 +232,28 @@ enum OutputPolicy {
 
         private var present: Set<Output> = []
         private var muted: Set<Output> = []
+        private var preparedTarget: Output?
+        private(set) var waitingForStart = false
+
+        mutating func beginSwitch() {
+            preparedTarget = nil
+            deferReconciliation()
+        }
+
+        mutating func deferReconciliation() { waitingForStart = true }
+        mutating func finishTransition() { waitingForStart = false }
+
+        mutating func prepareTarget(_ target: Output, restore: () -> Bool) -> Bool {
+            guard preparedTarget != target else { return true }
+            guard restore() else { return false }
+            preparedTarget = target
+            muted.remove(target)
+            present.insert(target)
+            return true
+        }
 
         mutating func reconcile(_ outputs: Set<Output>, hoggedUID: String?) -> (mute: Set<Output>, restore: Set<Output>) {
+            guard !waitingForStart else { return ([], []) }
             let desired: Set<Output> = if let hoggedUID { outputs.filter { $0.uid != hoggedUID } } else { [] }
             let restore = muted.union(outputs.subtracting(present)).intersection(outputs).subtracting(desired)
             let mute = desired.subtracting(muted)

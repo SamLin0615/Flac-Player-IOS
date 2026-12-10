@@ -36,7 +36,7 @@ final class MacOutputBackend: OutputBackend {
     var isPreparingPlayback: (() -> Bool)?
     var willRebind: ((Bool) -> Void)?
     var onHogChange: ((Bool) -> Void)?
-    private var hoggedDevice: AudioDeviceID?
+    private var hoggedDevice: MacOutputDevice?
     private var configuredRate: (device: AudioDeviceID, source: Double, depth: Int, nominal: Double?)?
     private var systemListeners: [HALListener] = []
     private var deviceListeners: [HALListener] = []
@@ -51,7 +51,6 @@ final class MacOutputBackend: OutputBackend {
     private var pendingTriggers: Set<String> = []
     private let muter = OtherOutputsMuter()
     private var muteState = OutputPolicy.MuteState()
-    private var pendingHogTransfer = false
     private struct UnitTrace {
         let device: MacOutputDevice
         let generation: UInt64
@@ -103,12 +102,17 @@ final class MacOutputBackend: OutputBackend {
     func setMuteOtherOutputs(_ enabled: Bool) {
         muteOtherOutputs = enabled
         UserDefaults.standard.set(enabled, forKey: "MacMuteOtherOutputs")
-        updateOtherMutes()
+        if !enabled && muteState.waitingForStart {
+            muter.restore(HAL.outputDevices(), generation: generation)
+            muteState = OutputPolicy.MuteState()
+            muteState.deferReconciliation()
+        } else {
+            updateOtherMutes()
+        }
     }
 
     func restoreAllOutputs() {
         releaseHog(restoringMutes: false)
-        pendingHogTransfer = false
         muter.restore(HAL.outputDevices(), generation: generation)
         muteState = OutputPolicy.MuteState()
         router.invalidateBinding()
@@ -116,12 +120,13 @@ final class MacOutputBackend: OutputBackend {
     }
 
     private func updateOtherMutes() {
-        if pendingHogTransfer && muteOtherOutputs { return }
+        guard !muteState.waitingForStart else { return }
         let outputs = HAL.outputDevices()
         func identity(_ output: MacOutputDevice) -> OutputPolicy.MuteState.Output {
             .init(uid: output.uid, id: output.id)
         }
-        let activeUID = muteOtherOutputs && device?.id == hoggedDevice ? device?.uid : nil
+        let activeUID = muteOtherOutputs && exclusive && device?.routeKind != .builtInSpeakers &&
+            device?.id == hoggedDevice?.id ? device?.uid : nil
         let changes = muteState.reconcile(Set(outputs.map(identity)), hoggedUID: activeUID)
         if !changes.restore.isEmpty {
             muter.restore(outputs.filter { changes.restore.contains(identity($0)) }, generation: generation)
@@ -211,6 +216,9 @@ final class MacOutputBackend: OutputBackend {
         let expected = generation
         try await waitUntilReady(for: device, generation: expected)
         guard router.preferredProbe == target else { throw CancellationError() }
+        guard device.routeKind != .builtInSpeakers || hoggedDevice == nil else {
+            throw PlaybackFailure("The built-in speakers cannot be probed while another output is hogged.")
+        }
         let unit = try makeUnit(for: device, isProbe: true)
         defer { disposeUnit(unit) }
         let rate = try renderRate(for: 0, unit: unit)
@@ -260,14 +268,15 @@ final class MacOutputBackend: OutputBackend {
             case .bind(let route, let dropOutput):
                 if device != nil { willRebind?(dropOutput) }
                 _ = routeGeneration.wrappingAdd(1, ordering: .releasing)
-                let transferringHog = hoggedDevice != nil || pendingHogTransfer
-                releaseHog(restoringMutes: false)
-                guard hoggedDevice == nil else { return }
-                device = route.flatMap { HAL.outputDevice(uid: $0.device.uid) }
-                pendingHogTransfer = transferringHog && shouldResume && exclusiveEnabled && device?.physical == true
+                let bound = OutputPolicy.replaceBinding(releaseHog: { releaseHog(restoringMutes: false) }, bind: {
+                    device = route.flatMap { HAL.outputDevice(uid: $0.device.uid) }
+                })
+                if !bound { device = nil }
+                muteState.beginSwitch()
+                if !bound || !shouldResume || device == nil { muteState.finishTransition() }
                 if route != nil && device == nil {
                     next.invalidateBinding()
-                    refreshNeeded = true
+                    refreshNeeded = bound
                 }
                 watchDevice()
                 switched = true
@@ -377,46 +386,90 @@ final class MacOutputBackend: OutputBackend {
 
     func activate(for sampleRate: Double) async throws {
         try Task.checkCancellation()
-        guard let device, HAL.isPresent(device.id) else { throw PlaybackFailure("The selected Mac audio output is disconnected.") }
-        guard exclusiveEnabled, device.physical else { releaseHog(); return }
-        if hoggedDevice != nil && hoggedDevice != device.id {
-            releaseHog()
-            guard hoggedDevice == nil else { throw PlaybackFailure("Could not release the previous exclusive output.") }
+        guard let device, HAL.deviceUID(device.id) == device.uid else {
+            throw PlaybackFailure("The selected Mac audio output is disconnected.")
         }
+        muteState.deferReconciliation()
+        let canHog = device.routeKind.allowsHog(enabled: exclusiveEnabled, physical: device.physical, builtIn: device.builtIn)
+        if !canHog || (hoggedDevice != nil && hoggedDevice?.id != device.id) {
+            guard releaseHog(restoringMutes: false) else {
+                throw PlaybackFailure("Could not release the previous exclusive output.")
+            }
+        }
+        guard canHog else { return }
         let address = HAL.address(kAudioDevicePropertyHogMode)
         let pid = getpid()
-        if hoggedDevice == device.id && HAL.get(device.id, address, initial: pid_t(-1)) == pid { return }
-        if HAL.get(device.id, address, initial: pid_t(-1)) == -1 {
-            HAL.log(HAL.set(device.id, address, value: pid, onDevice: device.id), "Could not take exclusive audio output")
-        }
-        exclusive = HAL.get(device.id, address, initial: pid_t(-1)) == pid
-        hoggedDevice = exclusive ? device.id : nil
-        pendingHogTransfer = false
+        let prior = HAL.get(device.id, address, initial: pid_t(-1))
+        let attemptingHog = prior == -1
+        let owner = attemptingHog ? writeHog(pid, device: device, prior: prior) : prior
+        exclusive = owner == pid
+        let unconfirmed = owner == nil && (attemptingHog || hoggedDevice?.id == device.id)
+        hoggedDevice = exclusive || unconfirmed ? device : nil
         onHogChange?(exclusive)
-        updateOtherMutes()
     }
 
     func pause() {
-        if releaseWhenPaused || pendingHogTransfer { releaseHog() }
+        if releaseWhenPaused || muteState.waitingForStart { releaseHog() }
     }
 
     func deactivate() { releaseHog() }
 
-    private func releaseHog(restoringMutes: Bool = true) {
+    func prepareStartRetry() throws {
+        muteState.deferReconciliation()
+        guard releaseHog(restoringMutes: false) else {
+            throw PlaybackFailure("Could not release the previous exclusive output.")
+        }
+    }
+
+    func playbackStarted() {
+        muteState.finishTransition()
+        updateOtherMutes()
+    }
+
+    private func writeHog(_ owner: pid_t, device: MacOutputDevice, prior: pid_t?) -> pid_t? {
+        let address = HAL.address(kAudioDevicePropertyHogMode)
+        let status = HAL.set(device.id, address, value: owner, onDevice: device.id)
+        let readback = HAL.get(device.id, address, initial: pid_t(-1))
+        let action = owner == -1 ? "release" : "take"
+        logger.notice("Hog \(action, privacy: .public): \(device.name, privacy: .public) ID \(device.id), prior PID \(Self.pidText(prior), privacy: .public), OSStatus \(status), readback PID \(Self.pidText(readback), privacy: .public)")
+        return readback
+    }
+
+    private static func pidText(_ pid: pid_t?) -> String { pid.map { String($0) } ?? "unavailable" }
+
+    @discardableResult
+    private func releaseHog(restoringMutes: Bool = true) -> Bool {
         let hadHog = hoggedDevice != nil
-        if let id = hoggedDevice {
+        if let device = hoggedDevice, HAL.isPresent(device.id) {
             let address = HAL.address(kAudioDevicePropertyHogMode)
-            if HAL.isPresent(id), HAL.get(id, address, initial: pid_t(-1)) == getpid() {
-                HAL.log(HAL.set(id, address, value: pid_t(-1), onDevice: id), "Could not release exclusive audio output")
-                if HAL.isPresent(id), HAL.get(id, address, initial: pid_t(-1)) == getpid() { return }
+            guard let currentUID = HAL.deviceUID(device.id) else {
+                logger.error("Could not verify device identity for hog release: \(device.name, privacy: .public) ID \(device.id)")
+                return false
             }
+            if currentUID == device.uid {
+                var owner = HAL.get(device.id, address, initial: pid_t(-1))
+                for attempt in 1...2 {
+                    guard HAL.deviceUID(device.id) == device.uid, owner == nil || owner == getpid() else { break }
+                    owner = writeHog(-1, device: device, prior: owner)
+                    guard HAL.isPresent(device.id), owner == nil || owner == getpid() else { break }
+                    logger.error("Could not confirm hog release for \(device.name, privacy: .public) ID \(device.id), attempt \(attempt), readback PID \(Self.pidText(owner), privacy: .public)")
+                }
+                guard !HAL.isPresent(device.id) || (owner != nil && owner != getpid()) else { return false }
+            } else {
+                logger.notice("Hog release skipped for replaced \(device.name, privacy: .public) ID \(device.id)")
+            }
+        } else if let device = hoggedDevice {
+            logger.notice("Hog release skipped for unavailable \(device.name, privacy: .public) ID \(device.id)")
         }
         hoggedDevice = nil
         exclusive = false
-        pendingHogTransfer = false
         configuredRate = nil
         if hadHog { onHogChange?(false) }
-        if restoringMutes { updateOtherMutes() }
+        if restoringMutes {
+            muteState.finishTransition()
+            updateOtherMutes()
+        }
+        return true
     }
 
     var actualRate: Double? {
@@ -482,8 +535,13 @@ final class MacOutputBackend: OutputBackend {
             scheduleRouting("device changed before binding")
             throw CancellationError()
         }
-        guard isProbe || muter.restore(uid: current.uid, generation: generation) else {
-            throw PlaybackFailure("Could not restore the selected Mac output's mute setting.")
+        if !isProbe {
+            let identity = OutputPolicy.MuteState.Output(uid: current.uid, id: current.id)
+            let muter = self.muter
+            let generation = self.generation
+            guard muteState.prepareTarget(identity, restore: { muter.restore(uid: current.uid, generation: generation) }) else {
+                throw PlaybackFailure("Could not restore the selected Mac output's mute setting.")
+            }
         }
         let unit = try instantiateOutputUnit(subtype: kAudioUnitSubType_HALOutput)
         unitOrigins[unit] = UnitTrace(device: current, generation: generation)
@@ -547,6 +605,20 @@ final class MacOutputBackend: OutputBackend {
     }
 
     func start(_ unit: AudioComponentInstance) -> OSStatus {
+        if let target = unitOrigins[unit]?.device, target.builtIn {
+            let outputs = HAL.outputDevices()
+            for kind: OutputPolicy.RouteKind in [.builtInSpeakers, .builtInHeadphones] {
+                let builtIns = outputs.filter { $0.routeKind == kind }
+                if builtIns.isEmpty {
+                    logger.notice("Before AUHAL start on ID \(target.id): \(String(describing: kind), privacy: .public) unavailable")
+                }
+                for device in builtIns {
+                    let running = HAL.get(device.id, HAL.address(kAudioDevicePropertyDeviceIsRunningSomewhere), initial: UInt32(0))
+                    let owner = HAL.get(device.id, HAL.address(kAudioDevicePropertyHogMode), initial: pid_t(-1))
+                    logger.notice("Before AUHAL start on ID \(target.id): \(device.name, privacy: .public) ID \(device.id), runningSomewhere \(running.map { String($0) } ?? "unavailable", privacy: .public), hog PID \(Self.pidText(owner), privacy: .public)")
+                }
+            }
+        }
         let status = AudioOutputUnitStart(unit)
         if status != noErr { logStartDiagnostics(unit, startStatus: status) }
         return status

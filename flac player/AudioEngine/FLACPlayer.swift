@@ -618,6 +618,9 @@ final class FLACPlayer: ObservableObject {
         }
         #endif
         try PlaybackFailure.check(status, "Could not start the audio output.")
+        #if os(macOS)
+        output.playbackStarted()
+        #endif
         if let context {
             context.outputRunning.store(true, ordering: .releasing)
             context.wake.signal()
@@ -787,7 +790,6 @@ final class FLACPlayer: ObservableObject {
             context?.sampleRate == song.sampleRate && context?.channels == song.channels &&
             currentSong?.bitDepth == song.bitDepth && context?.renderRate == output.actualRate
         tearDown(keepOutput: keepOutput)
-        if startAttempt > 0 { output.deactivate() }
         if !autoplay { output.pause() }
         #else
         tearDown()
@@ -822,6 +824,10 @@ final class FLACPlayer: ObservableObject {
                 guard song.sampleRate.isFinite, song.sampleRate > 0 else { throw PlaybackFailure("This track has an invalid sample rate.") }
                 #if os(macOS)
                 configuringOutput = true
+                if startAttempt > 0 {
+                    try self.output.requireCurrentGeneration(generation)
+                    try self.output.prepareStartRetry()
+                }
                 if let delay = OutputPolicy.startRetryDelay(afterAttempt: startAttempt - 1) {
                     try await Task.sleep(for: .milliseconds(delay))
                 }
@@ -1360,10 +1366,12 @@ final class FLACPlayer: ObservableObject {
         #if os(macOS)
         let device = output.device
         name = device?.name ?? "No output"
-        route = device?.physical == true ? "Physical device" : "Virtual, aggregate, or unverified device"
+        route = device?.routeKind == .builtInSpeakers ? "Shared output" :
+            device?.physical == true ? "Physical device" : "Virtual, aggregate, or unverified device"
         rate = context == nil ? nil : output.actualRate
         exclusive = output.exclusive
-        if device?.physical == false { alterations.append("Virtual or aggregate output") }
+        if device?.routeKind == .builtInSpeakers { alterations.insert("Shared output", at: 0) }
+        else if device?.physical == false { alterations.append("Virtual or aggregate output") }
         else if !exclusive { alterations.append("Shared output") }
         if let depth = output.physicalBitDepth {
             if depth < song.bitDepth { alterations.append("Output limited to \(depth)-bit") }

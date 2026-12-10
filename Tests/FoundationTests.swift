@@ -434,6 +434,7 @@ final class FoundationTests: XCTestCase {
         _ = router.receive(.startFailed(uid: dac.uid, generation: generation))
         XCTAssertEqual(router.target?.device, speakers)
         XCTAssertEqual(router.receive(.pick(dac.uid)), [.bind(.init(device: dac, jackConnected: false), dropOutput: false)])
+        XCTAssertEqual(router.reason, "manual selection")
         XCTAssertTrue(router.receive(.evaluate).isEmpty)
         XCTAssertEqual(router.topologyGeneration, generation)
         _ = router.receive(.startFailed(uid: dac.uid, generation: generation))
@@ -465,6 +466,52 @@ final class FoundationTests: XCTestCase {
         schedule.cancel()
         XCTAssertNil(schedule.target)
         XCTAssertEqual(schedule.nextDelay(for: fresh), 2)
+    }
+
+    func testBuiltInSpeakersAreSharedAndReleaseHogBeforeBindingOnUnplug() {
+        XCTAssertFalse(speakers.kind.allowsHog(enabled: true, physical: true, builtIn: true))
+        XCTAssertTrue(headphones.kind.allowsHog(enabled: true, physical: true, builtIn: true))
+        XCTAssertTrue(OutputPolicy.RouteKind.external.allowsHog(enabled: true, physical: true, builtIn: false))
+        var router = OutputPolicy.Router(manualUID: nil)
+        _ = router.receive(.snapshot([speakers, headphones], jacks: [:]))
+        _ = router.receive(.evaluate)
+        _ = router.receive(.snapshot([speakers], jacks: [:]))
+        guard case let .bind(target, dropOutput) = router.receive(.evaluate).first else {
+            return XCTFail("Expected a binding after unplug")
+        }
+        XCTAssertTrue(dropOutput)
+        XCTAssertEqual(target?.device, speakers)
+        var steps: [String] = []
+        XCTAssertTrue(OutputPolicy.replaceBinding(releaseHog: { steps.append("release"); return true },
+                                                   bind: { steps.append("bind speakers") }))
+        XCTAssertEqual(steps, ["release", "bind speakers"])
+        XCTAssertFalse(OutputPolicy.replaceBinding(releaseHog: { false }, bind: { XCTFail("Hog still held") }))
+    }
+
+    func testMuteTransitionRestoresTargetOnceAndReconcilesOnlyAfterStart() {
+        typealias Output = OutputPolicy.MuteState.Output
+        let speakerOutput = Output(uid: speakers.uid, id: speakers.id)
+        let headphoneOutput = Output(uid: headphones.uid, id: headphones.id)
+        let other = Output(uid: "DAC", id: 42)
+        let outputs: Set<Output> = [speakerOutput, headphoneOutput, other]
+        var state = OutputPolicy.MuteState()
+        XCTAssertEqual(state.reconcile(outputs, hoggedUID: headphones.uid).mute, [speakerOutput, other])
+        state.beginSwitch()
+        var restores = 0
+        for _ in 0..<5 {
+            XCTAssertTrue(state.prepareTarget(speakerOutput) { restores += 1; return true })
+            let pending = state.reconcile(outputs, hoggedUID: nil)
+            XCTAssertTrue(pending.mute.isEmpty)
+            XCTAssertTrue(pending.restore.isEmpty)
+        }
+        XCTAssertEqual(restores, 1)
+        state.finishTransition()
+        let shared = state.reconcile(outputs, hoggedUID: nil)
+        XCTAssertTrue(shared.mute.isEmpty)
+        XCTAssertEqual(shared.restore, [other])
+        let idle = state.reconcile(outputs, hoggedUID: nil)
+        XCTAssertTrue(idle.mute.isEmpty)
+        XCTAssertTrue(idle.restore.isEmpty)
     }
 
     func testMuteDiffTouchesOnlyChangedOutputsAndNewDevices() {
