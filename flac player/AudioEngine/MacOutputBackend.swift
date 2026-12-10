@@ -29,6 +29,7 @@ final class MacOutputBackend: OutputBackend {
     private(set) var devices: [MacOutputDevice] = []
     private(set) var device: MacOutputDevice?
     var manualUID: String? { router.manualUID }
+    var isUsingBuiltInJack: Bool { router.target?.jackConnected == true || device?.routeKind == .builtInHeadphones }
     private(set) var exclusive = false
     private(set) var exclusiveEnabled = UserDefaults.standard.object(forKey: "MacExclusiveOutput") as? Bool ?? true
     private(set) var releaseWhenPaused = UserDefaults.standard.object(forKey: "MacReleasePausedDevice") as? Bool ?? true

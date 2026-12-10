@@ -1,7 +1,18 @@
 import Foundation
 import Synchronization
 
-enum EQFilterType { case lowShelf, peaking, highShelf, lowPass, highPass }
+enum EQFilterType: Equatable { case lowShelf, peaking, highShelf, lowPass, highPass, notch, bandPass }
+
+struct EQRenderBand: Equatable {
+    let type: EQFilterType
+    let frequency: Double
+    let gain: Double
+    let q: Double
+
+    func coefficients(at rate: Double) -> BiquadCoefficients {
+        EQEngine.coefficients(type: type, frequency: frequency, sampleRate: rate, gainDB: gain, q: q)
+    }
+}
 
 struct BiquadCoefficients {
     var b0: Double = 1, b1: Double = 0, b2: Double = 0
@@ -9,6 +20,7 @@ struct BiquadCoefficients {
 }
 
 final class EQEngine {
+    static let maxRenderBands = 64
     static let defaultFrequencies: [Double] = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
     private(set) var bandFreqs = EQEngine.defaultFrequencies
     private(set) var bandGains = [Double](repeating: 0, count: 10)
@@ -27,8 +39,10 @@ final class EQEngine {
     private struct Settings {
         var gain: Float = 1
         var bypass = false
+        var count = 0
     }
-    private let coefficients = UnsafeMutablePointer<BiquadCoefficients>.allocate(capacity: 30)
+    private var imported: (bands: [EQRenderBand], preampDB: Double)?
+    private let coefficients = UnsafeMutablePointer<BiquadCoefficients>.allocate(capacity: 3 * EQEngine.maxRenderBands)
     private let settings = UnsafeMutablePointer<Settings>.allocate(capacity: 3)
     // One producer slot, one render slot, and one exchange slot (bit 2 = new snapshot).
     private let exchangeSlot = Atomic<Int>(1)
@@ -39,7 +53,7 @@ final class EQEngine {
     private struct History {
         var x1: Double = 0, x2: Double = 0, y1: Double = 0, y2: Double = 0
     }
-    private let histories = UnsafeMutablePointer<History>.allocate(capacity: 20)
+    private let histories = UnsafeMutablePointer<History>.allocate(capacity: 2 * EQEngine.maxRenderBands)
 
     private struct SavedState: Codable {
         let frequencies: [Double]
@@ -54,9 +68,9 @@ final class EQEngine {
     init(defaults: UserDefaults = .standard) {
         precondition(Thread.isMainThread)
         self.defaults = defaults
-        coefficients.initialize(repeating: BiquadCoefficients(), count: 30)
+        coefficients.initialize(repeating: BiquadCoefficients(), count: 3 * Self.maxRenderBands)
         settings.initialize(repeating: Settings(), count: 3)
-        histories.initialize(repeating: History(), count: 20)
+        histories.initialize(repeating: History(), count: maxChannels * Self.maxRenderBands)
         if let data = defaults.data(forKey: "EQState.v1"),
            let saved = try? JSONDecoder().decode(SavedState.self, from: data),
            Self.valid(frequencies: saved.frequencies, gains: saved.gains, qs: saved.qs), saved.preamp.isFinite {
@@ -67,9 +81,9 @@ final class EQEngine {
     }
 
     deinit {
-        coefficients.deinitialize(count: 30); coefficients.deallocate()
+        coefficients.deinitialize(count: 3 * Self.maxRenderBands); coefficients.deallocate()
         settings.deinitialize(count: 3); settings.deallocate()
-        histories.deinitialize(count: 20); histories.deallocate()
+        histories.deinitialize(count: maxChannels * Self.maxRenderBands); histories.deallocate()
     }
 
     private func requireMain() { precondition(Thread.isMainThread, "EQ controls must run on main") }
@@ -84,21 +98,29 @@ final class EQEngine {
         if let data = try? JSONEncoder().encode(state) { defaults.set(data, forKey: "EQState.v1") }
     }
     private func publish() {
-        let coefficients = (0..<bandCount).map {
+        let coefficients = imported?.bands.map { $0.coefficients(at: sampleRate) } ?? (0..<bandCount).map {
             Self.coefficients(type: bandTypes[$0], frequency: bandFreqs[$0], sampleRate: sampleRate, gainDB: bandGains[$0], q: bandQs[$0])
         }
         var boost = 0.0
-        if autoPreamp {
+        if autoPreamp && imported == nil {
             let upper = min(20000, sampleRate * 0.499)
             for point in 0..<200 {
                 let frequency = exp(log(20) + Double(point) / 199 * (log(upper) - log(20)))
                 boost = max(boost, Self.magnitudeResponseDB(at: frequency, sampleRate: sampleRate, coefficients: coefficients))
             }
         }
-        effectivePreampDB = (preampGainDB.isFinite ? preampGainDB : 0) - boost
-        for band in 0..<bandCount { self.coefficients[publishSlot * bandCount + band] = coefficients[band] }
-        settings[publishSlot] = Settings(gain: Float(pow(10, effectivePreampDB / 20)), bypass: bypassed)
+        effectivePreampDB = imported?.preampDB ?? ((preampGainDB.isFinite ? preampGainDB : 0) - boost)
+        for band in coefficients.indices { self.coefficients[publishSlot * Self.maxRenderBands + band] = coefficients[band] }
+        settings[publishSlot] = Settings(gain: Float(pow(10, effectivePreampDB / 20)), bypass: bypassed, count: coefficients.count)
         publishSlot = exchangeSlot.exchange(publishSlot | 4, ordering: .acquiringAndReleasing) & 3
+    }
+
+    func setImportedEQ(bands: [EQRenderBand]?, preampDB: Double = 0) {
+        requireMain()
+        guard preampDB.isFinite, (bands?.count ?? 0) <= Self.maxRenderBands else { return }
+        imported = bands.map { ($0, preampDB) }
+        publish()
+        reset()
     }
 
     func setSampleRate(_ rate: Double) {
@@ -130,7 +152,7 @@ final class EQEngine {
         }
         let version = resetVersion.load(ordering: .acquiring)
         if resetHistory || renderResetVersion != version {
-            histories.update(repeating: History(), count: 20)
+            histories.update(repeating: History(), count: maxChannels * Self.maxRenderBands)
             renderResetVersion = version
         }
     }
@@ -140,10 +162,10 @@ final class EQEngine {
         if setting.gain != 1 {
             for frame in 0..<frames { buffer[frame] *= setting.gain }
         }
-        for band in 0..<10 {
-            let coefficient = coefficients[renderSlot * 10 + band]
+        for band in 0..<setting.count {
+            let coefficient = coefficients[renderSlot * Self.maxRenderBands + band]
             if coefficient.b0 == 1 && coefficient.b1 == 0 && coefficient.b2 == 0 && coefficient.a1 == 0 && coefficient.a2 == 0 { continue }
-            let index = channel * 10 + band
+            let index = channel * Self.maxRenderBands + band
             var state = histories[index]
             for frame in 0..<frames {
                 let input = Double(buffer[frame])
@@ -170,7 +192,7 @@ final class EQEngine {
 
     static func coefficients(type: EQFilterType, frequency: Double, sampleRate: Double, gainDB: Double, q: Double) -> BiquadCoefficients {
         guard sampleRate > 0, frequency.isFinite, gainDB.isFinite, q.isFinite else { return BiquadCoefficients() }
-        if gainDB == 0 && type != .lowPass && type != .highPass { return BiquadCoefficients() }
+        if gainDB == 0 && (type == .peaking || type == .lowShelf || type == .highShelf) { return BiquadCoefficients() }
         let frequency = min(max(1, frequency), sampleRate * 0.499)
         let omega = 2 * Double.pi * frequency / sampleRate
         let cosine = cos(omega), alpha = sin(omega) / (2 * max(0.1, q))
@@ -199,6 +221,12 @@ final class EQEngine {
             a0 = 1 + alpha; a1 = -2 * cosine; a2 = 1 - alpha
         case .highPass:
             b0 = (1 + cosine) / 2; b1 = -(1 + cosine); b2 = b0
+            a0 = 1 + alpha; a1 = -2 * cosine; a2 = 1 - alpha
+        case .notch:
+            b0 = 1; b1 = -2 * cosine; b2 = 1
+            a0 = 1 + alpha; a1 = -2 * cosine; a2 = 1 - alpha
+        case .bandPass:
+            b0 = alpha; b1 = 0; b2 = -alpha
             a0 = 1 + alpha; a1 = -2 * cosine; a2 = 1 - alpha
         }
         return BiquadCoefficients(b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0)

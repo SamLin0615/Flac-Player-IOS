@@ -80,13 +80,13 @@ Sam's Mac output is mostly the built-in headphone jack, sometimes a USB DAC.
 
 **3.1** Keep the PR #1 EQ engine and UI on both platforms.
 
-**3.2 macOS: read Sam's headphone-eq presets.** Sam's private repo `headphone-eq` (you built it) stores EQs in per-output-device folders, with several headphones and saved EQs per device and a loudness-matching trim. Reuse its file format and folder layout; read them, never write them.
-- Let Sam pick the headphone-eq data folder once (bookmark); default to wherever headphone-eq stores it.
+**3.2 macOS: read Sam's headphone-eq presets.** Read OnlyEQ's `presets.json`, `headphones.json`, `profiles.json`, and `working-presets.json` from its data folder. Headphone folders and working EQs are keyed by device UID in those files. Never modify them.
+- Let Sam pick the data folder once (store the path; the Mac target isn't sandboxed), defaulting to `~/Library/Application Support/OnlyEQ/`.
 - Auto-switch: map the current output device (CoreAudio device UID, falling back to name) to its headphone-eq device folder, and select the headphone and EQ last used on that device. Switch automatically when the output device changes. A manual choice in the EQ panel is remembered per device.
 - Limitation to show in the UI: an analog headphone jack can't tell which headphone is plugged in. When a device folder has several headphones, use the last-used one and offer a quick picker in the play bar.
 - Apply headphone-eq's loudness trim as part of the preamp, and list it in SignalPath alterations.
 - Support every filter type and band count headphone-eq uses. If that's more than the fixed 10 bands, make the engine N-band.
-- If the selected output is headphone-eq's own virtual device (if it has one), warn about double EQ.
+- Warn about possible double EQ if an OnlyEQ output is visible, or if OnlyEQ is running while the player applies EQ on a shared output. OnlyEQ uses a private process tap, so seeing the app running does not prove its EQ is active.
 
 **3.3 iOS.** In-app presets as in PR #1. Remembering a preset per output route (USB DAC vs Bluetooth vs wired) is optional, only if trivial.
 

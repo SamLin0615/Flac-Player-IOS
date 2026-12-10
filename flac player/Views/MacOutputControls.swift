@@ -8,6 +8,7 @@ struct MacOutputControls: View {
     @State private var hoveringVolume = false
     @State private var hoveringPicker = false
     @State private var hoveringSettings = false
+    @State private var showingEQ = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
@@ -54,8 +55,21 @@ struct MacOutputControls: View {
                 Text(statusText).font(.caption).foregroundStyle(.secondary).lineLimit(1).help(statusText)
             }
             volumeControls
+            HStack(spacing: 6) {
+                Button { showingEQ = true } label: {
+                    Label(player.headphoneEQSelection?.label ?? "EQ", systemImage: "slider.horizontal.3")
+                        .lineLimit(1)
+                }
+                .buttonStyle(MacPlayBarButtonStyle())
+                .accessibilityLabel("Equalizer")
+                .help(player.headphoneEQSelection?.label ?? "Equalizer")
+                if player.showsHeadphoneQuickPicker {
+                    HeadphoneQuickPicker()
+                }
+            }
         }
         .controlSize(.large)
+        .sheet(isPresented: $showingEQ) { EQView() }
     }
 
     private var statusText: String? {
@@ -89,6 +103,39 @@ struct MacOutputControls: View {
                     }
             }
         }
+    }
+}
+
+struct HeadphoneQuickPicker: View {
+    @EnvironmentObject private var player: FLACPlayer
+    @State private var hovered = false
+
+    var body: some View {
+        Menu {
+            if player.headphoneEQModels.isEmpty {
+                Text("No headphone models in this folder")
+                Button("Choose headphone-eq Folder…") { player.chooseHeadphoneEQFolder() }
+            }
+            ForEach(player.headphoneEQModels) { model in
+                Button { player.selectHeadphoneEQModel(model.id) } label: {
+                    if player.headphoneEQSelection?.modelID == model.id {
+                        Label(model.name, systemImage: "checkmark")
+                    } else {
+                        Text(model.name)
+                    }
+                }
+            }
+            Divider()
+            Button("Follow headphone-eq") { player.followHeadphoneEQForOutput() }
+        } label: {
+            Label("Headphones", systemImage: "headphones")
+                .labelStyle(.iconOnly)
+                .frame(minWidth: 28, minHeight: 28)
+        }
+        .fixedSize()
+        .background(Color.white.opacity(hovered ? 0.08 : 0), in: RoundedRectangle(cornerRadius: 4))
+        .onHover { hovered = $0 }
+        .help("Choose the headphone connected to this output")
     }
 }
 

@@ -3,6 +3,61 @@ import Synchronization
 import XCTest
 
 final class FoundationTests: XCTestCase {
+    private func headphoneEQFixtureDirectory() throws -> URL {
+        if let path = ProcessInfo.processInfo.environment["FLAC_TEST_FIXTURES"] { return URL(fileURLWithPath: path) }
+        return try XCTUnwrap(Bundle(for: FoundationTests.self).resourceURL?.appendingPathComponent("Fixtures"))
+    }
+
+    func testRealNightfallPresetAndOnlyEQFolderMapping() throws {
+        let folder = try headphoneEQFixtureDirectory()
+        let nightfallText = try String(contentsOf: folder.appendingPathComponent("Nightfall-Endgame-IE.txt"), encoding: .utf8)
+        let authentic = try XCTUnwrap(HeadphoneEQ.parseEqualizerAPO(nightfallText, name: "Nightfall Endgame IE"))
+        XCTAssertEqual(authentic.preampDB, -5.4)
+        XCTAssertEqual(authentic.renderedBands.count, 10)
+        XCTAssertEqual(authentic.renderedBands[3].type, .lowShelf)
+        XCTAssertEqual(authentic.renderedBands[4].type, .highShelf)
+
+        let library = try HeadphoneEQ(directory: folder)
+        let jack = "BuiltInHeadphoneOutputDevice"
+        let active = try XCTUnwrap(library.selection(uid: jack, name: "Changed name", choice: nil, autoPreamp: false))
+        XCTAssertEqual(active.label, "CrinEar Nightfall – Nightfall synthetic match")
+        XCTAssertEqual(active.trimDB, -13.96, accuracy: 0.01)
+        XCTAssertEqual(active.preampDB, -16.96, accuracy: 0.01)
+        var choice = HeadphoneEQ.Choice()
+        choice.modelID = try XCTUnwrap(library.models(for: jack).first?.id)
+        let ar3000 = try XCTUnwrap(library.selection(uid: jack, name: "External Headphones", choice: choice, autoPreamp: false))
+        XCTAssertEqual(ar3000.label, "Aune AR3000 – AR3000 working snapshot")
+        XCTAssertEqual(ar3000.preampDB, -6, accuracy: 0.01)
+        XCTAssertEqual(library.deviceKey(uid: "changed-usb-uid", name: "Stargate II"), "test-stargate-uid")
+        let dac = try XCTUnwrap(library.selection(uid: "changed-usb-uid", name: "Stargate II", choice: nil, autoPreamp: false))
+        XCTAssertEqual(dac.presetName, "Stargate test preset")
+        XCTAssertEqual(dac.bands.count, 15)
+        XCTAssertTrue(dac.bands.contains { $0.type == .notch })
+        XCTAssertTrue(dac.bands.contains { $0.type == .bandPass })
+        XCTAssertNil(library.selection(uid: "Mac speakers", name: "Speakers", choice: nil, autoPreamp: false))
+        choice.usePlayerEQ = true
+        XCTAssertNil(library.selection(uid: jack, name: "External Headphones", choice: choice, autoPreamp: false))
+    }
+
+    func testImportedEQUsesTheEleventhBandAndPreampInRender() throws {
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "ImportedEQ.\(UUID().uuidString)"))
+        let engine = EQEngine(defaults: defaults)
+        let flat = EQRenderBand(type: .peaking, frequency: 1000, gain: 0, q: 1)
+        let pass = EQRenderBand(type: .bandPass, frequency: 1000, gain: 0, q: 1)
+        engine.setImportedEQ(bands: Array(repeating: flat, count: 10) + [pass], preampDB: -6)
+        engine.beginRender(resetHistory: true)
+        var impulse: [Float] = [1, 0, 0, 0]
+        impulse.withUnsafeMutableBufferPointer { engine.process(channel: 0, buffer: $0.baseAddress!, frames: $0.count) }
+        let expected = pass.coefficients(at: engine.sampleRate).b0 * pow(10.0, -6.0 / 20.0)
+        XCTAssertEqual(Double(impulse[0]), expected, accuracy: 1e-7)
+        XCTAssertEqual(engine.effectivePreampDB, -6)
+        engine.setImportedEQ(bands: nil)
+        engine.beginRender(resetHistory: false)
+        var unity: Float = 1
+        engine.process(channel: 0, buffer: &unity, frames: 1)
+        XCTAssertEqual(unity, 1)
+    }
+
     func testPlaybackFailurePreservesTheSystemErrorAndSuppliesAUserMessage() {
         XCTAssertNoThrow(try PlaybackFailure.check(0, "Could not start the audio output."))
         XCTAssertThrowsError(try PlaybackFailure.check(-50, "Could not start the audio output.")) { error in

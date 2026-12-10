@@ -61,7 +61,7 @@ private struct MacPlayBar: View {
                     .frame(width: 244)
             }
             .padding(.horizontal, 12)
-            .frame(height: 124)
+            .frame(height: 156)
         }
         .background(Color(red: 28 / 255, green: 28 / 255, blue: 30 / 255))
         .environment(\.colorScheme, .dark)

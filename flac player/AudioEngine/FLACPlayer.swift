@@ -162,6 +162,16 @@ final class FLACPlayer: ObservableObject {
     @Published private(set) var isSwitchingOutput = false
     @Published private(set) var outputNotice: String?
     @Published private(set) var retryingOutputName: String?
+    @Published private(set) var headphoneEQSelection: HeadphoneEQ.Selection?
+    @Published private(set) var headphoneEQError: String?
+    @Published private(set) var onlyEQIsRunning = false
+    private var headphoneEQ: HeadphoneEQ?
+    private var headphoneEQChoices: [String: HeadphoneEQ.Choice] =
+        UserDefaults.standard.data(forKey: "HeadphoneEQChoices").flatMap {
+            try? JSONDecoder().decode([String: HeadphoneEQ.Choice].self, from: $0)
+        } ?? [:]
+    private var headphoneEQDeviceKey: String?
+    private var headphoneEQOutputUID: String?
     private var failedOutputName: String?
     private var probeSchedule = OutputPolicy.ProbeSchedule()
     private var probeTask: Task<Void, Never>?
@@ -299,6 +309,14 @@ final class FLACPlayer: ObservableObject {
         output.onChange = { [weak self] changed, resume in
             self?.outputChanged(changed: changed, resume: resume)
         }
+        for notification in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
+            NSWorkspace.shared.notificationCenter.publisher(for: notification)
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in self?.refreshOnlyEQStatus() }
+                .store(in: &observers)
+        }
+        refreshOnlyEQStatus()
+        reloadHeadphoneEQ()
         output.startMonitoring()
         #endif
     }
@@ -395,6 +413,7 @@ final class FLACPlayer: ObservableObject {
 
     private func outputChanged(changed: Bool, resume: Bool) {
         objectWillChange.send()
+        refreshHeadphoneEQSelection(reloadOnDeviceChange: true)
         if changed, let index = currentIndex, queue.indices.contains(index), isAvailable(queue[index]), output.device != nil {
             prepare(index: index, position: currentTime, autoplay: resume, continuingPlay: true, forceOutputRebuild: true)
         } else if changed {
@@ -405,6 +424,146 @@ final class FLACPlayer: ObservableObject {
             NowPlayingManager.shared.update(elapsed: currentTime, isPlaying: false)
         }
         publishSignalPath()
+    }
+
+    private static var defaultHeadphoneEQFolder: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/OnlyEQ", isDirectory: true)
+    }
+
+    var headphoneEQFolder: URL {
+        UserDefaults.standard.string(forKey: "HeadphoneEQFolder").map { URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? Self.defaultHeadphoneEQFolder
+    }
+
+    func chooseHeadphoneEQFolder() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose the headphone-eq Data Folder"
+        panel.prompt = "Use Folder"
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.directoryURL = FileManager.default.fileExists(atPath: headphoneEQFolder.path) ?
+            headphoneEQFolder : Self.defaultHeadphoneEQFolder.deletingLastPathComponent()
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        UserDefaults.standard.set(url.path, forKey: "HeadphoneEQFolder")
+        reloadHeadphoneEQ()
+    }
+
+    func reloadHeadphoneEQ() {
+        readHeadphoneEQ()
+        refreshHeadphoneEQSelection()
+    }
+
+    private func readHeadphoneEQ() {
+        guard FileManager.default.fileExists(atPath: headphoneEQFolder.path) else {
+            headphoneEQ = nil
+            headphoneEQError = "No headphone-eq data folder found. Choose the OnlyEQ folder to read your presets."
+            return
+        }
+        do {
+            headphoneEQ = try HeadphoneEQ(directory: headphoneEQFolder)
+            headphoneEQError = nil
+        } catch {
+            headphoneEQ = nil
+            headphoneEQError = "Couldn’t read headphone-eq data: \(error.localizedDescription)"
+        }
+    }
+
+    var headphoneEQModels: [HeadphoneEQ.Model] {
+        headphoneEQDeviceKey.flatMap { headphoneEQ?.models(for: $0) } ?? []
+    }
+
+    var headphoneEQPresets: [HeadphoneEQ.Preset] {
+        guard let key = headphoneEQDeviceKey else { return [] }
+        return headphoneEQ?.availablePresets(for: headphoneEQModelID, key: key) ?? []
+    }
+
+    private var headphoneEQModelID: UUID? {
+        headphoneEQSelection?.modelID ?? output.device.flatMap { headphoneEQChoices[$0.uid]?.modelID } ??
+            headphoneEQDeviceKey.flatMap { headphoneEQ?.libraries[$0]?.activeModelID }
+    }
+
+    var isUsingBuiltInJack: Bool { output.isUsingBuiltInJack }
+
+    var showsHeadphoneQuickPicker: Bool {
+        guard output.device != nil else { return false }
+        let count = headphoneEQDeviceKey.flatMap { headphoneEQ?.libraries[$0]?.models?.count } ?? 0
+        return isUsingBuiltInJack || count != 1
+    }
+
+    func selectHeadphoneEQModel(_ model: UUID) {
+        changeHeadphoneEQChoice {
+            $0.modelID = model
+            $0.usePlayerEQ = false
+        }
+    }
+
+    func selectHeadphoneEQPreset(_ preset: UUID) {
+        let model = headphoneEQModelID
+        changeHeadphoneEQChoice {
+            $0.presetByModel[model?.uuidString ?? "device"] = preset
+            $0.usePlayerEQ = false
+        }
+    }
+
+    func usePlayerEQForOutput() {
+        changeHeadphoneEQChoice { $0.usePlayerEQ = true }
+    }
+
+    func followHeadphoneEQForOutput() {
+        guard let uid = output.device?.uid else { return }
+        headphoneEQChoices[uid] = nil
+        saveHeadphoneEQChoices()
+    }
+
+    private func changeHeadphoneEQChoice(_ update: (inout HeadphoneEQ.Choice) -> Void) {
+        guard let uid = output.device?.uid else { return }
+        update(&headphoneEQChoices[uid, default: .init()])
+        saveHeadphoneEQChoices()
+    }
+
+    private func saveHeadphoneEQChoices() {
+        if let data = try? JSONEncoder().encode(headphoneEQChoices) {
+            UserDefaults.standard.set(data, forKey: "HeadphoneEQChoices")
+        }
+        refreshHeadphoneEQSelection()
+    }
+
+    private func refreshHeadphoneEQSelection(reloadOnDeviceChange: Bool = false) {
+        let device = output.device
+        if reloadOnDeviceChange {
+            guard headphoneEQOutputUID != device?.uid else { return }
+            readHeadphoneEQ()
+        }
+        headphoneEQOutputUID = device?.uid
+        headphoneEQDeviceKey = device.flatMap { headphoneEQ?.deviceKey(uid: $0.uid, name: $0.name) }
+        let selection = device.flatMap {
+            headphoneEQ?.selection(uid: $0.uid, name: $0.name, choice: headphoneEQChoices[$0.uid],
+                                   autoPreamp: UserDefaults(suiteName: HeadphoneEQ.bundleID)?.object(forKey: "autoPreamp") as? Bool ?? true)
+        }
+        if selection != headphoneEQSelection {
+            headphoneEQSelection = selection
+            eqEngine.setImportedEQ(bands: selection?.bands, preampDB: selection?.preampDB ?? 0)
+        }
+        publishSignalPath()
+    }
+
+    private func refreshOnlyEQStatus() {
+        onlyEQIsRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: HeadphoneEQ.bundleID).isEmpty
+        publishSignalPath()
+    }
+
+    var headphoneEQWarning: String? {
+        guard !eqEngine.bypassed, let device = output.device else { return nil }
+        let appliesEQ = headphoneEQSelection?.altersSignal ??
+            (eqEngine.effectivePreampDB != 0 || eqEngine.bandGains.contains { $0 != 0 })
+        guard appliesEQ else { return nil }
+        if device.uid.hasPrefix(HeadphoneEQ.aggregateUIDPrefix) || device.name == "OnlyEQ" {
+            return "Possible double EQ: the selected output is an OnlyEQ device."
+        }
+        guard !output.exclusive, onlyEQIsRunning else { return nil }
+        if let bundleID = Bundle.main.bundleIdentifier,
+           UserDefaults(suiteName: HeadphoneEQ.bundleID)?.stringArray(forKey: "excludedApps")?.contains(bundleID) == true { return nil }
+        return "Possible double EQ: OnlyEQ is running and can process this shared output. Disable its EQ or exclude this app in OnlyEQ."
     }
 
     private func scheduleOutputProbe() {
@@ -895,8 +1054,10 @@ final class FLACPlayer: ObservableObject {
     #if os(macOS)
     private func recoverMacOutput() -> Bool {
         guard let failed = output.device, let index = currentIndex,
-              queue.indices.contains(index), isAvailable(queue[index]),
-              let fallback = output.selectFallback(afterFailureOf: failed.uid) else { return false }
+              queue.indices.contains(index), isAvailable(queue[index]) else { return false }
+        let fallback = output.selectFallback(afterFailureOf: failed.uid)
+        refreshHeadphoneEQSelection(reloadOnDeviceChange: true)
+        guard let fallback else { return false }
         if fallback.uid != failed.uid { failedOutputName = failedOutputName ?? failed.name }
         prepare(index: index, position: currentTime, autoplay: true, continuingPlay: true, forceOutputRebuild: true)
         return true
@@ -1355,9 +1516,19 @@ final class FLACPlayer: ObservableObject {
             return
         }
         var alterations: [String] = []
+        #if os(macOS)
+        if let selection = headphoneEQSelection, selection.altersSignal, !eqEngine.bypassed {
+            alterations.append("EQ: \(selection.label)")
+            alterations.append(String(format: "Headphone trim %+.1f dB", selection.trimDB))
+        } else if !eqEngine.bypassed && headphoneEQSelection == nil &&
+                    (eqEngine.effectivePreampDB != 0 || eqEngine.bandGains.contains { $0 != 0 }) {
+            alterations.append("EQ")
+        }
+        #else
         if !eqEngine.bypassed && (eqEngine.effectivePreampDB != 0 || eqEngine.bandGains.contains { $0 != 0 }) {
             alterations.append("EQ")
         }
+        #endif
         if let transport = context?.transport {
             if transport.gain.load(ordering: .relaxed) != Float(1).bitPattern { alterations.append("ReplayGain") }
             if transport.fading { alterations.append("Fade") }
@@ -1371,6 +1542,7 @@ final class FLACPlayer: ObservableObject {
         rate = context == nil ? nil : output.actualRate
         exclusive = output.exclusive
         if !exclusive { alterations.insert("Shared output", at: 0) }
+        if headphoneEQWarning != nil { alterations.insert("Possible double EQ", at: 0) }
         if device?.physical == false { alterations.append("Virtual or aggregate output") }
         if let depth = output.physicalBitDepth {
             if depth < song.bitDepth { alterations.append("Output limited to \(depth)-bit") }
@@ -1399,8 +1571,11 @@ final class FLACPlayer: ObservableObject {
             alterations.append("Unverified output rate")
         }
         if song.bitDepth > 24 { alterations.append("Float32 precision limit") }
-        let path = SignalPath(codec: song.formatName, bitDepth: song.bitDepth, sourceRate: song.sampleRate, channels: song.channels,
+        var path = SignalPath(codec: song.formatName, bitDepth: song.bitDepth, sourceRate: song.sampleRate, channels: song.channels,
                               outputName: name, outputRoute: route, outputRate: rate, exclusive: exclusive, alterations: alterations)
+        #if os(macOS)
+        path.headphoneTrimDB = eqEngine.bypassed ? nil : headphoneEQSelection?.trimDB
+        #endif
         if signalPath != path { signalPath = path }
     }
 
@@ -1417,6 +1592,9 @@ final class FLACPlayer: ObservableObject {
         publishSignalPath()
     }
     func apply(preset: EQPreset) {
+        #if os(macOS)
+        if headphoneEQSelection != nil { usePlayerEQForOutput() }
+        #endif
         requireMain(); eqEngine.loadPreset(preamp: preset.preampGainDB, frequencies: preset.frequencies, gains: preset.gains, qs: preset.qs)
         eqEngine.selectedPresetID = preset.id; currentEQPresetID = preset.id
         publishSignalPath()

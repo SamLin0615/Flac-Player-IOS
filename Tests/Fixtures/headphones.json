@@ -1,0 +1,28 @@
+{
+  "BuiltInHeadphoneOutputDevice": {
+    "deviceName": "External Headphones",
+    "activeModelID": "20000000-0000-4000-8000-000000000002",
+    "levelMatchEnabled": true,
+    "presetMatchEnabled": false,
+    "models": [
+      {
+        "id": "20000000-0000-4000-8000-000000000001",
+        "name": "Aune AR3000",
+        "sensitivity": 115,
+        "sensitivityUnit": "dBPerVolt",
+        "presetIDs": ["10000000-0000-4000-8000-000000000001"],
+        "activePresetID": "10000000-0000-4000-8000-000000000001"
+      },
+      {
+        "id": "20000000-0000-4000-8000-000000000002",
+        "name": "CrinEar Nightfall",
+        "sensitivity": 104,
+        "sensitivityUnit": "dBPerMilliwatt",
+        "impedanceOhms": 9,
+        "trimDB": 1.5,
+        "presetIDs": ["10000000-0000-4000-8000-000000000002"],
+        "activePresetID": "10000000-0000-4000-8000-000000000002"
+      }
+    ]
+  }
+}
