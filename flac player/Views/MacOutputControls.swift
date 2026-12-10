@@ -5,60 +5,90 @@ import AppKit
 struct MacOutputControls: View {
     @EnvironmentObject private var player: FLACPlayer
     @State private var draggingVolume = false
+    @State private var hoveringVolume = false
+    @State private var hoveringPicker = false
+    @State private var hoveringSettings = false
 
     var body: some View {
-        HStack {
-            Picker("Output", selection: Binding(get: { player.manualOutputUID }, set: { player.selectOutput($0) })) {
-                Text("Automatic").tag(nil as String?)
-                if let saved = player.manualOutputUID, !player.outputDevices.contains(where: { $0.uid == saved }) {
-                    Text("Saved Output (Unavailable)").tag(Optional(saved))
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                if let path = player.signalPath {
+                    SignalPathBadge(path: path, minimumHeight: 28)
                 }
-                ForEach(player.outputDevices) { device in
-                    Text(device.name).tag(Optional(device.uid))
+                Spacer(minLength: 0)
+                Menu {
+                    Toggle("Exclusive Mode", isOn: Binding(get: { player.exclusiveOutputEnabled }, set: { player.setExclusiveOutputEnabled($0) }))
+                    Toggle("Release device when paused", isOn: Binding(get: { player.releasePausedOutput }, set: { player.setReleasePausedOutput($0) }))
+                    Toggle("Mute other outputs while exclusive", isOn: Binding(get: { player.muteOtherOutputs }, set: { player.setMuteOtherOutputs($0) }))
+                    Button("Restore All Outputs") { player.restoreAllOutputs() }
+                } label: {
+                    Image(systemName: "gearshape").frame(minWidth: 28, minHeight: 28)
                 }
+                .fixedSize()
+                .background(Color.white.opacity(hoveringSettings ? 0.08 : 0), in: RoundedRectangle(cornerRadius: 4))
+                .onHover { hoveringSettings = $0 }
+                .accessibilityLabel("Output Settings")
+                .help("Output Settings")
             }
-            .frame(maxWidth: 280)
+            HStack(spacing: 6) {
+                Text("Output").font(.caption).foregroundStyle(.secondary)
+                Picker("Output", selection: Binding(get: { player.manualOutputUID }, set: { player.selectOutput($0) })) {
+                    Text("Automatic").tag(nil as String?)
+                    if let saved = player.manualOutputUID, !player.outputDevices.contains(where: { $0.uid == saved }) {
+                        Text("Saved Output (Unavailable)").tag(Optional(saved))
+                    }
+                    ForEach(player.outputDevices) { device in
+                        Text(device.name).tag(Optional(device.uid))
+                    }
+                }
+                .labelsHidden()
+                .lineLimit(1)
+                .frame(minHeight: 28)
+                .background(Color.white.opacity(hoveringPicker ? 0.08 : 0), in: RoundedRectangle(cornerRadius: 4))
+                .onHover { hoveringPicker = $0 }
+            }
             if let name = player.selectedOutputName {
-                Text(name).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                Text(name).font(.caption).foregroundStyle(.secondary).lineLimit(1).help(name)
             }
-            Spacer()
-            if let name = player.retryingOutputName {
-                Text("Retrying \(name)…").font(.caption).foregroundStyle(.secondary).lineLimit(1)
-            } else if player.isSwitchingOutput {
-                Text("Switching output…").font(.caption).foregroundStyle(.secondary)
-            } else if let notice = player.outputNotice {
-                Text(notice).font(.caption).foregroundStyle(.secondary).lineLimit(1).help(notice)
+            if let statusText {
+                Text(statusText).font(.caption).foregroundStyle(.secondary).lineLimit(1).help(statusText)
             }
+            volumeControls
+        }
+        .controlSize(.large)
+    }
+
+    private var statusText: String? {
+        if let name = player.retryingOutputName { return "Retrying \(name)…" }
+        if player.isSwitchingOutput { return "Switching output…" }
+        return player.outputNotice
+    }
+
+    private var volumeControls: some View {
+        HStack(spacing: 6) {
             if let muted = player.hardwareMute {
                 Button { player.handleVolumeKey(.mute) } label: {
                     Image(systemName: muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(MacPlayBarButtonStyle())
                 .accessibilityLabel(muted ? "Unmute" : "Mute")
             }
             if let volume = player.hardwareVolume {
                 HardwareVolumeSlider(value: volume, update: { player.setHardwareVolume($0) }, tracking: { draggingVolume = $0 })
-                    .frame(width: 160, height: 22)
-                    .overlay(alignment: .top) {
+                    .frame(minWidth: 85, maxWidth: 145).frame(height: 28)
+                    .background(Color.white.opacity(draggingVolume ? 0.14 : hoveringVolume ? 0.08 : 0), in: RoundedRectangle(cornerRadius: 4))
+                    .onHover { hoveringVolume = $0 }
+                    .overlay(alignment: .trailing) {
                         if draggingVolume {
                             Text("\(Int((volume * 100).rounded()))%")
                                 .monospacedDigit()
                                 .padding(5)
-                                .background(.regularMaterial, in: Capsule())
-                                .offset(y: -23)
+                                .background(Color.black, in: Capsule())
                                 .allowsHitTesting(false)
                         }
                     }
             }
-            Menu("Output Settings") {
-                Toggle("Exclusive Mode", isOn: Binding(get: { player.exclusiveOutputEnabled }, set: { player.setExclusiveOutputEnabled($0) }))
-                Toggle("Release device when paused", isOn: Binding(get: { player.releasePausedOutput }, set: { player.setReleasePausedOutput($0) }))
-                Toggle("Mute other outputs while exclusive", isOn: Binding(get: { player.muteOtherOutputs }, set: { player.setMuteOtherOutputs($0) }))
-                Button("Restore All Outputs") { player.restoreAllOutputs() }
-            }
         }
-        .padding(.horizontal)
-        .padding(.vertical, 6)
     }
 }
 
@@ -72,6 +102,7 @@ private struct HardwareVolumeSlider: NSViewRepresentable {
         slider.minValue = 0
         slider.maxValue = 1
         slider.isContinuous = true
+        slider.controlSize = .large
         slider.target = slider
         slider.action = #selector(SliderView.changed)
         slider.setAccessibilityLabel("Hardware volume")

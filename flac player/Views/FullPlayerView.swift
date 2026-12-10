@@ -134,6 +134,7 @@ struct WaveformScrubber: View {
     let amplitudes: [Float]
     @Binding var currentTime: TimeInterval
     @Binding var seeking: Bool
+    var height: CGFloat = 64
     let onSeek: (TimeInterval) -> Void
 
     private var bars: [Float] {
@@ -155,10 +156,10 @@ struct WaveformScrubber: View {
                     RoundedRectangle(cornerRadius: 2)
                         .fill(Double(index) / Double(values.count) <= currentTime / max(duration, 1) ? Color.accentColor : Color.secondary.opacity(0.25))
                         .frame(maxWidth: .infinity)
-                        .frame(height: max(4, CGFloat(values[index]) * 60))
+                    .frame(height: max(4, CGFloat(values[index]) * (height - 4)))
                 }
             }
-            .frame(height: 64).contentShape(Rectangle())
+            .frame(height: height).contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 0)
                 .onChanged { value in seeking = true; currentTime = position(value.location.x, width: geometry.size.width) }
                 .onEnded { value in
@@ -166,7 +167,7 @@ struct WaveformScrubber: View {
                     onSeek(currentTime); seeking = false
                 })
         }
-        .frame(height: 64)
+        .frame(height: height)
         .accessibilityElement()
         .accessibilityLabel("Playback position")
         .accessibilityValue(MusicFormatting.duration(currentTime))

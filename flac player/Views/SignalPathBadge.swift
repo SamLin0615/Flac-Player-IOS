@@ -2,6 +2,7 @@ import SwiftUI
 
 struct SignalPathBadge: View {
     let path: SignalPath
+    var minimumHeight: CGFloat? = nil
     @State private var showingDetails = false
 
     var body: some View {
@@ -9,6 +10,7 @@ struct SignalPathBadge: View {
             Text(path.badge)
                 .font(.caption.weight(.semibold))
                 .lineLimit(1)
+                .frame(minHeight: minimumHeight)
         }
         .buttonStyle(.bordered)
         .accessibilityHint("Show signal path")
