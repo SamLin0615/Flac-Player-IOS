@@ -28,6 +28,10 @@ enum OutputPolicy {
         let uid: String
         let id: UInt32
         let kind: RouteKind
+
+        func isProtectedFromMute(activeUID: String?) -> Bool {
+            kind != .manualOnly || uid == activeUID
+        }
     }
 
     struct RouteTarget: Equatable {
@@ -138,18 +142,31 @@ enum OutputPolicy {
 
 struct OutputMuteLedger: Codable {
     struct Control: Codable, Hashable {
+        static let outputScope: UInt32 = 0x6F757470
         let uid: String
+        let scope: UInt32
         let element: UInt32
+        let priorValue: UInt32
+
+        init(uid: String, scope: UInt32 = Self.outputScope, element: UInt32, priorValue: UInt32 = 0) {
+            self.uid = uid
+            self.scope = scope
+            self.element = element
+            self.priorValue = priorValue
+        }
+
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: CodingKeys.self)
+            uid = try fields.decode(String.self, forKey: .uid)
+            scope = try fields.decodeIfPresent(UInt32.self, forKey: .scope) ?? Self.outputScope
+            element = try fields.decode(UInt32.self, forKey: .element)
+            priorValue = try fields.decodeIfPresent(UInt32.self, forKey: .priorValue) ?? 0
+        }
     }
 
     private(set) var controls: Set<Control> = []
-    private(set) var cleanExit = true
-
-    mutating func beginSession() { cleanExit = false }
-    mutating func endSession() { cleanExit = controls.isEmpty }
 
     mutating func record(_ control: Control) { controls.insert(control) }
     mutating func remove(_ control: Control) { controls.remove(control) }
-
-    var recoveryControls: Set<Control> { cleanExit ? [] : controls }
+    func controls(for uid: String) -> Set<Control> { controls.filter { $0.uid == uid } }
 }

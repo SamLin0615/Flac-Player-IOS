@@ -335,23 +335,34 @@ final class FoundationTests: XCTestCase {
         XCTAssertTrue(router.receive(.startFailed(alreadyRetried: true)).isEmpty)
     }
 
-    func testOutputMuteJournalRecoversOnlyOutstandingControls() throws {
-        let restored = OutputMuteLedger.Control(uid: "speakers", element: 0)
-        let unplugged = OutputMuteLedger.Control(uid: "headphones", element: 1)
-        var ledger = OutputMuteLedger()
-        ledger.beginSession()
-        ledger.record(restored)
+    func testOutputMuteJournalRecoversOutstandingControlsEvenFromLegacyCleanExit() throws {
+        let legacy = Data(#"{"cleanExit":true,"controls":[{"uid":"speakers","element":0}]}"#.utf8)
+        var ledger = try JSONDecoder().decode(OutputMuteLedger.self, from: legacy)
+        let speakerMute = OutputMuteLedger.Control(uid: "speakers", element: 0)
+        let unplugged = OutputMuteLedger.Control(uid: "USB", scope: 42, element: 1, priorValue: 2)
+        XCTAssertEqual(ledger.controls(for: "speakers"), [speakerMute])
         ledger.record(unplugged)
         ledger.record(unplugged)
-        ledger.remove(restored)
-        ledger.endSession()
+        ledger.remove(speakerMute)
         let data = try JSONEncoder().encode(ledger)
-        var recovered = try JSONDecoder().decode(OutputMuteLedger.self, from: data)
-        XCTAssertEqual(recovered.recoveryControls, [unplugged])
-        recovered.remove(unplugged)
-        recovered.endSession()
-        XCTAssertTrue(recovered.cleanExit)
-        XCTAssertTrue(recovered.recoveryControls.isEmpty)
+        let recovered = try JSONDecoder().decode(OutputMuteLedger.self, from: data)
+        XCTAssertEqual(recovered.controls, [unplugged])
+        XCTAssertEqual(recovered.controls(for: "USB"), [unplugged])
+    }
+
+    func testAutomaticFallbackStaysUnmutedBeforeJackRemovalAndResume() {
+        let loopback = RouteDevice(uid: "loopback", id: 42, kind: .manualOnly)
+        var router = OutputPolicy.Router(manualUID: nil)
+        _ = router.receive(.snapshot([speakers, headphones, loopback], jacks: ["headphones": true]))
+        _ = router.receive(.evaluate)
+        XCTAssertEqual(router.target?.device, headphones)
+        XCTAssertTrue(speakers.isProtectedFromMute(activeUID: router.target?.device.uid))
+        XCTAssertTrue(headphones.isProtectedFromMute(activeUID: router.target?.device.uid))
+        XCTAssertFalse(loopback.isProtectedFromMute(activeUID: router.target?.device.uid))
+        _ = router.receive(.snapshot([speakers, headphones, loopback], jacks: ["headphones": false]))
+        XCTAssertEqual(router.receive(.evaluate), [.bind(.init(device: speakers, jackConnected: false), dropOutput: true)])
+        XCTAssertTrue(speakers.isProtectedFromMute(activeUID: router.target?.device.uid))
+        XCTAssertTrue(loopback.isProtectedFromMute(activeUID: loopback.uid))
     }
 
     func testUnityRenderingIsBitExactFor16And24BitPCMWithFlatOrBypassedEQ() throws {

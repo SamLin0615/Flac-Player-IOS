@@ -332,6 +332,10 @@ final class FLACPlayer: ObservableObject {
         output.setMuteOtherOutputs(enabled)
         objectWillChange.send()
     }
+    func restoreAllOutputs() {
+        pause()
+        output.restoreAllOutputs()
+    }
     func setExclusiveOutputEnabled(_ enabled: Bool) {
         output.setExclusiveEnabled(enabled)
     }

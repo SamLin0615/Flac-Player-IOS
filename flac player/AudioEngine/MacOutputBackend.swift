@@ -51,7 +51,7 @@ final class MacOutputBackend: OutputBackend {
 
     func startMonitoring() {
         guard systemListeners.isEmpty else { return }
-        muter.start(devices: HAL.outputDevices())
+        muter.restoreAtLaunch()
         if let listener = HALListener(id: HAL.system, address: HAL.address(kAudioHardwarePropertyDevices), changed: { [weak self] in
             self?.scheduleRouting("device list")
         }) { systemListeners.append(listener) }
@@ -64,7 +64,7 @@ final class MacOutputBackend: OutputBackend {
         jackListeners.removeAll()
         systemListeners.removeAll()
         releaseHog()
-        muter.finish(devices: HAL.outputDevices())
+        muter.restore(HAL.outputDevices())
     }
 
     func select(_ uid: String?) {
@@ -89,12 +89,20 @@ final class MacOutputBackend: OutputBackend {
         updateOtherMutes()
     }
 
+    func restoreAllOutputs() {
+        releaseHog()
+        muter.restore(HAL.outputDevices())
+        onChange?(false, false)
+    }
+
     private func updateOtherMutes() {
         let outputs = HAL.outputDevices()
-        if muteOtherOutputs, let hoggedDevice {
-            _ = muter.mute(outputs.filter { $0.id != hoggedDevice })
+        if muteOtherOutputs, let hoggedDevice, device?.id == hoggedDevice {
+            let protected = outputs.filter { $0.route.isProtectedFromMute(activeUID: device?.uid) }
+            muter.restore(protected)
+            muter.mute(outputs.filter { !$0.route.isProtectedFromMute(activeUID: device?.uid) })
         } else {
-            _ = muter.restore(outputs)
+            muter.restore(outputs)
         }
     }
 
@@ -321,6 +329,10 @@ final class MacOutputBackend: OutputBackend {
             scheduleRouting("device changed before binding")
             throw CancellationError()
         }
+        muter.restore([current])
+        guard !muter.hasOutstandingMute(for: current.uid) else {
+            throw PlaybackFailure("Could not restore the selected Mac output's mute setting.")
+        }
         let unit = try makeOutputUnit(subtype: kAudioUnitSubType_HALOutput)
         var disabled: UInt32 = 0
         do {
@@ -403,27 +415,21 @@ private final class OtherOutputsMuter {
     private let key = "MacOtherOutputMuteJournal.v1"
     private var ledger = OutputMuteLedger()
 
-    func start(devices: [MacOutputDevice]) {
+    func restoreAtLaunch() {
         if let data = defaults.data(forKey: key), let saved = try? JSONDecoder().decode(OutputMuteLedger.self, from: data) {
             ledger = saved
-            if !ledger.recoveryControls.isEmpty { _ = restore(devices) }
         }
-        ledger.beginSession()
-        persist()
+        restore(HAL.outputDevices())
     }
 
-    func finish(devices: [MacOutputDevice]) {
-        _ = restore(devices)
-        ledger.endSession()
-        persist()
-    }
+    func hasOutstandingMute(for uid: String) -> Bool { !ledger.controls(for: uid).isEmpty }
 
-    func mute(_ devices: [MacOutputDevice]) -> Bool {
-        var changed = false
+    func mute(_ devices: [MacOutputDevice]) {
         for device in devices where HAL.isPresent(device.id) {
             for address in HAL.muteAddresses(device.id) {
-                let control = OutputMuteLedger.Control(uid: device.uid, element: address.mElement)
-                guard HAL.get(device.id, address, initial: UInt32(0)) == 0 else { continue }
+                guard let prior = HAL.get(device.id, address, initial: UInt32(0)), prior == 0 else { continue }
+                let control = OutputMuteLedger.Control(uid: device.uid, scope: address.mScope,
+                                                       element: address.mElement, priorValue: prior)
                 ledger.record(control)
                 persist()
                 let status = HAL.set(device.id, address, value: UInt32(1), onDevice: device.id)
@@ -431,30 +437,30 @@ private final class OtherOutputsMuter {
                     HAL.log(status, "Could not mute another output")
                     ledger.remove(control)
                     persist()
-                } else {
-                    changed = true
                 }
             }
         }
-        return changed
     }
 
-    func restore(_ devices: [MacOutputDevice]) -> Bool {
-        var changed = false
-        for control in ledger.controls {
-            guard let device = devices.first(where: { $0.uid == control.uid }), HAL.isPresent(device.id) else { continue }
-            let address = HAL.address(kAudioDevicePropertyMute, scope: kAudioDevicePropertyScopeOutput, element: control.element)
-            guard let muted = HAL.get(device.id, address, initial: UInt32(0)) else { continue }
-            if muted != 0 {
-                let status = HAL.set(device.id, address, value: UInt32(0), onDevice: device.id)
-                HAL.log(status, "Could not restore another output's mute")
-                guard status == noErr else { continue }
-                changed = true
+    func restore(_ devices: [MacOutputDevice]) {
+        for output in devices {
+            let controls = ledger.controls(for: output.uid)
+            guard !controls.isEmpty, let device = HAL.outputDevice(uid: output.uid) else { continue }
+            for control in controls {
+                let address = HAL.address(kAudioDevicePropertyMute, scope: control.scope, element: control.element)
+                guard let muted = HAL.get(device.id, address, initial: UInt32(0)) else { continue }
+                if muted != control.priorValue {
+                    let status = HAL.set(device.id, address, value: control.priorValue, onDevice: device.id)
+                    HAL.log(status, "Could not restore another output's mute")
+                    guard status == noErr,
+                          HAL.get(device.id, address, initial: UInt32(0)) == control.priorValue else { continue }
+                }
+                Logger(subsystem: "sam.flac-player", category: "CoreAudio")
+                    .notice("Restored output mute for \(device.name, privacy: .public) (UID \(device.uid, privacy: .public), ID \(device.id), scope \(control.scope), element \(control.element)) to \(control.priorValue)")
+                ledger.remove(control)
+                persist()
             }
-            ledger.remove(control)
-            persist()
         }
-        return changed
     }
 
     private func persist() {

@@ -66,6 +66,8 @@ struct flac_playerApp: App {
                     .keyboardShortcut(.downArrow, modifiers: .command)
                 Button("Toggle Mute") { player.handleVolumeKey(.mute) }
                     .keyboardShortcut("m", modifiers: [.command, .shift])
+                Divider()
+                Button("Restore All Outputs") { player.restoreAllOutputs() }
             }
         }
         #endif
