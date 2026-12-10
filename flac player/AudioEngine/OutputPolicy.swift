@@ -24,6 +24,10 @@ enum OutputPolicy {
         case hardwareChanged, jackUnplugged, pickerChanged, exclusiveDisabled
     }
 
+    static func startRetryTarget(defaultUID: String?, alreadyRetried: Bool) -> String? {
+        alreadyRetried ? nil : defaultUID
+    }
+
     struct DeviceState {
         let manualUID: String?
         let defaultUID: String?
@@ -32,6 +36,8 @@ enum OutputPolicy {
         let boundIsAlive: Bool
         let wasPlaying: Bool
         var holdsHog = false
+        var defaultChangeMayBeSelfCaused = false
+        var topologyChanged = false
     }
 
     struct DeviceDecision: Equatable {
@@ -46,7 +52,8 @@ enum OutputPolicy {
         let selected = state.manualUID.flatMap { state.available.contains($0) ? $0 : nil }
         let removed = (state.boundUID != nil && !state.boundIsAlive) || (state.manualUID != nil && selected == nil)
         let shouldPause = removed || event == .jackUnplugged
-        let holdBinding = state.holdsHog && event == .hardwareChanged && !removed
+        let holdBinding = state.defaultChangeMayBeSelfCaused && !state.topologyChanged &&
+                          event == .hardwareChanged && !removed
         let target = holdBinding ? state.boundUID : selected ?? state.defaultUID.flatMap { state.available.contains($0) ? $0 : nil }
         let rebind = target != state.boundUID
         return DeviceDecision(selectedUID: selected, targetUID: target, shouldPause: shouldPause,

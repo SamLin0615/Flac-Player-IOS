@@ -256,9 +256,11 @@ final class FoundationTests: XCTestCase {
 
     func testOutputDevicePolicyFollowsDefaultOnlyWhenNotOverriddenAndRemovalWins() {
         func route(_ manual: String?, defaultUID: String?, available: Set<String> = ["A", "B"], alive: Bool = true,
-                   playing: Bool = true, hog: Bool = false, event: OutputPolicy.DeviceEvent = .hardwareChanged) -> OutputPolicy.DeviceDecision {
+                   playing: Bool = true, hog: Bool = false, selfCaused: Bool = false, topologyChanged: Bool = false,
+                   event: OutputPolicy.DeviceEvent = .hardwareChanged) -> OutputPolicy.DeviceDecision {
             OutputPolicy.deviceChange(event, state: .init(manualUID: manual, defaultUID: defaultUID, available: available,
-                                                          boundUID: "A", boundIsAlive: alive, wasPlaying: playing, holdsHog: hog))
+                                                          boundUID: "A", boundIsAlive: alive, wasPlaying: playing, holdsHog: hog,
+                                                          defaultChangeMayBeSelfCaused: selfCaused, topologyChanged: topologyChanged))
         }
         XCTAssertEqual(route(nil, defaultUID: "B"), .init(selectedUID: nil, targetUID: "B", shouldPause: false, shouldResume: true))
         XCTAssertEqual(route(nil, defaultUID: "B", playing: false), .init(selectedUID: nil, targetUID: "B", shouldPause: false, shouldResume: false))
@@ -267,14 +269,24 @@ final class FoundationTests: XCTestCase {
                        .init(selectedUID: nil, targetUID: "B", shouldPause: true, shouldResume: false))
         XCTAssertEqual(route(nil, defaultUID: "B", available: ["B"], alive: false),
                        .init(selectedUID: nil, targetUID: "B", shouldPause: true, shouldResume: false))
-        XCTAssertEqual(route(nil, defaultUID: "B", hog: true),
+        XCTAssertEqual(route(nil, defaultUID: "B", hog: true, selfCaused: true),
                        .init(selectedUID: nil, targetUID: "A", shouldPause: false, shouldResume: false))
+        XCTAssertEqual(route(nil, defaultUID: "B", hog: true, selfCaused: true, topologyChanged: true),
+                       .init(selectedUID: nil, targetUID: "B", shouldPause: false, shouldResume: true, releaseHog: true))
+        XCTAssertEqual(route(nil, defaultUID: "B", hog: true),
+                       .init(selectedUID: nil, targetUID: "B", shouldPause: false, shouldResume: true, releaseHog: true))
         XCTAssertEqual(route(nil, defaultUID: "B", hog: true, event: .jackUnplugged),
                        .init(selectedUID: nil, targetUID: "B", shouldPause: true, shouldResume: false, releaseHog: true))
         XCTAssertEqual(route("B", defaultUID: "A", hog: true, event: .pickerChanged),
                        .init(selectedUID: "B", targetUID: "B", shouldPause: false, shouldResume: true, releaseHog: true))
         XCTAssertEqual(route(nil, defaultUID: "B", hog: true, event: .exclusiveDisabled),
                        .init(selectedUID: nil, targetUID: "B", shouldPause: false, shouldResume: true, releaseHog: true))
+    }
+
+    func testOutputStartFailureRetriesOnDefaultThenStops() {
+        XCTAssertEqual(OutputPolicy.startRetryTarget(defaultUID: "headphones", alreadyRetried: false), "headphones")
+        XCTAssertNil(OutputPolicy.startRetryTarget(defaultUID: "headphones", alreadyRetried: true))
+        XCTAssertNil(OutputPolicy.startRetryTarget(defaultUID: nil, alreadyRetried: false))
     }
 
     func testOutputMuteJournalRecoversOnlyOutstandingControls() throws {

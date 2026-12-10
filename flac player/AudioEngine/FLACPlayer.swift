@@ -468,12 +468,26 @@ final class FLACPlayer: ObservableObject {
         context?.outputRunning.store(false, ordering: .releasing)
     }
 
-    private func startOutput(_ unit: AudioComponentInstance, declick: Bool = true) throws {
+    private func startOutput(_ unit: AudioComponentInstance, declick: Bool = true, isOutputRetry: Bool = false) throws {
         if context?.transport.ended == true { seek(to: 0) }
         #if os(macOS)
         if declick, let context { context.declick.request(up: true, frames: declickFrames(context)) }
         #endif
-        try PlaybackFailure.check(AudioOutputUnitStart(unit), "Could not start the audio output.")
+        let status = AudioOutputUnitStart(unit)
+        #if os(macOS)
+        if status != noErr {
+            let name = output.device?.name ?? "Unknown"
+            let uid = output.device?.uid ?? "Unknown"
+            logger.error("AudioOutputUnitStart failed for \(name, privacy: .public) (UID \(uid, privacy: .public)), OSStatus \(status, privacy: .public)")
+            if let index = currentIndex, queue.indices.contains(index), isAvailable(queue[index]),
+               output.rebindAfterFailedStart(alreadyRetried: isOutputRetry) {
+                prepare(index: index, position: currentTime, autoplay: true, continuingPlay: true,
+                        declick: declick, isOutputRetry: true)
+                return
+            }
+        }
+        #endif
+        try PlaybackFailure.check(status, "Could not start the audio output.")
         if let context {
             context.outputRunning.store(true, ordering: .releasing)
             context.wake.signal()
@@ -615,7 +629,8 @@ final class FLACPlayer: ObservableObject {
         persistSession()
     }
 
-    private func prepare(index: Int, position: TimeInterval = 0, autoplay: Bool, continuingPlay: Bool = false, declick: Bool = true) {
+    private func prepare(index: Int, position: TimeInterval = 0, autoplay: Bool, continuingPlay: Bool = false,
+                         declick: Bool = true, isOutputRetry: Bool = false) {
         requireMain()
         guard queue.indices.contains(index), isAvailable(queue[index]) else { return }
         cancelOperation()
@@ -629,7 +644,7 @@ final class FLACPlayer: ObservableObject {
         }
         let song = resolveSong?(queue[index].id) ?? queue[index]
         #if os(macOS)
-        let keepOutput = audioUnit != nil && unitDeviceID == output.device?.id &&
+        let keepOutput = !isOutputRetry && audioUnit != nil && unitDeviceID == output.device?.id &&
             context?.sampleRate == song.sampleRate && context?.channels == song.channels &&
             currentSong?.bitDepth == song.bitDepth && context?.renderRate == output.actualRate
         tearDown(keepOutput: keepOutput)
@@ -657,7 +672,10 @@ final class FLACPlayer: ObservableObject {
                 try await self.output.configure(for: song.sampleRate, bitDepth: song.bitDepth, activate: autoplay)
                 guard self.operationToken == token, !Task.isCancelled else { return }
                 try self.prepareAudio(for: song, playedSeconds: playedSeconds)
-                if autoplay, let unit = self.audioUnit { try self.startOutput(unit, declick: declick) }
+                if autoplay, let unit = self.audioUnit {
+                    try self.startOutput(unit, declick: declick, isOutputRetry: isOutputRetry)
+                }
+                guard self.operationToken == token else { return }
                 self.persistSession()
                 self.publishSignalPath()
             } catch {
