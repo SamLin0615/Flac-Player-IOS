@@ -28,10 +28,6 @@ enum OutputPolicy {
         let uid: String
         let id: UInt32
         let kind: RouteKind
-
-        func shouldMute(whileHogging activeUID: String) -> Bool {
-            uid != activeUID
-        }
     }
 
     struct RouteTarget: Equatable {
@@ -44,6 +40,8 @@ enum OutputPolicy {
         case evaluate
         case pick(String?)
         case exclusiveChanged(Bool)
+        case startFailed(uid: String, generation: UInt64)
+        case resetFailures
     }
 
     enum RouteAction: Equatable {
@@ -64,6 +62,7 @@ enum OutputPolicy {
         private var sequence = 0
         private var hasSnapshot = false
         private var activeRouteWasLost = false
+        private var failedUIDs: Set<String> = []
 
         init(manualUID: String?) { self.manualUID = manualUID }
 
@@ -75,6 +74,7 @@ enum OutputPolicy {
                 let ids = allIDs ?? Set(current.map(\.id))
                 if Set(devices) != Set(current) || jacks != jackStates || deviceIDs != ids {
                     topologyGeneration += 1
+                    failedUIDs.removeAll()
                 }
                 deviceIDs = ids
                 let previousJack = jackTarget
@@ -106,6 +106,12 @@ enum OutputPolicy {
                 return evaluate()
             case .exclusiveChanged(let enabled):
                 return evaluate() + [.changeExclusive(enabled)]
+            case .startFailed(let uid, let generation):
+                if generation == topologyGeneration { failedUIDs.insert(uid) }
+                return evaluate()
+            case .resetFailures:
+                failedUIDs.removeAll()
+                return evaluate()
             }
         }
 
@@ -124,21 +130,24 @@ enum OutputPolicy {
             device.kind != .builtInHeadphones || jackConnected(for: device)
         }
 
-        private var jackTarget: RouteDevice? {
-            devices.filter { $0.kind == .builtInHeadphones && isEligible($0) }.max { $0.id < $1.id } ??
-                devices.filter { $0.kind == .builtInSpeakers && jacks[$0.uid] == true }.max { $0.id < $1.id }
+        private var jackTarget: RouteDevice? { jackTarget(in: devices) }
+
+        private func jackTarget(in candidates: [RouteDevice]) -> RouteDevice? {
+            candidates.filter { $0.kind == .builtInHeadphones && isEligible($0) }.max { $0.id < $1.id } ??
+                candidates.filter { $0.kind == .builtInSpeakers && jacks[$0.uid] == true }.max { $0.id < $1.id }
         }
 
         private mutating func evaluate() -> [RouteAction] {
-            let manual = devices.first { $0.uid == manualUID && isEligible($0) }
-            let external = devices.filter { $0.kind == .external }.max {
+            let candidates = devices.filter { !failedUIDs.contains($0.uid) }
+            let manual = candidates.first { $0.uid == manualUID && isEligible($0) }
+            let external = candidates.filter { $0.kind == .external }.max {
                 let left = connectionOrder[$0.uid] ?? 0
                 let right = connectionOrder[$1.uid] ?? 0
                 return left == right ? $0.id < $1.id : left < right
             }
-            let jack = jackTarget
+            let jack = jackTarget(in: candidates)
             let externalOrder = external.flatMap { connectionOrder[$0.uid] } ?? 0
-            let speakers = devices.filter { $0.kind == .builtInSpeakers }.max { $0.id < $1.id }
+            let speakers = candidates.filter { $0.kind == .builtInSpeakers }.max { $0.id < $1.id }
             let useJack = jack != nil && (externalOrder == 0 || (jackConnectionOrder ?? 0) > externalOrder)
             let selected = manual ?? (useJack ? jack : external) ?? speakers
             let next = selected.map {
@@ -148,7 +157,8 @@ enum OutputPolicy {
                      useJack ? "built-in jack connected" :
                      externalOrder != 0 ? "most recent external connection" :
                      external != nil ? "external output present at launch" :
-                     speakers != nil ? "built-in speakers" : "no physical output"
+                     speakers != nil ? "built-in speakers" :
+                     failedUIDs.isEmpty ? "no physical output" : "no remaining Automatic output"
             guard next != target || activeRouteWasLost else { return [] }
             let drop = activeRouteWasLost
             target = next
@@ -160,6 +170,25 @@ enum OutputPolicy {
     static func startRetryDelay(afterAttempt attempt: Int) -> Int? {
         let delays = [100, 250, 500, 1_000]
         return delays.indices.contains(attempt) ? delays[attempt] : nil
+    }
+
+    struct MuteState {
+        struct Output: Hashable {
+            let uid: String
+            let id: UInt32
+        }
+
+        private var present: Set<Output> = []
+        private var muted: Set<Output> = []
+
+        mutating func reconcile(_ outputs: Set<Output>, hoggedUID: String?) -> (mute: Set<Output>, restore: Set<Output>) {
+            let desired: Set<Output> = if let hoggedUID { outputs.filter { $0.uid != hoggedUID } } else { [] }
+            let restore = muted.union(outputs.subtracting(present)).intersection(outputs).subtracting(desired)
+            let mute = desired.subtracting(muted)
+            present = outputs
+            muted = desired
+            return (mute, restore)
+        }
     }
 }
 
@@ -193,12 +222,12 @@ struct OutputMuteLedger: Codable {
     mutating func remove(_ control: Control) { controls.remove(control) }
     func controls(for uid: String) -> Set<Control> { controls.filter { $0.uid == uid } }
 
-    mutating func restore(uid: String, read: (Control) -> UInt32?, write: (Control) -> Bool) -> [Control] {
+    mutating func restore(uid: String, read: (Control) -> UInt32?, write: (Control, UInt32) -> Bool) -> [Control] {
         var restored: [Control] = []
         for control in controls(for: uid) {
             guard let value = read(control) else { continue }
             if value != control.priorValue {
-                guard write(control), read(control) == control.priorValue else { continue }
+                guard write(control, value), read(control) == control.priorValue else { continue }
             }
             remove(control)
             restored.append(control)

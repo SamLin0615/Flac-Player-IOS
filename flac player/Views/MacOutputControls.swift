@@ -22,6 +22,11 @@ struct MacOutputControls: View {
                 Text(name).font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer()
+            if player.isSwitchingOutput {
+                Text("Switching output…").font(.caption).foregroundStyle(.secondary)
+            } else if let notice = player.outputNotice {
+                Text(notice).font(.caption).foregroundStyle(.secondary).lineLimit(1).help(notice)
+            }
             if let muted = player.hardwareMute {
                 Button { player.handleVolumeKey(.mute) } label: {
                     Image(systemName: muted ? "speaker.slash.fill" : "speaker.wave.2.fill")

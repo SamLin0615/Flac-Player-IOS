@@ -23,7 +23,7 @@ struct IOSOutputBackend: OutputBackend {
 }
 #endif
 
-func makeOutputUnit(subtype: OSType) throws -> AudioComponentInstance {
+func instantiateOutputUnit(subtype: OSType) throws -> AudioComponentInstance {
     var description = AudioComponentDescription(componentType: kAudioUnitType_Output, componentSubType: subtype,
         componentManufacturer: kAudioUnitManufacturer_Apple, componentFlags: 0, componentFlagsMask: 0)
     var instance: AudioComponentInstance?
@@ -32,11 +32,20 @@ func makeOutputUnit(subtype: OSType) throws -> AudioComponentInstance {
     }
     try PlaybackFailure.check(AudioComponentInstanceNew(component, &instance), "Could not create the audio output.")
     guard let unit = instance else { throw PlaybackFailure("The system did not return an audio output.") }
+    return unit
+}
+
+func enableOutputIO(on unit: AudioComponentInstance) throws {
     var enabled: UInt32 = 1
+    try PlaybackFailure.check(AudioUnitSetProperty(unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Output, 0,
+                                                  &enabled, UInt32(MemoryLayout<UInt32>.size)),
+                              "Could not enable the audio output.")
+}
+
+func makeOutputUnit(subtype: OSType) throws -> AudioComponentInstance {
+    let unit = try instantiateOutputUnit(subtype: subtype)
     do {
-        try PlaybackFailure.check(AudioUnitSetProperty(unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Output, 0,
-                                                      &enabled, UInt32(MemoryLayout<UInt32>.size)),
-                                  "Could not enable the audio output.")
+        try enableOutputIO(on: unit)
     } catch {
         AudioComponentInstanceDispose(unit)
         throw error

@@ -402,6 +402,57 @@ final class FoundationTests: XCTestCase {
         XCTAssertEqual(router.target?.device, speakers)
     }
 
+    func testFailedManualRouteFallsThroughAutomaticCandidatesUntilTopologyChanges() {
+        let manual = RouteDevice(uid: "manual", id: 21, kind: .display)
+        let dac = RouteDevice(uid: "DAC", id: 22, kind: .external)
+        let devices = [speakers, manual, dac]
+        var router = OutputPolicy.Router(manualUID: manual.uid)
+        _ = router.receive(.snapshot(devices, jacks: [:]))
+        _ = router.receive(.evaluate)
+        XCTAssertEqual(router.target?.device, manual)
+        let generation = router.topologyGeneration
+        _ = router.receive(.startFailed(uid: manual.uid, generation: generation))
+        XCTAssertEqual(router.target?.device, dac)
+        _ = router.receive(.snapshot(devices.reversed(), jacks: [:]))
+        XCTAssertTrue(router.receive(.evaluate).isEmpty)
+        _ = router.receive(.startFailed(uid: dac.uid, generation: generation))
+        XCTAssertEqual(router.target?.device, speakers)
+        XCTAssertEqual(router.receive(.startFailed(uid: speakers.uid, generation: generation)),
+                       [.bind(nil, dropOutput: false)])
+        XCTAssertEqual(router.manualUID, manual.uid)
+        _ = router.receive(.snapshot(devices, jacks: [:], deviceIDs: Set(devices.map(\.id) + [100])))
+        _ = router.receive(.startFailed(uid: manual.uid, generation: generation))
+        XCTAssertEqual(router.target?.device, manual)
+    }
+
+    func testMuteDiffTouchesOnlyChangedOutputsAndNewDevices() {
+        typealias Output = OutputPolicy.MuteState.Output
+        let speakers = Output(uid: "speakers", id: 71)
+        let headphones = Output(uid: "headphones", id: 128)
+        let display = Output(uid: "display", id: 85)
+        let repluggedDisplay = Output(uid: display.uid, id: 99)
+        var state = OutputPolicy.MuteState()
+        _ = state.reconcile([speakers, headphones], hoggedUID: nil)
+        var changes = state.reconcile([speakers, headphones], hoggedUID: headphones.uid)
+        XCTAssertEqual(changes.mute, [speakers])
+        XCTAssertTrue(changes.restore.isEmpty)
+        changes = state.reconcile([speakers, headphones], hoggedUID: headphones.uid)
+        XCTAssertTrue(changes.mute.isEmpty)
+        XCTAssertTrue(changes.restore.isEmpty)
+        changes = state.reconcile([speakers, headphones, display], hoggedUID: headphones.uid)
+        XCTAssertEqual(changes.mute, [display])
+        XCTAssertTrue(changes.restore.isEmpty)
+        changes = state.reconcile([speakers, headphones, repluggedDisplay], hoggedUID: headphones.uid)
+        XCTAssertEqual(changes.mute, [repluggedDisplay])
+        XCTAssertTrue(changes.restore.isEmpty)
+        changes = state.reconcile([speakers, headphones, repluggedDisplay], hoggedUID: speakers.uid)
+        XCTAssertEqual(changes.mute, [headphones])
+        XCTAssertEqual(changes.restore, [speakers])
+        changes = state.reconcile([speakers, headphones, repluggedDisplay], hoggedUID: nil)
+        XCTAssertTrue(changes.mute.isEmpty)
+        XCTAssertEqual(changes.restore, [headphones, repluggedDisplay])
+    }
+
     func testStartFailureBackoffAllowsFourRetriesThenStops() {
         XCTAssertEqual((0...4).map { OutputPolicy.startRetryDelay(afterAttempt: $0) }, [100, 250, 500, 1_000, nil])
         XCTAssertNil(OutputPolicy.startRetryDelay(afterAttempt: -1))
@@ -430,7 +481,9 @@ final class FoundationTests: XCTestCase {
         _ = router.receive(.evaluate)
         let activeUID = try XCTUnwrap(router.target?.device.uid)
         XCTAssertEqual(activeUID, headphones.uid)
-        let mutedUIDs = outputs.filter { $0.shouldMute(whileHogging: activeUID) }.map(\.uid)
+        var muteState = OutputPolicy.MuteState()
+        let identities = Set(outputs.map { OutputPolicy.MuteState.Output(uid: $0.uid, id: $0.id) })
+        let mutedUIDs = Set(muteState.reconcile(identities, hoggedUID: activeUID).mute.map(\.uid))
         XCTAssertEqual(mutedUIDs, [speakers.uid, loopback.uid])
         var ledger = OutputMuteLedger()
         var hardwareMutes: [String: UInt32] = [:]
@@ -443,11 +496,12 @@ final class FoundationTests: XCTestCase {
         XCTAssertEqual(router.receive(.evaluate), [.bind(.init(device: speakers, jackConnected: false), dropOutput: true)])
         let targetUID = try XCTUnwrap(router.target?.device.uid)
         XCTAssertEqual(hardwareMutes[targetUID], 1)
-        let ignoredWrite = ledger.restore(uid: targetUID, read: { hardwareMutes[$0.uid] }, write: { _ in true })
+        let ignoredWrite = ledger.restore(uid: targetUID, read: { hardwareMutes[$0.uid] }, write: { _, _ in true })
         XCTAssertTrue(ignoredWrite.isEmpty)
         XCTAssertFalse(ledger.controls(for: targetUID).isEmpty)
-        let restored = ledger.restore(uid: targetUID, read: { hardwareMutes[$0.uid] }, write: {
-            hardwareMutes[$0.uid] = $0.priorValue
+        let restored = ledger.restore(uid: targetUID, read: { hardwareMutes[$0.uid] }, write: { control, observed in
+            XCTAssertEqual(observed, 1)
+            hardwareMutes[control.uid] = control.priorValue
             return true
         })
         XCTAssertEqual(restored.map(\.uid), [speakers.uid])
