@@ -306,6 +306,29 @@ final class FoundationTests: XCTestCase {
                     }
                     XCTAssertNil(mismatch, "\(depth)-bit channel \(channel), EQ bypassed: \(bypass)")
                 }
+                let ramp = DeclickRamp()
+                let rampFrames = 480
+                ramp.request(up: false, frames: rampFrames)
+                ramp.process(destination.pointers, channels: 2, frames: frames)
+                XCTAssertTrue(ramp.isSilent)
+                XCTAssertEqual(destination.pointers[0][frames - 1], 0)
+                for channel in 0..<2 {
+                    destination.pointers[channel].update(from: source.pointers[channel], count: frames)
+                }
+                ramp.request(up: true, frames: rampFrames)
+                ramp.process(destination.pointers, channels: 2, frames: frames)
+                for channel in 0..<2 {
+                    for frame in rampFrames..<frames {
+                        XCTAssertEqual(destination.pointers[channel][frame].bitPattern, source.pointers[channel][frame].bitPattern)
+                    }
+                    destination.pointers[channel].update(from: source.pointers[channel], count: frames)
+                }
+                ramp.process(destination.pointers, channels: 2, frames: frames)
+                for channel in 0..<2 {
+                    XCTAssertTrue((0..<frames).allSatisfy {
+                        destination.pointers[channel][$0].bitPattern == source.pointers[channel][$0].bitPattern
+                    })
+                }
             }
         }
     }

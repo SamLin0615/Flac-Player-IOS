@@ -98,6 +98,53 @@ final class FrameCommand: Sendable {
     }
 }
 
+final class DeclickRamp: @unchecked Sendable {
+    private let command = FrameCommand(0)
+    private let completed = Atomic<Int64>(0)
+    private var applied: Int64 = 0
+    private var gain: Float = 1
+    private var step: Float = 0
+    private var target: Float = 1
+    private var remaining = 0
+
+    func request(up: Bool, frames: Int) {
+        command.publish(Int64(up ? frames : -frames))
+    }
+
+    var isSilent: Bool {
+        guard let next = command.load(), next.frames < 0 else { return false }
+        return completed.load(ordering: .acquiring) == next.generation
+    }
+
+    func process(_ output: UnsafePointer<UnsafeMutablePointer<Float>>, channels: Int, frames: Int, ready: Bool = true) {
+        if let next = command.load(), next.generation != applied {
+            if next.frames > 0 && !ready {
+                for channel in 0..<channels { output[channel].update(repeating: 0, count: frames) }
+                return
+            }
+            applied = next.generation
+            remaining = Int(abs(next.frames))
+            if remaining > 0 {
+                target = next.frames > 0 ? 1 : 0
+                if next.frames > 0 { gain = 0 }
+                step = (target - gain) / Float(remaining)
+            }
+        }
+        let moving = min(remaining, frames)
+        if moving > 0 {
+            for frame in 0..<moving {
+                remaining -= 1
+                gain = remaining == 0 ? target : gain + step
+                for channel in 0..<channels { output[channel][frame] *= gain }
+            }
+        }
+        if remaining == 0 && gain == 0 {
+            for channel in 0..<channels { (output[channel] + moving).update(repeating: 0, count: frames - moving) }
+            completed.store(applied, ordering: .releasing)
+        }
+    }
+}
+
 final class PCMTransport: @unchecked Sendable {
     let ring: RingBuffer
     let seek: FrameCommand
@@ -138,6 +185,7 @@ final class PCMTransport: @unchecked Sendable {
     func hasAppliedSeek(_ generation: Int64) -> Bool {
         elapsedGeneration.load(ordering: .acquiring) == generation
     }
+    var isReadyToRender: Bool { seek.load()?.generation == readyGeneration.load(ordering: .acquiring) }
 
     // Producer publishes the boundary before it writes any frames from the new position.
     func beginSeek(generation: Int64) {

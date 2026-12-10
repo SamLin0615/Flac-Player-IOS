@@ -24,6 +24,7 @@ final class MacOutputBackend: OutputBackend {
     private(set) var releaseWhenPaused = UserDefaults.standard.object(forKey: "MacReleasePausedDevice") as? Bool ?? true
     var onChange: ((Bool, Bool, Bool) -> Void)?
     var isPlaybackRequested: (() -> Bool)?
+    var willRebind: (() -> Void)?
     private var hoggedDevice: AudioDeviceID?
     private var configuredRate: (device: AudioDeviceID, source: Double, depth: Int, nominal: Double?)?
     private var systemListeners: [HALListener] = []
@@ -90,10 +91,11 @@ final class MacOutputBackend: OutputBackend {
                          boundUID: previous?.uid, boundIsAlive: boundAlive, wasPlaying: isPlaybackRequested?() == true,
                          holdsHog: hoggedDevice != nil))
         let target = devices.first { $0.uid == decision.targetUID }
+        if previous != nil && (decision.shouldPause || previous?.id != target?.id) { willRebind?() }
         if decision.releaseHog || previous?.id != target?.id {
             releaseHog()
             if hoggedDevice != nil && target?.id != previous?.id {
-                onChange?(false, decision.shouldPause, false)
+                onChange?(false, true, false)
                 return
             }
         }
