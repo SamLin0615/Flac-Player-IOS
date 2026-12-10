@@ -288,11 +288,47 @@ final class FoundationTests: XCTestCase {
     func testAirPodsTakeOverFromBuiltInJack() {
         var router = OutputPolicy.Router(manualUID: nil)
         let airPods = RouteDevice(uid: "AirPods", id: 12, kind: .external)
+        _ = router.receive(.snapshot([speakers, headphones], jacks: ["headphones": false]))
+        _ = router.receive(.evaluate)
         _ = router.receive(.snapshot([speakers, headphones], jacks: ["headphones": true]))
         _ = router.receive(.evaluate)
         XCTAssertEqual(router.target?.device, headphones)
         _ = router.receive(.snapshot([speakers, headphones, airPods], jacks: ["headphones": true]))
         XCTAssertEqual(router.receive(.evaluate), [.bind(.init(device: airPods, jackConnected: false), dropOutput: false)])
+    }
+
+    func testConnectedJackBeatsExternalPresentAtLaunch() {
+        let monitor = RouteDevice(uid: "monitor", id: 50, kind: .external)
+        var router = OutputPolicy.Router(manualUID: nil)
+        _ = router.receive(.snapshot([speakers, headphones, monitor], jacks: ["headphones": true]))
+        XCTAssertEqual(router.receive(.evaluate), [.bind(.init(device: headphones, jackConnected: false), dropOutput: false)])
+    }
+
+    func testJackInsertionBeatsAnEarlierExternalConnectionUntilUnplugged() {
+        let dac = RouteDevice(uid: "DAC", id: 50, kind: .external)
+        var router = OutputPolicy.Router(manualUID: nil)
+        _ = router.receive(.snapshot([speakers, headphones], jacks: ["headphones": false]))
+        _ = router.receive(.evaluate)
+        _ = router.receive(.snapshot([speakers, headphones, dac], jacks: ["headphones": false]))
+        _ = router.receive(.evaluate)
+        XCTAssertEqual(router.target?.device, dac)
+        _ = router.receive(.snapshot([speakers, headphones, dac], jacks: ["headphones": true]))
+        XCTAssertEqual(router.receive(.evaluate), [.bind(.init(device: headphones, jackConnected: false), dropOutput: false)])
+        _ = router.receive(.snapshot([speakers, headphones, dac], jacks: ["headphones": false]))
+        XCTAssertEqual(router.receive(.evaluate), [.bind(.init(device: dac, jackConnected: false), dropOutput: true)])
+    }
+
+    func testAirPlayRequiresManualPickEvenAfterConnecting() {
+        let airPlay = RouteDevice(uid: "AirPlay", id: 50, kind: .airPlay)
+        var router = OutputPolicy.Router(manualUID: nil)
+        _ = router.receive(.snapshot([airPlay, speakers], jacks: [:]))
+        _ = router.receive(.evaluate)
+        XCTAssertEqual(router.target?.device, speakers)
+        _ = router.receive(.snapshot([speakers], jacks: [:]))
+        _ = router.receive(.snapshot([airPlay, speakers], jacks: [:]))
+        XCTAssertTrue(router.receive(.evaluate).isEmpty)
+        _ = router.receive(.pick(airPlay.uid))
+        XCTAssertEqual(router.target?.device, airPlay)
     }
 
     func testNewPhysicalOutputsBeatLaunchDevicesAndVirtualRequiresManualPick() {
@@ -350,19 +386,38 @@ final class FoundationTests: XCTestCase {
         XCTAssertEqual(recovered.controls(for: "USB"), [unplugged])
     }
 
-    func testAutomaticFallbackStaysUnmutedBeforeJackRemovalAndResume() {
+    func testAutomaticFallbackMuteIsRestoredAndVerifiedBeforeResume() throws {
         let loopback = RouteDevice(uid: "loopback", id: 42, kind: .manualOnly)
+        let outputs = [speakers, headphones, loopback]
         var router = OutputPolicy.Router(manualUID: nil)
-        _ = router.receive(.snapshot([speakers, headphones, loopback], jacks: ["headphones": true]))
+        _ = router.receive(.snapshot(outputs, jacks: ["headphones": true]))
         _ = router.receive(.evaluate)
-        XCTAssertEqual(router.target?.device, headphones)
-        XCTAssertTrue(speakers.isProtectedFromMute(activeUID: router.target?.device.uid))
-        XCTAssertTrue(headphones.isProtectedFromMute(activeUID: router.target?.device.uid))
-        XCTAssertFalse(loopback.isProtectedFromMute(activeUID: router.target?.device.uid))
-        _ = router.receive(.snapshot([speakers, headphones, loopback], jacks: ["headphones": false]))
+        let activeUID = try XCTUnwrap(router.target?.device.uid)
+        XCTAssertEqual(activeUID, headphones.uid)
+        let mutedUIDs = outputs.filter { $0.shouldMute(whileHogging: activeUID) }.map(\.uid)
+        XCTAssertEqual(mutedUIDs, [speakers.uid, loopback.uid])
+        var ledger = OutputMuteLedger()
+        var hardwareMutes: [String: UInt32] = [:]
+        for uid in mutedUIDs {
+            ledger.record(.init(uid: uid, element: 0))
+            hardwareMutes[uid] = 1
+        }
+
+        _ = router.receive(.snapshot(outputs, jacks: ["headphones": false]))
         XCTAssertEqual(router.receive(.evaluate), [.bind(.init(device: speakers, jackConnected: false), dropOutput: true)])
-        XCTAssertTrue(speakers.isProtectedFromMute(activeUID: router.target?.device.uid))
-        XCTAssertTrue(loopback.isProtectedFromMute(activeUID: loopback.uid))
+        let targetUID = try XCTUnwrap(router.target?.device.uid)
+        XCTAssertEqual(hardwareMutes[targetUID], 1)
+        let ignoredWrite = ledger.restore(uid: targetUID, read: { hardwareMutes[$0.uid] }, write: { _ in true })
+        XCTAssertTrue(ignoredWrite.isEmpty)
+        XCTAssertFalse(ledger.controls(for: targetUID).isEmpty)
+        let restored = ledger.restore(uid: targetUID, read: { hardwareMutes[$0.uid] }, write: {
+            hardwareMutes[$0.uid] = $0.priorValue
+            return true
+        })
+        XCTAssertEqual(restored.map(\.uid), [speakers.uid])
+        XCTAssertTrue(ledger.controls(for: targetUID).isEmpty)
+        XCTAssertEqual(hardwareMutes[targetUID], 0)
+        XCTAssertEqual(hardwareMutes[loopback.uid], 1)
     }
 
     func testUnityRenderingIsBitExactFor16And24BitPCMWithFlatOrBypassedEQ() throws {

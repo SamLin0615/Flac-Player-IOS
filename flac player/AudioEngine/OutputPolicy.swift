@@ -21,7 +21,7 @@ enum OutputPolicy {
     }
 
     enum RouteKind: Equatable {
-        case external, builtInHeadphones, builtInSpeakers, manualOnly
+        case external, builtInHeadphones, builtInSpeakers, manualOnly, airPlay
     }
 
     struct RouteDevice: Equatable {
@@ -29,8 +29,8 @@ enum OutputPolicy {
         let id: UInt32
         let kind: RouteKind
 
-        func isProtectedFromMute(activeUID: String?) -> Bool {
-            kind != .manualOnly || uid == activeUID
+        func shouldMute(whileHogging activeUID: String) -> Bool {
+            uid != activeUID
         }
     }
 
@@ -59,6 +59,7 @@ enum OutputPolicy {
         private var devices: [RouteDevice] = []
         private var jacks: [String: Bool] = [:]
         private var connectionOrder: [String: Int] = [:]
+        private var jackConnectionOrder: Int?
         private var sequence = 0
         private var hasSnapshot = false
         private var activeRouteWasLost = false
@@ -72,15 +73,25 @@ enum OutputPolicy {
             switch event {
             case .snapshot(let current, let jackStates):
                 if devices != current || jacks != jackStates { recoveringAutomatically = false }
+                let previousJack = jackTarget
                 if hasSnapshot {
                     let previous = Dictionary(uniqueKeysWithValues: devices.map { ($0.uid, $0.id) })
-                    for device in current.sorted(by: { $0.id < $1.id }) where previous[device.uid] != device.id {
+                    let external = current.filter { $0.kind == .external }
+                    let present = Set(external.map(\.uid))
+                    connectionOrder = connectionOrder.filter { present.contains($0.key) }
+                    for device in external.sorted(by: { $0.id < $1.id }) where previous[device.uid] != device.id {
                         sequence += 1
                         connectionOrder[device.uid] = sequence
                     }
                 }
                 devices = current
                 jacks = jackStates
+                if jackTarget == nil {
+                    jackConnectionOrder = nil
+                } else if hasSnapshot && jackTarget != previousJack {
+                    sequence += 1
+                    jackConnectionOrder = sequence
+                }
                 hasSnapshot = true
                 if let target, !isAvailable(target) { activeRouteWasLost = true }
                 return []
@@ -113,6 +124,11 @@ enum OutputPolicy {
             device.kind != .builtInHeadphones || jackConnected(for: device)
         }
 
+        private var jackTarget: RouteDevice? {
+            devices.filter { $0.kind == .builtInHeadphones && isEligible($0) }.max { $0.id < $1.id } ??
+                devices.filter { $0.kind == .builtInSpeakers && jacks[$0.uid] == true }.max { $0.id < $1.id }
+        }
+
         private mutating func evaluate(force: Bool = false) -> [RouteAction] {
             let manual = recoveringAutomatically ? nil : devices.first { $0.uid == manualUID && isEligible($0) }
             let external = devices.filter { $0.kind == .external }.max {
@@ -120,15 +136,18 @@ enum OutputPolicy {
                 let right = connectionOrder[$1.uid] ?? 0
                 return left == right ? $0.id < $1.id : left < right
             }
-            let headphones = devices.filter { $0.kind == .builtInHeadphones && isEligible($0) }.max { $0.id < $1.id }
+            let jack = jackTarget
+            let externalOrder = external.flatMap { connectionOrder[$0.uid] } ?? 0
             let speakers = devices.filter { $0.kind == .builtInSpeakers }.max { $0.id < $1.id }
-            let selected = manual ?? external ?? headphones ?? speakers
+            let useJack = jack != nil && (externalOrder == 0 || (jackConnectionOrder ?? 0) > externalOrder)
+            let selected = manual ?? (useJack ? jack : external) ?? speakers
             let next = selected.map {
                 RouteTarget(device: $0, jackConnected: $0.kind == .builtInSpeakers && jackConnected(for: $0))
             }
             reason = manual != nil ? "manual selection" :
-                     external != nil ? "most recent physical output" :
-                     headphones != nil || next?.jackConnected == true ? "built-in jack connected" :
+                     useJack ? "built-in jack connected" :
+                     externalOrder != 0 ? "most recent external connection" :
+                     external != nil ? "external output present at launch" :
                      speakers != nil ? "built-in speakers" : "no physical output"
             if force { reason = "start retry: " + reason }
             guard next != target || activeRouteWasLost || (force && next != nil) else { return [] }
@@ -169,4 +188,17 @@ struct OutputMuteLedger: Codable {
     mutating func record(_ control: Control) { controls.insert(control) }
     mutating func remove(_ control: Control) { controls.remove(control) }
     func controls(for uid: String) -> Set<Control> { controls.filter { $0.uid == uid } }
+
+    mutating func restore(uid: String, read: (Control) -> UInt32?, write: (Control) -> Bool) -> [Control] {
+        var restored: [Control] = []
+        for control in controls(for: uid) {
+            guard let value = read(control) else { continue }
+            if value != control.priorValue {
+                guard write(control), read(control) == control.priorValue else { continue }
+            }
+            remove(control)
+            restored.append(control)
+        }
+        return restored
+    }
 }

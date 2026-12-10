@@ -17,7 +17,7 @@ struct MacOutputDevice: Identifiable, Equatable, Sendable {
     let airPlay: Bool
 
     var route: OutputPolicy.RouteDevice {
-        let kind: OutputPolicy.RouteKind = !physical ? .manualOnly :
+        let kind: OutputPolicy.RouteKind = airPlay ? .airPlay : !physical ? .manualOnly :
             builtInHeadphones ? .builtInHeadphones : builtIn ? .builtInSpeakers : .external
         return .init(uid: uid, id: id, kind: kind)
     }
@@ -97,10 +97,8 @@ final class MacOutputBackend: OutputBackend {
 
     private func updateOtherMutes() {
         let outputs = HAL.outputDevices()
-        if muteOtherOutputs, let hoggedDevice, device?.id == hoggedDevice {
-            let protected = outputs.filter { $0.route.isProtectedFromMute(activeUID: device?.uid) }
-            muter.restore(protected)
-            muter.mute(outputs.filter { !$0.route.isProtectedFromMute(activeUID: device?.uid) })
+        if muteOtherOutputs, let device, device.id == hoggedDevice {
+            muter.mute(outputs.filter { $0.route.shouldMute(whileHogging: device.uid) })
         } else {
             muter.restore(outputs)
         }
@@ -153,8 +151,9 @@ final class MacOutputBackend: OutputBackend {
                 if startRetry && route == nil { continue }
                 if device != nil { willRebind?(dropOutput) }
                 _ = routeGeneration.wrappingAdd(1, ordering: .releasing)
-                releaseHog()
+                releaseHog(restoringMutes: false)
                 guard hoggedDevice == nil else { return false }
+                if let uid = route?.device.uid { muter.restore(uid: uid) }
                 device = route.flatMap { HAL.outputDevice(uid: $0.device.uid) }
                 if route != nil && device == nil {
                     next.invalidateBinding()
@@ -254,7 +253,7 @@ final class MacOutputBackend: OutputBackend {
 
     func deactivate() { releaseHog() }
 
-    private func releaseHog() {
+    private func releaseHog(restoringMutes: Bool = true) {
         let hadHog = hoggedDevice != nil
         if let id = hoggedDevice {
             let address = HAL.address(kAudioDevicePropertyHogMode)
@@ -267,7 +266,7 @@ final class MacOutputBackend: OutputBackend {
         exclusive = false
         configuredRate = nil
         if hadHog { onHogChange?(false) }
-        updateOtherMutes()
+        if restoringMutes { updateOtherMutes() }
     }
 
     var actualRate: Double? {
@@ -329,8 +328,7 @@ final class MacOutputBackend: OutputBackend {
             scheduleRouting("device changed before binding")
             throw CancellationError()
         }
-        muter.restore([current])
-        guard !muter.hasOutstandingMute(for: current.uid) else {
+        guard muter.restore(uid: current.uid) else {
             throw PlaybackFailure("Could not restore the selected Mac output's mute setting.")
         }
         let unit = try makeOutputUnit(subtype: kAudioUnitSubType_HALOutput)
@@ -422,8 +420,6 @@ private final class OtherOutputsMuter {
         restore(HAL.outputDevices())
     }
 
-    func hasOutstandingMute(for uid: String) -> Bool { !ledger.controls(for: uid).isEmpty }
-
     func mute(_ devices: [MacOutputDevice]) {
         for device in devices where HAL.isPresent(device.id) {
             for address in HAL.muteAddresses(device.id) {
@@ -443,24 +439,29 @@ private final class OtherOutputsMuter {
     }
 
     func restore(_ devices: [MacOutputDevice]) {
-        for output in devices {
-            let controls = ledger.controls(for: output.uid)
-            guard !controls.isEmpty, let device = HAL.outputDevice(uid: output.uid) else { continue }
-            for control in controls {
-                let address = HAL.address(kAudioDevicePropertyMute, scope: control.scope, element: control.element)
-                guard let muted = HAL.get(device.id, address, initial: UInt32(0)) else { continue }
-                if muted != control.priorValue {
-                    let status = HAL.set(device.id, address, value: control.priorValue, onDevice: device.id)
-                    HAL.log(status, "Could not restore another output's mute")
-                    guard status == noErr,
-                          HAL.get(device.id, address, initial: UInt32(0)) == control.priorValue else { continue }
-                }
-                Logger(subsystem: "sam.flac-player", category: "CoreAudio")
-                    .notice("Restored output mute for \(device.name, privacy: .public) (UID \(device.uid, privacy: .public), ID \(device.id), scope \(control.scope), element \(control.element)) to \(control.priorValue)")
-                ledger.remove(control)
-                persist()
-            }
+        for output in devices { restore(uid: output.uid) }
+    }
+
+    @discardableResult
+    func restore(uid: String) -> Bool {
+        guard !ledger.controls(for: uid).isEmpty else { return true }
+        guard let device = HAL.outputDevice(uid: uid) else { return false }
+        func address(_ control: OutputMuteLedger.Control) -> AudioObjectPropertyAddress {
+            HAL.address(kAudioDevicePropertyMute, scope: control.scope, element: control.element)
         }
+        let restored = ledger.restore(uid: uid, read: { control in
+            HAL.get(device.id, address(control), initial: UInt32(0))
+        }, write: { control in
+            let status = HAL.set(device.id, address(control), value: control.priorValue, onDevice: device.id)
+            HAL.log(status, "Could not restore another output's mute")
+            return status == noErr
+        })
+        for control in restored {
+            Logger(subsystem: "sam.flac-player", category: "CoreAudio")
+                .notice("Restored output mute for \(device.name, privacy: .public) (UID \(device.uid, privacy: .public), ID \(device.id), scope \(control.scope), element \(control.element)) to \(control.priorValue)")
+        }
+        if !restored.isEmpty { persist() }
+        return ledger.controls(for: uid).isEmpty
     }
 
     private func persist() {
