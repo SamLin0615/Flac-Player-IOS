@@ -22,9 +22,13 @@ enum OutputPolicy {
 
     enum RouteKind: Hashable {
         case external, builtInHeadphones, builtInSpeakers, manualOnly, airPlay, display
+    }
 
-        func allowsHog(enabled: Bool, physical: Bool, builtIn: Bool) -> Bool {
-            enabled && physical && self != .builtInSpeakers && (!builtIn || self == .builtInHeadphones)
+    enum Transport: Hashable {
+        case usb, thunderbolt, fireWire, bluetooth, builtIn, other
+
+        var isWiredExternal: Bool {
+            self == .usb || self == .thunderbolt || self == .fireWire
         }
     }
 
@@ -32,6 +36,18 @@ enum OutputPolicy {
         let uid: String
         let id: UInt32
         let kind: RouteKind
+        let transport: Transport
+
+        init(uid: String, id: UInt32, kind: RouteKind, transport: Transport = .other) {
+            self.uid = uid
+            self.id = id
+            self.kind = kind
+            self.transport = transport
+        }
+
+        func allowsHog(enabled: Bool) -> Bool {
+            enabled && kind == .external && transport.isWiredExternal
+        }
     }
 
     struct RouteTarget: Equatable {

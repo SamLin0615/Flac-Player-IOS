@@ -15,10 +15,13 @@ struct MacOutputDevice: Identifiable, Equatable, Sendable {
     let wireless: Bool
     let airPlay: Bool
     let routeKind: OutputPolicy.RouteKind
+    let transport: OutputPolicy.Transport
 
     var route: OutputPolicy.RouteDevice {
-        .init(uid: uid, id: id, kind: routeKind)
+        .init(uid: uid, id: id, kind: routeKind, transport: transport)
     }
+
+    var supportsHog: Bool { route.allowsHog(enabled: true) }
 }
 
 @MainActor
@@ -125,7 +128,7 @@ final class MacOutputBackend: OutputBackend {
         func identity(_ output: MacOutputDevice) -> OutputPolicy.MuteState.Output {
             .init(uid: output.uid, id: output.id)
         }
-        let activeUID = muteOtherOutputs && exclusive && device?.routeKind != .builtInSpeakers &&
+        let activeUID = muteOtherOutputs && exclusive && device?.supportsHog == true &&
             device?.id == hoggedDevice?.id ? device?.uid : nil
         let changes = muteState.reconcile(Set(outputs.map(identity)), hoggedUID: activeUID)
         if !changes.restore.isEmpty {
@@ -390,7 +393,7 @@ final class MacOutputBackend: OutputBackend {
             throw PlaybackFailure("The selected Mac audio output is disconnected.")
         }
         muteState.deferReconciliation()
-        let canHog = device.routeKind.allowsHog(enabled: exclusiveEnabled, physical: device.physical, builtIn: device.builtIn)
+        let canHog = device.route.allowsHog(enabled: exclusiveEnabled)
         if !canHog || (hoggedDevice != nil && hoggedDevice?.id != device.id) {
             guard releaseHog(restoringMutes: false) else {
                 throw PlaybackFailure("Could not release the previous exclusive output.")
@@ -854,6 +857,15 @@ private enum HAL {
                   let uid = deviceUID(id),
                   let name = string(id, kAudioObjectPropertyName) else { return nil }
             let transport = get(id, address(kAudioDevicePropertyTransportType), initial: UInt32(0)) ?? 0
+            let transportKind: OutputPolicy.Transport
+            switch transport {
+            case kAudioDeviceTransportTypeUSB: transportKind = .usb
+            case kAudioDeviceTransportTypeThunderbolt: transportKind = .thunderbolt
+            case kAudioDeviceTransportTypeFireWire: transportKind = .fireWire
+            case kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE: transportKind = .bluetooth
+            case kAudioDeviceTransportTypeBuiltIn: transportKind = .builtIn
+            default: transportKind = .other
+            }
             let physical = transport != 0 && transport != kAudioDeviceTransportTypeVirtual && transport != kAudioDeviceTransportTypeAggregate
             let builtIn = transport == kAudioDeviceTransportTypeBuiltIn ||
                 uid == "BuiltInHeadphoneOutputDevice" || uid == "BuiltInSpeakerDevice"
@@ -862,7 +874,7 @@ private enum HAL {
             let terminals = streams.compactMap {
                 get($0, address(kAudioStreamPropertyTerminalType), initial: UInt32(0), onDevice: id)
             }
-            let wireless = transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE
+            let wireless = transportKind == .bluetooth
             let airPlay = transport == kAudioDeviceTransportTypeAirPlay
             let routeKind: OutputPolicy.RouteKind
             let label = "\(uid) \(name)".lowercased()
@@ -876,14 +888,14 @@ private enum HAL {
                 routeKind = .builtInHeadphones
             } else if builtIn && (uid == "BuiltInSpeakerDevice" || terminals.contains(kAudioStreamTerminalTypeSpeaker)) {
                 routeKind = .builtInSpeakers
-            } else if wireless || [kAudioDeviceTransportTypeUSB, kAudioDeviceTransportTypeThunderbolt, kAudioDeviceTransportTypeFireWire].contains(transport) {
+            } else if wireless || transportKind.isWiredExternal {
                 routeKind = .external
             } else {
                 routeKind = .manualOnly
             }
             return MacOutputDevice(id: id, uid: uid, name: name,
                                    physical: physical, builtIn: builtIn, wireless: wireless, airPlay: airPlay,
-                                   routeKind: routeKind)
+                                   routeKind: routeKind, transport: transportKind)
         }.sorted {
             let order = $0.name.localizedStandardCompare($1.name)
             return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending

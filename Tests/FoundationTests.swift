@@ -469,9 +469,8 @@ final class FoundationTests: XCTestCase {
     }
 
     func testBuiltInSpeakersAreSharedAndReleaseHogBeforeBindingOnUnplug() {
-        XCTAssertFalse(speakers.kind.allowsHog(enabled: true, physical: true, builtIn: true))
-        XCTAssertTrue(headphones.kind.allowsHog(enabled: true, physical: true, builtIn: true))
-        XCTAssertTrue(OutputPolicy.RouteKind.external.allowsHog(enabled: true, physical: true, builtIn: false))
+        XCTAssertFalse(speakers.allowsHog(enabled: true))
+        XCTAssertFalse(headphones.allowsHog(enabled: true))
         var router = OutputPolicy.Router(manualUID: nil)
         _ = router.receive(.snapshot([speakers, headphones], jacks: [:]))
         _ = router.receive(.evaluate)
@@ -488,14 +487,62 @@ final class FoundationTests: XCTestCase {
         XCTAssertFalse(OutputPolicy.replaceBinding(releaseHog: { false }, bind: { XCTFail("Hog still held") }))
     }
 
+    func testHogIsLimitedToWiredExternalTransports() {
+        for transport: OutputPolicy.Transport in [.usb, .thunderbolt, .fireWire] {
+            let device = RouteDevice(uid: "wired", id: 20, kind: .external, transport: transport)
+            XCTAssertTrue(device.allowsHog(enabled: true))
+            XCTAssertFalse(device.allowsHog(enabled: false))
+        }
+        let wireless = RouteDevice(uid: "AirPods", id: 21, kind: .external, transport: .bluetooth)
+        let display = RouteDevice(uid: "display", id: 22, kind: .display, transport: .usb)
+        XCTAssertFalse(wireless.allowsHog(enabled: true))
+        XCTAssertFalse(display.allowsHog(enabled: true))
+
+        var router = OutputPolicy.Router(manualUID: nil)
+        _ = router.receive(.snapshot([speakers], jacks: [:]))
+        _ = router.receive(.snapshot([speakers, wireless], jacks: [:]))
+        _ = router.receive(.evaluate)
+        XCTAssertEqual(router.target?.device, wireless)
+    }
+
+    func testUSBUnplugGatesBindingAndUsesTheFallbackTransportPolicy() {
+        let dac = RouteDevice(uid: "DAC", id: 20, kind: .external, transport: .usb)
+        let fireWire = RouteDevice(uid: "FireWire", id: 21, kind: .external, transport: .fireWire)
+        for (fallback, expectsHog) in [(headphones, false), (fireWire, true)] {
+            var router = OutputPolicy.Router(manualUID: nil)
+            _ = router.receive(.snapshot([speakers, fallback], jacks: [:]))
+            _ = router.receive(.snapshot([speakers, fallback, dac], jacks: [:]))
+            _ = router.receive(.evaluate)
+            XCTAssertEqual(router.target?.device, dac)
+            XCTAssertTrue(dac.allowsHog(enabled: true))
+            _ = router.receive(.snapshot([speakers, fallback], jacks: [:]))
+            guard case let .bind(target, dropOutput) = router.receive(.evaluate).first else {
+                return XCTFail("Expected a binding after DAC removal")
+            }
+            XCTAssertTrue(dropOutput)
+            XCTAssertEqual(target?.device, fallback)
+            for priorStillReachable in [true, false] {
+                var steps: [String] = []
+                XCTAssertTrue(OutputPolicy.replaceBinding(releaseHog: {
+                    steps.append(priorStillReachable ? "release" : "skip missing device")
+                    return true
+                }, bind: {
+                    steps.append("bind")
+                    XCTAssertEqual(target?.device.allowsHog(enabled: true), expectsHog)
+                }))
+                XCTAssertEqual(steps, [priorStillReachable ? "release" : "skip missing device", "bind"])
+            }
+        }
+    }
+
     func testMuteTransitionRestoresTargetOnceAndReconcilesOnlyAfterStart() {
         typealias Output = OutputPolicy.MuteState.Output
         let speakerOutput = Output(uid: speakers.uid, id: speakers.id)
         let headphoneOutput = Output(uid: headphones.uid, id: headphones.id)
-        let other = Output(uid: "DAC", id: 42)
-        let outputs: Set<Output> = [speakerOutput, headphoneOutput, other]
+        let dac = Output(uid: "DAC", id: 42)
+        let outputs: Set<Output> = [speakerOutput, headphoneOutput, dac]
         var state = OutputPolicy.MuteState()
-        XCTAssertEqual(state.reconcile(outputs, hoggedUID: headphones.uid).mute, [speakerOutput, other])
+        XCTAssertEqual(state.reconcile(outputs, hoggedUID: dac.uid).mute, [speakerOutput, headphoneOutput])
         state.beginSwitch()
         var restores = 0
         for _ in 0..<5 {
@@ -508,7 +555,7 @@ final class FoundationTests: XCTestCase {
         state.finishTransition()
         let shared = state.reconcile(outputs, hoggedUID: nil)
         XCTAssertTrue(shared.mute.isEmpty)
-        XCTAssertEqual(shared.restore, [other])
+        XCTAssertEqual(shared.restore, [headphoneOutput])
         let idle = state.reconcile(outputs, hoggedUID: nil)
         XCTAssertTrue(idle.mute.isEmpty)
         XCTAssertTrue(idle.restore.isEmpty)
@@ -564,12 +611,13 @@ final class FoundationTests: XCTestCase {
 
     func testAutomaticFallbackMuteIsRestoredAndVerifiedBeforeResume() throws {
         let loopback = RouteDevice(uid: "loopback", id: 42, kind: .manualOnly)
-        let outputs = [speakers, headphones, loopback]
+        let dac = RouteDevice(uid: "DAC", id: 20, kind: .external, transport: .usb)
+        let outputs = [speakers, dac, loopback]
         var router = OutputPolicy.Router(manualUID: nil)
-        _ = router.receive(.snapshot(outputs, jacks: ["headphones": true]))
+        _ = router.receive(.snapshot(outputs, jacks: [:]))
         _ = router.receive(.evaluate)
         let activeUID = try XCTUnwrap(router.target?.device.uid)
-        XCTAssertEqual(activeUID, headphones.uid)
+        XCTAssertEqual(activeUID, dac.uid)
         var muteState = OutputPolicy.MuteState()
         let identities = Set(outputs.map { OutputPolicy.MuteState.Output(uid: $0.uid, id: $0.id) })
         let mutedUIDs = Set(muteState.reconcile(identities, hoggedUID: activeUID).mute.map(\.uid))
@@ -581,7 +629,7 @@ final class FoundationTests: XCTestCase {
             hardwareMutes[uid] = 1
         }
 
-        _ = router.receive(.snapshot(outputs, jacks: ["headphones": false]))
+        _ = router.receive(.snapshot([speakers, loopback], jacks: [:]))
         XCTAssertEqual(router.receive(.evaluate), [.bind(.init(device: speakers, jackConnected: false), dropOutput: true)])
         let targetUID = try XCTUnwrap(router.target?.device.uid)
         XCTAssertEqual(hardwareMutes[targetUID], 1)

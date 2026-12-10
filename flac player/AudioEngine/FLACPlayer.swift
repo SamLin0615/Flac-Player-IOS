@@ -1366,13 +1366,12 @@ final class FLACPlayer: ObservableObject {
         #if os(macOS)
         let device = output.device
         name = device?.name ?? "No output"
-        route = device?.routeKind == .builtInSpeakers ? "Shared output" :
+        route = device?.supportsHog == false ? "Shared output" :
             device?.physical == true ? "Physical device" : "Virtual, aggregate, or unverified device"
         rate = context == nil ? nil : output.actualRate
         exclusive = output.exclusive
-        if device?.routeKind == .builtInSpeakers { alterations.insert("Shared output", at: 0) }
-        else if device?.physical == false { alterations.append("Virtual or aggregate output") }
-        else if !exclusive { alterations.append("Shared output") }
+        if !exclusive { alterations.insert("Shared output", at: 0) }
+        if device?.physical == false { alterations.append("Virtual or aggregate output") }
         if let depth = output.physicalBitDepth {
             if depth < song.bitDepth { alterations.append("Output limited to \(depth)-bit") }
         } else if context != nil && device?.physical == true {
