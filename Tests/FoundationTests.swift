@@ -236,6 +236,14 @@ final class FoundationTests: XCTestCase {
         XCTAssertEqual(QueueSelection.previousIndex(before: 1, count: 5, wraps: false, isAvailable: available.contains), 1)
     }
 
+    func testHardwareVolumeStepsAndBounds() {
+        XCTAssertEqual(OutputPolicy.hardwareVolumeStep(), 0.0625)
+        XCTAssertEqual(OutputPolicy.hardwareVolumeStep(fine: true), 0.015625)
+        XCTAssertEqual(OutputPolicy.boundedHardwareVolume(0.5 + OutputPolicy.hardwareVolumeStep()), 0.5625)
+        XCTAssertEqual(OutputPolicy.boundedHardwareVolume(0.99 + OutputPolicy.hardwareVolumeStep()), 1)
+        XCTAssertEqual(OutputPolicy.boundedHardwareVolume(0.01 - OutputPolicy.hardwareVolumeStep()), 0)
+    }
+
     func testOutputRatePolicyPrefersExactThenHighestMultipleThenHighestRate() {
         let rates: [ClosedRange<Double>] = [44_100...44_100, 48_000...48_000, 96_000...96_000, 176_400...176_400, 192_000...192_000]
         XCTAssertEqual(OutputPolicy.sampleRate(for: 44_100, supported: rates), 44_100)

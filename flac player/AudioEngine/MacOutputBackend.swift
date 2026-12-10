@@ -26,6 +26,7 @@ final class MacOutputBackend: OutputBackend {
     var onChange: ((Bool, Bool, Bool) -> Void)?
     var isPlaybackRequested: (() -> Bool)?
     var willRebind: (() -> Void)?
+    var onHogChange: ((Bool) -> Void)?
     private var hoggedDevice: AudioDeviceID?
     private var configuredRate: (device: AudioDeviceID, source: Double, depth: Int, nominal: Double?)?
     private var systemListeners: [HALListener] = []
@@ -155,9 +156,7 @@ final class MacOutputBackend: OutputBackend {
             deviceListeners.append(listener)
         }
         let volume = HAL.volumeAddresses(device.id)
-        let mute = ([kAudioObjectPropertyElementMain] + volume.map(\.mElement)).map {
-            HAL.address(kAudioDevicePropertyMute, scope: kAudioDevicePropertyScopeOutput, element: $0)
-        }.filter { HAL.has(device.id, $0) }
+        let mute = HAL.muteAddresses(device.id)
         let addresses = [HAL.address(kAudioDevicePropertyNominalSampleRate)] + volume + mute
         for address in addresses {
             if let listener = HALListener(id: device.id, address: address, changed: { [weak self] in self?.onChange?(false, false, false) }) {
@@ -201,6 +200,7 @@ final class MacOutputBackend: OutputBackend {
         }
         exclusive = HAL.get(device.id, address, initial: pid_t(-1)) == pid
         hoggedDevice = exclusive ? device.id : nil
+        onHogChange?(exclusive)
         updateOtherMutes()
     }
 
@@ -211,6 +211,7 @@ final class MacOutputBackend: OutputBackend {
     func deactivate() { releaseHog() }
 
     private func releaseHog() {
+        let hadHog = hoggedDevice != nil
         if let id = hoggedDevice {
             let address = HAL.address(kAudioDevicePropertyHogMode)
             if HAL.get(id, address, initial: pid_t(-1)) == getpid() {
@@ -222,6 +223,7 @@ final class MacOutputBackend: OutputBackend {
         hoggedDevice = nil
         exclusive = false
         configuredRate = nil
+        if hadHog { onHogChange?(false) }
         updateOtherMutes()
     }
 
@@ -252,10 +254,25 @@ final class MacOutputBackend: OutputBackend {
             }
     }
 
+    var hardwareMute: Bool? {
+        guard let device else { return nil }
+        let states = HAL.muteAddresses(device.id).compactMap { HAL.get(device.id, $0, initial: UInt32(0)) }
+        guard !states.isEmpty else { return nil }
+        return states.allSatisfy { $0 != 0 }
+    }
+
+    func setHardwareMute(_ muted: Bool) {
+        guard let device else { return }
+        for address in HAL.muteAddresses(device.id) {
+            HAL.log(HAL.set(device.id, address, value: UInt32(muted ? 1 : 0)), "Could not set hardware mute")
+        }
+        onChange?(false, false, false)
+    }
+
     func setHardwareVolume(_ volume: Double) {
         guard let device else { return }
         for address in HAL.volumeAddresses(device.id) {
-            HAL.log(HAL.set(device.id, address, value: Float32(min(1, max(0, volume)))), "Could not set hardware volume")
+            HAL.log(HAL.set(device.id, address, value: Float32(OutputPolicy.boundedHardwareVolume(volume))), "Could not set hardware volume")
         }
         onChange?(false, false, false)
     }

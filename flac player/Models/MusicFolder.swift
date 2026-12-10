@@ -14,16 +14,15 @@ struct MusicFolder: Identifiable, Codable, Equatable {
 ///
 /// iOS: the picker hands back a URL the app may use; a plain bookmark of it
 /// keeps that access across launches (iOS has no "security-scoped" bookmark
-/// option). On macOS the bookmark grants read-only access.
+/// option). The unsandboxed Mac app uses bookmarks to locate linked folders.
 final class MusicFolderStore {
     private(set) var folders: [MusicFolder] = []
-    /// Resolved URLs whose security scope is currently open, by folder id.
+    /// Resolved URLs that are currently reachable, by folder id.
     private var openURLs: [UUID: URL] = [:]
     private let fileURL: URL
 
     init() {
-        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        let support = Self.supportDirectory
         fileURL = support.appendingPathComponent("musicFolders.json")
         if let data = try? Data(contentsOf: fileURL),
            let saved = try? JSONDecoder().decode([MusicFolder].self, from: data) {
@@ -31,6 +30,27 @@ final class MusicFolderStore {
         }
         reconnectAll()
     }
+
+    static let supportDirectory: URL = {
+        let files = FileManager.default
+        let userSupport = files.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        #if os(macOS)
+        let bundleID = Bundle.main.bundleIdentifier ?? "sam.flac-player.mac"
+        let support = userSupport.appendingPathComponent(bundleID, isDirectory: true)
+        try? files.createDirectory(at: support, withIntermediateDirectories: true)
+        let oldSupport = files.homeDirectoryForCurrentUser.appendingPathComponent("Library/Containers/\(bundleID)/Data/Library/Application Support", isDirectory: true)
+        for name in ["musicFolders.json", "playlists.json", "amplitudeCache.v2.json", "amplitudeCache.json", "playStats.json", "library-index.v1.json"] {
+            let destination = support.appendingPathComponent(name)
+            if !files.fileExists(atPath: destination.path) {
+                try? files.copyItem(at: oldSupport.appendingPathComponent(name), to: destination)
+            }
+        }
+        return support
+        #else
+        try? files.createDirectory(at: userSupport, withIntermediateDirectories: true)
+        return userSupport
+        #endif
+    }()
 
     /// Folders that resolved and are readable right now, with their URLs.
     var reachable: [(folder: MusicFolder, url: URL)] {
@@ -53,20 +73,23 @@ final class MusicFolderStore {
 
     @discardableResult
     func add(pickedURL url: URL) throws -> MusicFolder {
+        #if os(iOS)
         let started = url.startAccessingSecurityScopedResource()
-        // On iOS a picked folder needs the scope; without it we cannot read or bookmark it.
         guard started else { throw FolderError.noAccess }
+        #else
+        guard (try? FileManager.default.contentsOfDirectory(atPath: url.path)) != nil else { throw FolderError.noAccess }
+        #endif
         let standardized = url.standardizedFileURL.path
         if let existing = reachable.first(where: { $0.url.standardizedFileURL.path == standardized }) {
-            if started { url.stopAccessingSecurityScopedResource() }
+            Self.closeScope(url)
             throw FolderError.alreadyLinked(existing.folder.name)
         }
         let data: Data
         do { data = try Self.makeBookmark(for: url) }
-        catch { url.stopAccessingSecurityScopedResource(); throw error }
+        catch { Self.closeScope(url); throw error }
         let folder = MusicFolder(id: UUID(), name: url.lastPathComponent, bookmark: data)
         folders.append(folder)
-        openURLs[folder.id] = url   // keep the scope open while the app runs
+        openURLs[folder.id] = url
         save()
         return folder
     }
@@ -77,11 +100,11 @@ final class MusicFolderStore {
         save()
     }
 
-    /// Resolve every bookmark and open its scope. Safe to call repeatedly.
     func disconnect(_ id: UUID) {
-        openURLs.removeValue(forKey: id)?.stopAccessingSecurityScopedResource()
+        if let url = openURLs.removeValue(forKey: id) { Self.closeScope(url) }
     }
 
+    /// Resolve every bookmark and open any required scope. Safe to call repeatedly.
     func reconnectAll(excluding: Set<UUID> = []) {
         var changed = false
         for index in folders.indices {
@@ -89,11 +112,12 @@ final class MusicFolderStore {
             if excluding.contains(folder.id) { continue }
             if openURLs[folder.id] != nil { continue }
             guard let (url, isStale) = Self.resolve(folder.bookmark) else { continue }
-            let started = url.startAccessingSecurityScopedResource()
-            guard started else { continue }
+            #if os(iOS)
+            guard url.startAccessingSecurityScopedResource() else { continue }
+            #endif
             // Check we can actually list it (the owning app may have been deleted).
             guard (try? FileManager.default.contentsOfDirectory(atPath: url.path)) != nil else {
-                if started { url.stopAccessingSecurityScopedResource() }
+                Self.closeScope(url)
                 continue
             }
             openURLs[folder.id] = url
@@ -114,24 +138,27 @@ final class MusicFolderStore {
     // MARK: - Bookmarks
 
     private static func makeBookmark(for url: URL) throws -> Data {
-        #if os(macOS)
-        return try url.bookmarkData(options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess],
-                                    includingResourceValuesForKeys: nil, relativeTo: nil)
-        #else
         return try url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)
-        #endif
     }
 
     private static func resolve(_ data: Data) -> (URL, Bool)? {
         var stale = false
         #if os(macOS)
-        let options: URL.BookmarkResolutionOptions = [.withSecurityScope, .withoutMounting, .withoutUI]
+        let options: URL.BookmarkResolutionOptions = [.withoutMounting, .withoutUI]
+        if let url = try? URL(resolvingBookmarkData: data, options: options.union(.withSecurityScope),
+                              relativeTo: nil, bookmarkDataIsStale: &stale) { return (url, true) }
         #else
         let options: URL.BookmarkResolutionOptions = []
         #endif
         guard let url = try? URL(resolvingBookmarkData: data, options: options,
                                  relativeTo: nil, bookmarkDataIsStale: &stale) else { return nil }
         return (url, stale)
+    }
+
+    private static func closeScope(_ url: URL) {
+        #if os(iOS)
+        url.stopAccessingSecurityScopedResource()
+        #endif
     }
 }
 

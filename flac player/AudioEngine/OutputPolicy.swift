@@ -1,6 +1,14 @@
 import Foundation
 
 enum OutputPolicy {
+    static func hardwareVolumeStep(fine: Bool = false) -> Double {
+        fine ? 1.0 / 64 : 1.0 / 16
+    }
+
+    static func boundedHardwareVolume(_ value: Double) -> Double {
+        min(1, max(0, value))
+    }
+
     static func sampleRate(for source: Double, supported: [ClosedRange<Double>]) -> Double? {
         let rates = supported.filter { $0.lowerBound.isFinite && $0.upperBound.isFinite && $0.lowerBound > 0 }
         guard source.isFinite, source > 0 else { return nil }

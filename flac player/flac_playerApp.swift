@@ -57,6 +57,18 @@ struct flac_playerApp: App {
                 }
                 #endif
         }
+        #if os(macOS)
+        .commands {
+            CommandMenu("Controls") {
+                Button("Volume Up") { player.handleVolumeKey(.adjust(OutputPolicy.hardwareVolumeStep())) }
+                    .keyboardShortcut(.upArrow, modifiers: .command)
+                Button("Volume Down") { player.handleVolumeKey(.adjust(-OutputPolicy.hardwareVolumeStep())) }
+                    .keyboardShortcut(.downArrow, modifiers: .command)
+                Button("Toggle Mute") { player.handleVolumeKey(.mute) }
+                    .keyboardShortcut("m", modifiers: [.command, .shift])
+            }
+        }
+        #endif
     }
 
     @ViewBuilder private var platformRoot: some View {

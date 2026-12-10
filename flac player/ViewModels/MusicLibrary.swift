@@ -51,8 +51,7 @@ class MusicLibrary: ObservableObject {
     }
 
     init() {
-        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        let support = MusicFolderStore.supportDirectory
         #if os(iOS)
         let storage = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         #else

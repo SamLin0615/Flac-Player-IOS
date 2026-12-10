@@ -150,6 +150,8 @@ final class FLACPlayer: ObservableObject {
     #if os(macOS)
     private let output = MacOutputBackend()
     private var unitDeviceID: UInt32?
+    private let volumeKeys = MacVolumeKeys()
+    private let volumeHUD = MacVolumeHUD()
     #else
     private let output: OutputBackend = IOSOutputBackend()
     #endif
@@ -262,8 +264,11 @@ final class FLACPlayer: ObservableObject {
         observe(UIApplication.willEnterForegroundNotification) { $0.setBackgrounded(false) }
         #else
         observe(NSApplication.willResignActiveNotification) { $0.persistSession() }
+        observe(NSApplication.didBecomeActiveNotification) { $0.volumeKeys.refresh() }
         output.isPlaybackRequested = { [weak self] in self?.wantsPlayback == true }
         output.willRebind = { [weak self] in self?.stopOutput(declick: true) }
+        output.onHogChange = { [weak self] in self?.volumeKeys.setExclusive($0) }
+        volumeKeys.onAction = { [weak self] in self?.handleVolumeKey($0) }
         output.onChange = { [weak self] changed, removed, resume in
             self?.outputChanged(changed: changed, removed: removed, resume: resume)
         }
@@ -290,9 +295,22 @@ final class FLACPlayer: ObservableObject {
     var releasePausedOutput: Bool { output.releaseWhenPaused }
     var muteOtherOutputs: Bool { output.muteOtherOutputs }
     var hardwareVolume: Double? { output.hardwareVolume }
+    var hardwareMute: Bool? { output.hardwareMute }
 
     func selectOutput(_ uid: String?) { output.select(uid) }
     func setHardwareVolume(_ value: Double) { output.setHardwareVolume(value) }
+    func handleVolumeKey(_ action: MacVolumeKeys.Action) {
+        switch action {
+        case .adjust(let adjustment):
+            if let volume = hardwareVolume {
+                if hardwareMute == true { output.setHardwareMute(false) }
+                setHardwareVolume(volume + adjustment)
+            }
+        case .mute:
+            if let muted = hardwareMute { output.setHardwareMute(!muted) }
+        }
+        volumeHUD.show(volume: hardwareVolume, muted: hardwareMute == true)
+    }
     func setMuteOtherOutputs(_ enabled: Bool) {
         output.setMuteOtherOutputs(enabled)
         objectWillChange.send()

@@ -1,8 +1,10 @@
 #if os(macOS)
 import SwiftUI
+import AppKit
 
 struct MacOutputControls: View {
     @EnvironmentObject private var player: FLACPlayer
+    @State private var draggingVolume = false
 
     var body: some View {
         HStack {
@@ -17,10 +19,26 @@ struct MacOutputControls: View {
                 Text(name).font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer()
+            if let muted = player.hardwareMute {
+                Button { player.handleVolumeKey(.mute) } label: {
+                    Image(systemName: muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel(muted ? "Unmute" : "Mute")
+            }
             if let volume = player.hardwareVolume {
-                Slider(value: Binding(get: { player.hardwareVolume ?? volume }, set: { player.setHardwareVolume($0) }), in: 0...1)
-                    .frame(width: 110)
-                    .accessibilityLabel("Hardware volume")
+                HardwareVolumeSlider(value: volume, update: { player.setHardwareVolume($0) }, tracking: { draggingVolume = $0 })
+                    .frame(width: 160, height: 22)
+                    .overlay(alignment: .top) {
+                        if draggingVolume {
+                            Text("\(Int((volume * 100).rounded()))%")
+                                .monospacedDigit()
+                                .padding(5)
+                                .background(.regularMaterial, in: Capsule())
+                                .offset(y: -23)
+                                .allowsHitTesting(false)
+                        }
+                    }
             }
             Menu("Output Settings") {
                 Toggle("Exclusive Mode", isOn: Binding(get: { player.exclusiveOutputEnabled }, set: { player.setExclusiveOutputEnabled($0) }))
@@ -30,6 +48,49 @@ struct MacOutputControls: View {
         }
         .padding(.horizontal)
         .padding(.vertical, 6)
+    }
+}
+
+private struct HardwareVolumeSlider: NSViewRepresentable {
+    let value: Double
+    let update: (Double) -> Void
+    let tracking: (Bool) -> Void
+
+    func makeNSView(context: Context) -> SliderView {
+        let slider = SliderView(frame: .zero)
+        slider.minValue = 0
+        slider.maxValue = 1
+        slider.isContinuous = true
+        slider.target = slider
+        slider.action = #selector(SliderView.changed)
+        slider.setAccessibilityLabel("Hardware volume")
+        return slider
+    }
+
+    func updateNSView(_ slider: SliderView, context: Context) {
+        slider.doubleValue = value
+        slider.update = update
+        slider.tracking = tracking
+    }
+
+    final class SliderView: NSSlider {
+        var update: ((Double) -> Void)?
+        var tracking: ((Bool) -> Void)?
+
+        @objc func changed() { update?(doubleValue) }
+
+        override func mouseDown(with event: NSEvent) {
+            tracking?(true)
+            defer { tracking?(false) }
+            super.mouseDown(with: event)
+        }
+
+        override func scrollWheel(with event: NSEvent) {
+            let delta = event.scrollingDeltaY == 0 ? event.scrollingDeltaX : event.scrollingDeltaY
+            guard delta != 0, event.momentumPhase.isEmpty else { return }
+            doubleValue = OutputPolicy.boundedHardwareVolume(doubleValue + Double(delta) / (event.hasPreciseScrollingDeltas ? 200 : 16))
+            changed()
+        }
     }
 }
 #endif
