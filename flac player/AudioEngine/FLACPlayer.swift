@@ -34,6 +34,7 @@ private final class PlaybackContext: @unchecked Sendable {
     let readers = DispatchGroup()
     let exiting = Atomic<Bool>(false)
     let outputRunning = Atomic<Bool>(false)
+    let outputQuantum = Atomic<UInt32>(0)
     private var eqGeneration: Int64 = 0
     #if DEBUG
     var lastLoggedDropouts: Int64 = -1
@@ -157,9 +158,10 @@ final class FLACPlayer: ObservableObject {
     #endif
     private var observers = Set<AnyCancellable>()
     private var sleepWork: DispatchWorkItem?
+    private var sleepFadeWork: DispatchWorkItem?
     private var interruptionWasPlaying = false
     private var countedPlay = false
-    private var endHandled = false
+    private var endOfTrackWork: DispatchWorkItem?
     private var lastPersist = Date.distantPast
 
     var eqFrequencies: [Double] { eqEngine.bandFreqs }
@@ -352,6 +354,7 @@ final class FLACPlayer: ObservableObject {
         requireMain()
         let cancelPendingActivation = operation != nil && wantsPlayback && !isPlaying
         cancelOperation()
+        cancelEndOfTrack()
         wantsPlayback = false
         if let unit = audioUnit { AudioOutputUnitStop(unit) }
         if let context {
@@ -362,6 +365,7 @@ final class FLACPlayer: ObservableObject {
         else { output.pause() }
         isPlaying = false
         updateTimeAndStats()
+        if let context { logRenderDiagnostics(context) }
         resetFade()
         stopTimers()
         NowPlayingManager.shared.update(elapsed: currentTime, isPlaying: false)
@@ -405,8 +409,12 @@ final class FLACPlayer: ObservableObject {
         isPlaying = true
         NowPlayingManager.shared.update(elapsed: currentTime, isPlaying: true)
         startTimers()
+        if let context, let generation = context.transport.seek.load()?.generation {
+            scheduleEndOfTrack(context, generation: generation)
+        }
         if let song = currentSong { requestWaveform(for: song) }
         if let end = sleepTimerEndDate, end <= Date() { beginFade() }
+        else { scheduleEndOfTrackFade() }
         publishSignalPath()
     }
 
@@ -427,10 +435,11 @@ final class FLACPlayer: ObservableObject {
         requireMain()
         guard time.isFinite, let context = context else { return }
         let position = min(max(0, time), Double(context.totalFrames) / context.sampleRate)
+        cancelEndOfTrack()
         context.transport.seek.publish(Int64(position * context.sampleRate))
-        endHandled = false
         currentTime = position
         context.wake.signal()
+        scheduleEndOfTrackFade()
         NowPlayingManager.shared.update(elapsed: position, isPlaying: isPlaying)
         persistSession()
     }
@@ -547,7 +556,7 @@ final class FLACPlayer: ObservableObject {
         currentSong = song
         currentAmplitude = song.amplitudeData
         currentTime = max(0, min(position, song.duration))
-        countedPlay = continuingPlay && previouslyCounted; endHandled = false
+        countedPlay = continuingPlay && previouslyCounted
         NowPlayingManager.shared.setNowPlaying(song: song, elapsed: currentTime, isPlaying: false, queueIndex: index, queueCount: queue.count)
         persistSession()
         publishSignalPath()
@@ -609,10 +618,15 @@ final class FLACPlayer: ObservableObject {
                 self.failPlayback(failure)
             }
         }
+        let onEOF: @Sendable (Int64) -> Void = { [weak self] generation in
+            DispatchQueue.main.async { [weak self] in
+                self?.scheduleEndOfTrack(context, generation: generation)
+            }
+        }
         context.readers.enter()
         readerQueue.async {
             defer { context.readers.leave() }
-            Self.readFileLoop(context, onFailure: onReadFailure)
+            Self.readFileLoop(context, onFailure: onReadFailure, onEOF: onEOF)
         }
     }
 
@@ -629,8 +643,11 @@ final class FLACPlayer: ObservableObject {
     }
 
     private func tearDown() {
+        cancelEndOfTrack()
+        cancelSleepFadeWork()
         if let unit = audioUnit { AudioOutputUnitStop(unit) }
         if let context = context {
+            logRenderDiagnostics(context)
             context.exiting.store(true, ordering: .releasing)
             context.wake.signal()
             context.readers.wait()
@@ -667,6 +684,7 @@ final class FLACPlayer: ObservableObject {
                                   "Could not set the audio output format.")
         var callback = AURenderCallbackStruct(inputProc: { ref, _, _, _, frames, data in
             let context = Unmanaged<PlaybackContext>.fromOpaque(ref).takeUnretainedValue()
+            if context.rateConverter == nil { context.outputQuantum.store(frames, ordering: .relaxed) }
             #if DEBUG
             let start = DispatchTime.now().uptimeNanoseconds
             defer { if context.rateConverter == nil { context.recordRender(start: start, frames: Int(frames)) } }
@@ -695,6 +713,7 @@ final class FLACPlayer: ObservableObject {
             callback = AURenderCallbackStruct(inputProc: { ref, flags, timestamp, _, frames, data in
                 let context = Unmanaged<PlaybackContext>.fromOpaque(ref).takeUnretainedValue()
                 guard let converter = context.rateConverter, let data else { return kAudio_ParamError }
+                context.outputQuantum.store(frames, ordering: .relaxed)
                 #if DEBUG
                 let start = DispatchTime.now().uptimeNanoseconds
                 defer { context.recordRender(start: start, frames: Int(frames)) }
@@ -708,7 +727,8 @@ final class FLACPlayer: ObservableObject {
         try PlaybackFailure.check(AudioUnitInitialize(unit), "Could not initialize the audio output.")
     }
 
-    private nonisolated static func readFileLoop(_ context: PlaybackContext, onFailure: (PlaybackFailure, Int64) -> Void) {
+    private nonisolated static func readFileLoop(_ context: PlaybackContext, onFailure: (PlaybackFailure, Int64) -> Void,
+                                                onEOF: (Int64) -> Void) {
         let chunkFrames = 16_384
         let transport = context.transport
         let prefillTarget = min(chunkFrames, transport.ring.capacity)
@@ -773,6 +793,7 @@ final class FLACPlayer: ObservableObject {
                     onFailure(PlaybackFailure("No audio could be decoded from this position."), generation)
                 } else {
                     transport.markEOF(generation: generation)
+                    onEOF(generation)
                 }
             } else {
                 let written = transport.ring.write(pointers, count: Int(frames))
@@ -784,6 +805,36 @@ final class FLACPlayer: ObservableObject {
                 }
             }
         }
+    }
+
+    private func cancelEndOfTrack() {
+        endOfTrackWork?.cancel(); endOfTrackWork = nil
+    }
+
+    private func outputQuantumDuration(_ context: PlaybackContext) -> Double {
+        let frames = context.outputQuantum.load(ordering: .relaxed)
+        return frames > 0 ? Double(frames) / (context.renderRate ?? context.sampleRate) : 0.01
+    }
+
+    private func scheduleEndOfTrack(_ context: PlaybackContext, generation: Int64, retry: Bool = false) {
+        // Ring frames are in file-rate PCM, including when the converter pulls them.
+        guard isPlaying, self.context === context,
+              let remaining = context.transport.eofDrainDelay(generation: generation, pullRate: context.sampleRate) else { return }
+        cancelEndOfTrack()
+        let delay = retry ? max(remaining, outputQuantumDuration(context)) : remaining
+        let work = DispatchWorkItem { [weak self, weak context] in
+            guard let self, let context, self.isPlaying, self.context === context,
+                  context.transport.seek.load()?.generation == generation else { return }
+            if context.transport.ended {
+                self.endOfTrackWork = nil
+                if context.transport.fadeFinished { self.pause(); self.cancelSleepTimer() }
+                else { self.advance(natural: true) }
+            } else {
+                self.scheduleEndOfTrack(context, generation: generation, retry: true)
+            }
+        }
+        endOfTrackWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     private func stopTimers() {
@@ -831,7 +882,10 @@ final class FLACPlayer: ObservableObject {
         }
     }
     private func refreshPlaybackUI() {
-        if let context { currentTime = Double(context.transport.position) / context.sampleRate }
+        if let context {
+            currentTime = Double(context.transport.position) / context.sampleRate
+            logRenderDiagnostics(context)
+        }
         servicePlayback()
         publishSignalPath()
     }
@@ -839,9 +893,12 @@ final class FLACPlayer: ObservableObject {
     private func servicePlayback() {
         guard let context else { return }
         recordPlayIfNeeded(context)
-        let transport = context.transport
+        if Date().timeIntervalSince(lastPersist) >= 10 { persistSession() }
+    }
+
+    private func logRenderDiagnostics(_ context: PlaybackContext) {
         #if DEBUG
-        let dropouts = transport.dropouts.load(ordering: .relaxed)
+        let dropouts = context.transport.dropouts.load(ordering: .relaxed)
         if dropouts != context.lastLoggedDropouts {
             print("Playback underrun buffers: \(dropouts)")
             context.lastLoggedDropouts = dropouts
@@ -853,13 +910,6 @@ final class FLACPlayer: ObservableObject {
             context.lastLoggedOverruns = overruns
         }
         #endif
-        if transport.fadeFinished { pause(); cancelSleepTimer(); return }
-        if transport.ended && !endHandled { endHandled = true; advance(natural: true); return }
-        if sleepAtEndOfTrack {
-            let remaining = Double(context.totalFrames - transport.position) / context.sampleRate
-            if remaining <= 5, !transport.fading { beginFade() }
-        }
-        if Date().timeIntervalSince(lastPersist) >= 10 { persistSession() }
     }
 
     private func requestWaveform(for song: Song) {
@@ -995,16 +1045,46 @@ final class FLACPlayer: ObservableObject {
         sleepWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + minutes * 60, execute: work)
     }
-    func sleepAfterCurrentTrack() { requireMain(); cancelSleepTimer(); sleepAtEndOfTrack = true }
+    func sleepAfterCurrentTrack() {
+        requireMain(); cancelSleepTimer(); sleepAtEndOfTrack = true; scheduleEndOfTrackFade()
+    }
     func cancelSleepTimer() {
         requireMain(); sleepWork?.cancel(); sleepWork = nil; sleepTimerEndDate = nil; sleepAtEndOfTrack = false; resetFade()
     }
     private func beginFade() {
         guard isPlaying, let context = context else { cancelSleepTimer(); return }
         context.transport.fade.publish(Int64(context.sampleRate * 5))
+        scheduleSleepFadeCheck(context, delay: 5)
         publishSignalPath()
     }
+
+    private func scheduleEndOfTrackFade() {
+        guard isPlaying, sleepAtEndOfTrack, let context, !context.transport.fading else { return }
+        let untilFade = Double(context.totalFrames - context.transport.position) / context.sampleRate - 5
+        if untilFade <= 0 { beginFade() }
+        else { scheduleSleepFadeCheck(context, delay: max(untilFade, outputQuantumDuration(context))) }
+    }
+
+    private func scheduleSleepFadeCheck(_ context: PlaybackContext, delay: Double) {
+        cancelSleepFadeWork()
+        let work = DispatchWorkItem { [weak self, weak context] in
+            guard let self, let context, self.isPlaying, self.context === context else { return }
+            self.sleepFadeWork = nil
+            if context.transport.fadeFinished { self.pause(); self.cancelSleepTimer() }
+            else if context.transport.fading {
+                self.scheduleSleepFadeCheck(context, delay: max(0.05, self.outputQuantumDuration(context)))
+            } else { self.scheduleEndOfTrackFade() }
+        }
+        sleepFadeWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func cancelSleepFadeWork() {
+        sleepFadeWork?.cancel(); sleepFadeWork = nil
+    }
+
     private func resetFade() {
+        cancelSleepFadeWork()
         guard let context = context else { return }
         context.transport.fade.publish(0)
         publishSignalPath()

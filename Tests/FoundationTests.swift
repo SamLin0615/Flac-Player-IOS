@@ -124,6 +124,31 @@ final class FoundationTests: XCTestCase {
         XCTAssertEqual(transport.dropouts.load(ordering: .relaxed), 1)
     }
 
+    func testEOFDrainDelayUsesCurrentSeekBufferedFramesAtRingPullRate() throws {
+        let transport = PCMTransport(capacity: 8, channels: 1)
+        let buffer = PCMPlanes(channels: 1, frames: 8)
+        let initial = try XCTUnwrap(transport.seek.load())
+        transport.beginSeek(generation: initial.generation)
+        XCTAssertEqual(transport.ring.write(buffer.pointers, count: 4), 4)
+        transport.markEOF(generation: initial.generation)
+
+        transport.seek.publish(200)
+        let seek = try XCTUnwrap(transport.seek.load())
+        XCTAssertNil(transport.eofDrainDelay(generation: initial.generation, pullRate: 96_000))
+        transport.beginSeek(generation: seek.generation)
+        XCTAssertNil(transport.eofDrainDelay(generation: seek.generation, pullRate: 96_000))
+        XCTAssertEqual(transport.ring.write(buffer.pointers, count: 4), 4)
+        transport.markEOF(generation: seek.generation)
+
+        XCTAssertEqual(transport.eofDrainDelay(generation: seek.generation, pullRate: 96_000), 4.0 / 96_000)
+        XCTAssertEqual(transport.pull(buffer.pointers, frames: 2), 2)
+        XCTAssertEqual(transport.eofDrainDelay(generation: seek.generation, pullRate: 96_000), 2.0 / 96_000)
+        XCTAssertFalse(transport.ended)
+        XCTAssertEqual(transport.pull(buffer.pointers, frames: 2), 2)
+        XCTAssertEqual(transport.eofDrainDelay(generation: seek.generation, pullRate: 96_000), 0)
+        XCTAssertTrue(transport.ended)
+    }
+
     func testPCMTransportIsBitExactAtRealtimeCadenceWithConcurrentStatePolling() throws {
         let quantum = 512
         let quanta = 260

@@ -29,6 +29,10 @@ final class RingBuffer: @unchecked Sendable {
     }
     var producerIndex: Int64 { writeIndex.load(ordering: .relaxed) }
 
+    func bufferedFrames(from boundary: Int64) -> Int64 {
+        max(0, writeIndex.load(ordering: .acquiring) - max(boundary, readIndex.load(ordering: .acquiring)))
+    }
+
     @discardableResult
     func write(_ source: UnsafePointer<UnsafeMutablePointer<Float>>, count: Int) -> Int {
         let write = producerIndex
@@ -145,6 +149,12 @@ final class PCMTransport: @unchecked Sendable {
     func markEOF(generation: Int64) {
         eofGeneration.store(generation, ordering: .releasing)
         markReady(generation: generation)
+    }
+
+    func eofDrainDelay(generation: Int64, pullRate: Double) -> Double? {
+        guard seek.load()?.generation == generation, eofGeneration.load(ordering: .acquiring) == generation else { return nil }
+        let boundary = flushIndex.load(ordering: .sequentiallyConsistent)
+        return Double(ring.bufferedFrames(from: boundary)) / pullRate
     }
 
     // Consumer only. Returns the number of PCM frames, excluding the zeroed tail.
