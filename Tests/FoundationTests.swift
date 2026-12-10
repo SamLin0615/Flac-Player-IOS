@@ -425,6 +425,48 @@ final class FoundationTests: XCTestCase {
         XCTAssertEqual(router.target?.device, manual)
     }
 
+    func testExplicitPickerRetriesFailedUIDWithoutTopologyChange() {
+        let dac = RouteDevice(uid: "DAC", id: 90, kind: .external)
+        var router = OutputPolicy.Router(manualUID: nil)
+        _ = router.receive(.snapshot([speakers, dac], jacks: [:]))
+        _ = router.receive(.evaluate)
+        let generation = router.topologyGeneration
+        _ = router.receive(.startFailed(uid: dac.uid, generation: generation))
+        XCTAssertEqual(router.target?.device, speakers)
+        XCTAssertEqual(router.receive(.pick(dac.uid)), [.bind(.init(device: dac, jackConnected: false), dropOutput: false)])
+        XCTAssertTrue(router.receive(.evaluate).isEmpty)
+        XCTAssertEqual(router.topologyGeneration, generation)
+        _ = router.receive(.startFailed(uid: dac.uid, generation: generation))
+        XCTAssertEqual(router.target?.device, speakers)
+        XCTAssertEqual(router.manualUID, dac.uid)
+        XCTAssertEqual(router.preferredProbe?.device, dac)
+        XCTAssertFalse(router.receive(.pick(dac.uid)).isEmpty)
+        XCTAssertEqual(router.target?.device, dac)
+    }
+
+    func testPreferredProbeKeepsFallbackUntilSuccessAndRejectsStaleGeneration() throws {
+        var router = OutputPolicy.Router(manualUID: nil)
+        _ = router.receive(.snapshot([speakers, headphones], jacks: [:]))
+        _ = router.receive(.evaluate)
+        _ = router.receive(.startFailed(uid: headphones.uid, generation: router.topologyGeneration))
+        let probe = try XCTUnwrap(router.preferredProbe)
+        XCTAssertEqual(probe.device, headphones)
+        var schedule = OutputPolicy.ProbeSchedule()
+        XCTAssertEqual((0..<4).map { _ in schedule.nextDelay(for: probe) }, [2, 5, 10, 10])
+        XCTAssertEqual(router.target?.device, speakers)
+        XCTAssertEqual(router.receive(.probeSucceeded(probe)),
+                       [.bind(.init(device: headphones, jackConnected: false), dropOutput: false)])
+        _ = router.receive(.snapshot([speakers, headphones], jacks: [:], deviceIDs: [speakers.id, headphones.id, 99]))
+        _ = router.receive(.startFailed(uid: headphones.uid, generation: router.topologyGeneration))
+        let fresh = try XCTUnwrap(router.preferredProbe)
+        XCTAssertTrue(router.receive(.probeSucceeded(probe)).isEmpty)
+        XCTAssertEqual(router.target?.device, speakers)
+        XCTAssertEqual(schedule.nextDelay(for: fresh), 2)
+        schedule.cancel()
+        XCTAssertNil(schedule.target)
+        XCTAssertEqual(schedule.nextDelay(for: fresh), 2)
+    }
+
     func testMuteDiffTouchesOnlyChangedOutputsAndNewDevices() {
         typealias Output = OutputPolicy.MuteState.Output
         let speakers = Output(uid: "speakers", id: 71)

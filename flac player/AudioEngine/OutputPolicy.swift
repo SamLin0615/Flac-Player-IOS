@@ -41,6 +41,7 @@ enum OutputPolicy {
         case pick(String?)
         case exclusiveChanged(Bool)
         case startFailed(uid: String, generation: UInt64)
+        case probeSucceeded(ProbeTarget)
         case resetFailures
     }
 
@@ -103,11 +104,16 @@ enum OutputPolicy {
                 return evaluate()
             case .pick(let uid):
                 manualUID = uid
-                return evaluate()
+                if let uid { failedUIDs.remove(uid) }
+                return evaluate(explicitPick: true)
             case .exclusiveChanged(let enabled):
                 return evaluate() + [.changeExclusive(enabled)]
             case .startFailed(let uid, let generation):
                 if generation == topologyGeneration { failedUIDs.insert(uid) }
+                return evaluate()
+            case .probeSucceeded(let probe):
+                guard probe == preferredProbe else { return evaluate() }
+                failedUIDs.remove(probe.device.uid)
                 return evaluate()
             case .resetFailures:
                 failedUIDs.removeAll()
@@ -137,9 +143,15 @@ enum OutputPolicy {
                 candidates.filter { $0.kind == .builtInSpeakers && jacks[$0.uid] == true }.max { $0.id < $1.id }
         }
 
-        private mutating func evaluate() -> [RouteAction] {
-            let candidates = devices.filter { !failedUIDs.contains($0.uid) }
-            let manual = candidates.first { $0.uid == manualUID && isEligible($0) }
+        var preferredProbe: ProbeTarget? {
+            guard let target, let preferred = preferredRoute(allowFailed: true).device,
+                  target.device.uid != preferred.uid, failedUIDs.contains(preferred.uid) else { return nil }
+            return ProbeTarget(device: preferred, generation: topologyGeneration)
+        }
+
+        private func preferredRoute(allowFailed: Bool = false, explicitPick: Bool = false) -> (device: RouteDevice?, reason: String) {
+            let candidates = allowFailed ? devices : devices.filter { !failedUIDs.contains($0.uid) }
+            let manual = (explicitPick ? devices : candidates).first { $0.uid == manualUID && isEligible($0) }
             let external = candidates.filter { $0.kind == .external }.max {
                 let left = connectionOrder[$0.uid] ?? 0
                 let right = connectionOrder[$1.uid] ?? 0
@@ -150,21 +162,50 @@ enum OutputPolicy {
             let speakers = candidates.filter { $0.kind == .builtInSpeakers }.max { $0.id < $1.id }
             let useJack = jack != nil && (externalOrder == 0 || (jackConnectionOrder ?? 0) > externalOrder)
             let selected = manual ?? (useJack ? jack : external) ?? speakers
-            let next = selected.map {
-                RouteTarget(device: $0, jackConnected: $0.kind == .builtInSpeakers && jackConnected(for: $0))
-            }
-            reason = manual != nil ? "manual selection" :
+            let reason = manual != nil ? "manual selection" :
                      useJack ? "built-in jack connected" :
                      externalOrder != 0 ? "most recent external connection" :
                      external != nil ? "external output present at launch" :
                      speakers != nil ? "built-in speakers" :
                      failedUIDs.isEmpty ? "no physical output" : "no remaining Automatic output"
+            return (selected, reason)
+        }
+
+        private mutating func evaluate(explicitPick: Bool = false) -> [RouteAction] {
+            let selection = preferredRoute(explicitPick: explicitPick)
+            reason = selection.reason
+            let next = selection.device.map {
+                RouteTarget(device: $0, jackConnected: $0.kind == .builtInSpeakers && jackConnected(for: $0))
+            }
             guard next != target || activeRouteWasLost else { return [] }
             let drop = activeRouteWasLost
             target = next
             activeRouteWasLost = false
             return [.bind(next, dropOutput: drop)]
         }
+    }
+
+    struct ProbeTarget: Equatable {
+        let device: RouteDevice
+        let generation: UInt64
+    }
+
+    struct ProbeSchedule {
+        private(set) var target: ProbeTarget?
+        private var delayIndex = 0
+
+        mutating func nextDelay(for target: ProbeTarget) -> Int {
+            if self.target != target {
+                self.target = target
+                delayIndex = 0
+            }
+            let delays = [2, 5, 10]
+            let delay = delays[delayIndex]
+            delayIndex = min(delayIndex + 1, delays.count - 1)
+            return delay
+        }
+
+        mutating func cancel() { self = ProbeSchedule() }
     }
 
     static func startRetryDelay(afterAttempt attempt: Int) -> Int? {

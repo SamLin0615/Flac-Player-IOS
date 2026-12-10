@@ -31,6 +31,7 @@ final class MacOutputBackend: OutputBackend {
     private(set) var releaseWhenPaused = UserDefaults.standard.object(forKey: "MacReleasePausedDevice") as? Bool ?? true
     private(set) var muteOtherOutputs = UserDefaults.standard.object(forKey: "MacMuteOtherOutputs") as? Bool ?? true
     var onChange: ((Bool, Bool) -> Void)?
+    var onTopologyChange: (() -> Void)?
     var isPlaybackRequested: (() -> Bool)?
     var isPreparingPlayback: (() -> Bool)?
     var willRebind: ((Bool) -> Void)?
@@ -51,7 +52,14 @@ final class MacOutputBackend: OutputBackend {
     private let muter = OtherOutputsMuter()
     private var muteState = OutputPolicy.MuteState()
     private var pendingHogTransfer = false
-    private var unitOrigins: [AudioComponentInstance: (id: AudioDeviceID, generation: UInt64)] = [:]
+    private struct UnitTrace {
+        let device: MacOutputDevice
+        let generation: UInt64
+        var binding: OSStatus?
+        var format: OSStatus?
+        var initialize: OSStatus?
+    }
+    private var unitOrigins: [AudioComponentInstance: UnitTrace] = [:]
     private let logger = Logger(subsystem: "sam.flac-player", category: "CoreAudio")
     private var router = OutputPolicy.Router(manualUID: UserDefaults.standard.string(forKey: "MacOutputDeviceUID"))
     var onRouteLost: (() -> Void)?
@@ -133,6 +141,7 @@ final class MacOutputBackend: OutputBackend {
         _ = router.receive(.snapshot(devices.map(\.route), jacks: jacks, deviceIDs: ids))
         if router.topologyGeneration != previousGeneration {
             _ = routeGeneration.wrappingAdd(1, ordering: .releasing)
+            onTopologyChange?()
             restartPreparation = restartPreparation || isPreparingPlayback?() == true
         }
         if let active = router.target, !router.isAvailable(active) { onRouteLost?() }
@@ -186,6 +195,45 @@ final class MacOutputBackend: OutputBackend {
         evaluate(.startFailed(uid: uid, generation: failedGeneration), trigger: "output failed", notifyChange: false)
         if device?.uid == uid && router.topologyGeneration == failedGeneration { return nil }
         return device
+    }
+
+    var preferredProbe: (target: OutputPolicy.ProbeTarget, device: MacOutputDevice)? {
+        guard let target = router.preferredProbe,
+              let device = devices.first(where: { $0.route == target.device }) else { return nil }
+        return (target, device)
+    }
+
+    func acceptProbe(_ target: OutputPolicy.ProbeTarget) {
+        evaluate(.probeSucceeded(target), trigger: "preferred output probe succeeded")
+    }
+
+    func probe(_ target: OutputPolicy.ProbeTarget, device: MacOutputDevice, channels: UInt32) async throws {
+        let expected = generation
+        try await waitUntilReady(for: device, generation: expected)
+        guard router.preferredProbe == target else { throw CancellationError() }
+        let unit = try makeUnit(for: device, isProbe: true)
+        defer { disposeUnit(unit) }
+        let rate = try renderRate(for: 0, unit: unit)
+        var format = AudioStreamBasicDescription(mSampleRate: rate, mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsNonInterleaved | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 4, mFramesPerPacket: 1, mBytesPerFrame: 4, mChannelsPerFrame: channels,
+            mBitsPerChannel: 32, mReserved: 0)
+        try setStreamFormat(&format, on: unit)
+        var callback = AURenderCallbackStruct(inputProc: { _, _, _, _, _, data in
+            if let data {
+                for buffer in UnsafeMutableAudioBufferListPointer(data) {
+                    if let bytes = buffer.mData { memset(bytes, 0, Int(buffer.mDataByteSize)) }
+                }
+            }
+            return noErr
+        }, inputProcRefCon: Unmanaged.passUnretained(self).toOpaque())
+        try PlaybackFailure.check(AudioUnitSetProperty(unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0,
+                                                       &callback, UInt32(MemoryLayout<AURenderCallbackStruct>.size)),
+                                  "Could not connect the output probe.")
+        try initialize(unit)
+        try requireCurrentGeneration(expected)
+        try PlaybackFailure.check(start(unit), "Could not start the output probe.")
+        AudioOutputUnitStop(unit)
     }
 
     private func evaluate(_ event: OutputPolicy.RouteEvent, trigger: String, notifyChange: Bool = true) {
@@ -268,6 +316,10 @@ final class MacOutputBackend: OutputBackend {
 
     func waitUntilReady(generation expected: UInt64) async throws {
         guard let device else { throw PlaybackFailure("No Mac audio output is available.") }
+        try await waitUntilReady(for: device, generation: expected)
+    }
+
+    private func waitUntilReady(for device: MacOutputDevice, generation expected: UInt64) async throws {
         let id = device.id
         let uid = device.uid
         let ids = router.deviceIDs
@@ -422,15 +474,19 @@ final class MacOutputBackend: OutputBackend {
 
     func makeUnit() throws -> AudioComponentInstance {
         guard let device else { throw PlaybackFailure("No Mac audio output is available.") }
+        return try makeUnit(for: device)
+    }
+
+    private func makeUnit(for device: MacOutputDevice, isProbe: Bool = false) throws -> AudioComponentInstance {
         guard let current = HAL.outputDevice(uid: device.uid), current.id == device.id else {
             scheduleRouting("device changed before binding")
             throw CancellationError()
         }
-        guard muter.restore(uid: current.uid, generation: generation) else {
+        guard isProbe || muter.restore(uid: current.uid, generation: generation) else {
             throw PlaybackFailure("Could not restore the selected Mac output's mute setting.")
         }
         let unit = try instantiateOutputUnit(subtype: kAudioUnitSubType_HALOutput)
-        unitOrigins[unit] = (current.id, generation)
+        unitOrigins[unit] = UnitTrace(device: current, generation: generation)
         logger.notice("AUHAL created: device ID \(current.id), generation \(self.generation)")
         var disabled: UInt32 = 0
         do {
@@ -450,7 +506,7 @@ final class MacOutputBackend: OutputBackend {
         let origin = unitOrigins.removeValue(forKey: unit)
         AudioUnitUninitialize(unit)
         AudioComponentInstanceDispose(unit)
-        logger.notice("AUHAL disposed: device ID \(origin?.id ?? 0), generation \(origin?.generation ?? self.generation)")
+        logger.notice("AUHAL disposed: device ID \(origin?.device.id ?? 0), generation \(origin?.generation ?? self.generation)")
     }
 
     private func bind(_ unit: AudioComponentInstance, device: MacOutputDevice) throws {
@@ -461,9 +517,10 @@ final class MacOutputBackend: OutputBackend {
             }
             var expected = device.id
             var size = UInt32(MemoryLayout<AudioDeviceID>.size)
-            try PlaybackFailure.check(AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
-                                                          &expected, size),
-                                      "Could not connect to the selected Mac audio output.")
+            let status = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &expected, size)
+            unitOrigins[unit]?.binding = status
+            if status != noErr { logStartDiagnostics(unit) }
+            try PlaybackFailure.check(status, "Could not connect to the selected Mac audio output.")
             var actual = AudioDeviceID(kAudioObjectUnknown)
             try PlaybackFailure.check(AudioUnitGetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
                                                           &actual, &size), "Could not verify the selected Mac audio output.")
@@ -472,6 +529,38 @@ final class MacOutputBackend: OutputBackend {
                 .warning("AUHAL bind mismatch for \(device.uid, privacy: .public): expected \(expected), got \(actual); retrying: \(attempt == 0)")
         }
         throw PlaybackFailure("Could not verify the selected Mac audio output.")
+    }
+
+    func setStreamFormat(_ format: inout AudioStreamBasicDescription, on unit: AudioComponentInstance) throws {
+        let status = AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0,
+                                          &format, UInt32(MemoryLayout<AudioStreamBasicDescription>.size))
+        unitOrigins[unit]?.format = status
+        if status != noErr { logStartDiagnostics(unit) }
+        try PlaybackFailure.check(status, "Could not set the audio output format.")
+    }
+
+    func initialize(_ unit: AudioComponentInstance) throws {
+        let status = AudioUnitInitialize(unit)
+        unitOrigins[unit]?.initialize = status
+        if status != noErr { logStartDiagnostics(unit) }
+        try PlaybackFailure.check(status, "Could not initialize the audio output.")
+    }
+
+    func start(_ unit: AudioComponentInstance) -> OSStatus {
+        let status = AudioOutputUnitStart(unit)
+        if status != noErr { logStartDiagnostics(unit, startStatus: status) }
+        return status
+    }
+
+    private func logStartDiagnostics(_ unit: AudioComponentInstance, startStatus: OSStatus? = nil) {
+        guard let trace = unitOrigins[unit] else { return }
+        let device = trace.device
+        let present = HAL.deviceUID(device.id) == device.uid
+        let running = present ? HAL.get(device.id, HAL.address(kAudioDevicePropertyDeviceIsRunningSomewhere), initial: UInt32(0)) : nil
+        let hog = present ? HAL.get(device.id, HAL.address(kAudioDevicePropertyHogMode), initial: pid_t(-1)) : nil
+        let ownership = hog.map { $0 == getpid() ? "ours" : $0 == -1 ? "unowned" : "other process" } ?? "unavailable"
+        func statusText(_ status: OSStatus?) -> String { status.map { String($0) } ?? "not attempted" }
+        logger.notice("AUHAL start diagnostics: \(device.name, privacy: .public) UID \(device.uid, privacy: .public), ID \(device.id), generation \(trace.generation); readiness passed: alive=1, output streams present, nominal rate readable; runningSomewhere=\(running.map { String($0) } ?? "unavailable", privacy: .public), hogPID=\(hog.map { String($0) } ?? "unavailable", privacy: .public) (\(ownership, privacy: .public)); set CurrentDevice=\(statusText(trace.binding), privacy: .public), set stream format=\(statusText(trace.format), privacy: .public), AudioUnitInitialize=\(statusText(trace.initialize), privacy: .public), AudioOutputUnitStart=\(statusText(startStatus), privacy: .public)")
     }
 
     func renderRate(for fileRate: Double, unit: AudioComponentInstance) throws -> Double {

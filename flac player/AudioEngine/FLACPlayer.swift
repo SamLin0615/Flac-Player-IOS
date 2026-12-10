@@ -161,7 +161,11 @@ final class FLACPlayer: ObservableObject {
     #if os(macOS)
     @Published private(set) var isSwitchingOutput = false
     @Published private(set) var outputNotice: String?
+    @Published private(set) var retryingOutputName: String?
     private var failedOutputName: String?
+    private var probeSchedule = OutputPolicy.ProbeSchedule()
+    private var probeTask: Task<Void, Never>?
+    private var probeToken = UUID()
     private struct OutputSetupFailure: Error { let underlying: Error }
     private let output = MacOutputBackend()
     private var unitDeviceID: UInt32?
@@ -282,6 +286,7 @@ final class FLACPlayer: ObservableObject {
         observe(NSApplication.didBecomeActiveNotification) { $0.volumeKeys.refresh() }
         output.isPlaybackRequested = { [weak self] in self?.wantsPlayback == true }
         output.isPreparingPlayback = { [weak self] in self?.operation != nil }
+        output.onTopologyChange = { [weak self] in self?.cancelOutputProbe() }
         output.onRouteLost = { [weak self] in
             guard let self else { return }
             self.context?.routeSilent.store(true, ordering: .releasing)
@@ -300,6 +305,9 @@ final class FLACPlayer: ObservableObject {
 
     isolated deinit {
         operation?.cancel()
+        #if os(macOS)
+        probeTask?.cancel()
+        #endif
         stopTimers()
         sleepWork?.cancel()
         tearDown()
@@ -320,9 +328,11 @@ final class FLACPlayer: ObservableObject {
     var hardwareMute: Bool? { output.hardwareMute }
 
     func selectOutput(_ uid: String?) {
+        cancelOutputProbe()
         outputNotice = nil
         failedOutputName = nil
         output.select(uid)
+        scheduleOutputProbe()
     }
     func setHardwareVolume(_ value: Double) { output.setHardwareVolume(value) }
     func handleVolumeKey(_ action: MacVolumeKeys.Action) {
@@ -349,7 +359,9 @@ final class FLACPlayer: ObservableObject {
         outputChanged(changed: false, resume: false)
     }
     func setExclusiveOutputEnabled(_ enabled: Bool) {
+        cancelOutputProbe()
         output.setExclusiveEnabled(enabled)
+        scheduleOutputProbe()
     }
     func setReleasePausedOutput(_ release: Bool) {
         output.setReleaseWhenPaused(release)
@@ -369,6 +381,7 @@ final class FLACPlayer: ObservableObject {
     }
 
     private func stopForRouteSwitch(lost: Bool) {
+        cancelOutputProbe()
         if lost { context?.routeSilent.store(true, ordering: .releasing) }
         stopOutput(declick: !lost)
         updateTimeAndStats()
@@ -392,6 +405,47 @@ final class FLACPlayer: ObservableObject {
             NowPlayingManager.shared.update(elapsed: currentTime, isPlaying: false)
         }
         publishSignalPath()
+    }
+
+    private func scheduleOutputProbe() {
+        guard probeTask == nil, isPlaying, let preferred = output.preferredProbe else { return }
+        let token = probeToken
+        probeTask = Task { [weak self] in
+            defer {
+                if let self, self.probeToken == token {
+                    self.probeTask = nil
+                    self.retryingOutputName = nil
+                }
+            }
+            while let delay = self?.probeSchedule.nextDelay(for: preferred.target) {
+                do { try await Task.sleep(for: .seconds(delay)) }
+                catch { return }
+                guard let self, !Task.isCancelled, self.isPlaying,
+                      self.output.preferredProbe?.target == preferred.target,
+                      let channelCount = self.context?.channels, let channels = UInt32(exactly: channelCount) else { return }
+                self.retryingOutputName = preferred.device.name
+                do {
+                    try await self.output.probe(preferred.target, device: preferred.device, channels: channels)
+                    guard !Task.isCancelled, self.isPlaying else { return }
+                    self.outputNotice = nil
+                    self.output.acceptProbe(preferred.target)
+                    return
+                } catch is CancellationError {
+                    return
+                } catch {
+                    self.logger.notice("Preferred output probe failed for \(preferred.device.name, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                    self.retryingOutputName = nil
+                }
+            }
+        }
+    }
+
+    private func cancelOutputProbe() {
+        probeToken = UUID()
+        probeTask?.cancel()
+        probeTask = nil
+        retryingOutputName = nil
+        probeSchedule.cancel()
     }
     #endif
 
@@ -454,6 +508,7 @@ final class FLACPlayer: ObservableObject {
             else { output.pause() }
         }
         #if os(macOS)
+        cancelOutputProbe()
         failedOutputName = nil
         outputNotice = nil
         #endif
@@ -542,7 +597,11 @@ final class FLACPlayer: ObservableObject {
         #if os(macOS)
         if declick, let context { context.declick.request(up: true, frames: declickFrames(context)) }
         #endif
+        #if os(macOS)
+        let status = output.start(unit)
+        #else
         let status = AudioOutputUnitStart(unit)
+        #endif
         #if os(macOS)
         if status != noErr {
             let name = output.device?.name ?? "Unknown"
@@ -571,6 +630,9 @@ final class FLACPlayer: ObservableObject {
         }
         #endif
         isPlaying = true
+        #if os(macOS)
+        scheduleOutputProbe()
+        #endif
         NowPlayingManager.shared.update(elapsed: currentTime, isPlaying: true)
         startTimers()
         if let context, let generation = context.transport.seek.load()?.generation {
@@ -905,6 +967,7 @@ final class FLACPlayer: ObservableObject {
         if isPlaying { pause() }
         wantsPlayback = false
         #if os(macOS)
+        cancelOutputProbe()
         failedOutputName = nil
         outputNotice = nil
         #endif
@@ -967,9 +1030,13 @@ final class FLACPlayer: ObservableObject {
         context.deadlineRate = renderRate
         #endif
         var format = Self.format(sampleRate: renderRate, channels: channels)
+        #if os(macOS)
+        try output.setStreamFormat(&format, on: unit)
+        #else
         try PlaybackFailure.check(AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0,
                                                        &format, UInt32(MemoryLayout.size(ofValue: format))),
                                   "Could not set the audio output format.")
+        #endif
         var callback = AURenderCallbackStruct(inputProc: { ref, _, _, _, frames, data in
             let binding = Unmanaged<RenderBinding>.fromOpaque(ref).takeUnretainedValue()
             guard let context = binding.context?.takeUnretainedValue() else { return kAudio_ParamError }
@@ -1031,7 +1098,11 @@ final class FLACPlayer: ObservableObject {
         try PlaybackFailure.check(AudioUnitSetProperty(unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0,
                                                        &callback, UInt32(MemoryLayout.size(ofValue: callback))),
                                   "Could not connect the audio output.")
+        #if os(macOS)
+        try output.initialize(unit)
+        #else
         try PlaybackFailure.check(AudioUnitInitialize(unit), "Could not initialize the audio output.")
+        #endif
     }
 
     private nonisolated static func readFileLoop(_ context: PlaybackContext, onFailure: (PlaybackFailure, Int64) -> Void,

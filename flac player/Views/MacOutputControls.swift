@@ -22,7 +22,9 @@ struct MacOutputControls: View {
                 Text(name).font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer()
-            if player.isSwitchingOutput {
+            if let name = player.retryingOutputName {
+                Text("Retrying \(name)…").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            } else if player.isSwitchingOutput {
                 Text("Switching output…").font(.caption).foregroundStyle(.secondary)
             } else if let notice = player.outputNotice {
                 Text(notice).font(.caption).foregroundStyle(.secondary).lineLimit(1).help(notice)
