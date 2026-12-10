@@ -513,6 +513,9 @@ final class FLACPlayer: ObservableObject {
     }
 
     func clearUpNext() { requireMain(); removeUpcoming(at: IndexSet(integersIn: 0..<upcomingSongs.count)) }
+    #if os(macOS)
+    var upcomingQueueIDs: [UUID] { Array(queueTokens.dropFirst((currentIndex ?? queueTokens.count) + 1)) }
+    #endif
     func toggleShuffle() { requireMain(); shuffleEnabled.toggle() }
     func cycleRepeatMode() { requireMain(); repeatMode = repeatMode.next }
     private func reorderForShuffle() {
