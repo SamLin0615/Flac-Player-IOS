@@ -15,5 +15,8 @@ struct LyricsView: View {
             .inlineNavigationTitle()
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
         }
+        #if os(macOS)
+        .frame(minWidth: 520, minHeight: 480)
+        #endif
     }
 }

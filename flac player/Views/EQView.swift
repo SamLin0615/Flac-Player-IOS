@@ -75,6 +75,9 @@ struct EQView: View {
                 Button("Cancel", role: .cancel) {}
             }
         }
+        #if os(macOS)
+        .frame(minWidth: 720, minHeight: 600)
+        #endif
     }
 
     private var presetControls: some View {

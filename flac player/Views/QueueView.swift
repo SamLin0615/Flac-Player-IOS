@@ -43,5 +43,8 @@ struct QueueView: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Clear") { player.clearUpNext() }.disabled(player.upcomingSongs.isEmpty) }
             }
         }
+        #if os(macOS)
+        .frame(minWidth: 480, minHeight: 480)
+        #endif
     }
 }

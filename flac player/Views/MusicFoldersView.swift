@@ -59,6 +59,9 @@ struct MusicFoldersView: View {
                 Text(errorMessage ?? "")
             }
         }
+        #if os(macOS)
+        .frame(minWidth: 480, minHeight: 360)
+        #endif
     }
 
     private func chooseFolder() {

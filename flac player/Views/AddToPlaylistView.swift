@@ -30,5 +30,8 @@ struct AddToPlaylistView: View {
                 Button("Cancel", role: .cancel) {}
             }
         }
+        #if os(macOS)
+        .frame(minWidth: 440, minHeight: 400)
+        #endif
     }
 }

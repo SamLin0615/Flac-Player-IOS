@@ -17,7 +17,7 @@ struct MacLibraryView: View {
         .safeAreaInset(edge: .bottom) {
             if player.currentSong != nil { MiniPlayerView { showingPlayer = true } }
         }
-        .sheet(isPresented: $showingPlayer) { FullPlayerView().frame(minWidth: 560, minHeight: 640) }
+        .sheet(isPresented: $showingPlayer) { FullPlayerView() }
         .frame(minWidth: 620, minHeight: 480)
     }
 }

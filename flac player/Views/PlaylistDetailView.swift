@@ -78,5 +78,8 @@ struct LibrarySongPicker: View {
                 }
             }
         }
+        #if os(macOS)
+        .frame(minWidth: 480, minHeight: 440)
+        #endif
     }
 }
