@@ -30,3 +30,19 @@ struct MiniPlayerView: View {
         }
     }
 }
+
+extension View {
+    func playbackErrorBanner(_ message: String?) -> some View {
+        safeAreaInset(edge: .bottom, spacing: 0) {
+            if let message {
+                Label(message, systemImage: "exclamationmark.triangle")
+                    .font(.callout)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal)
+                    .padding(.vertical, 8)
+                    .background(.regularMaterial)
+                    .accessibilityLabel("Playback error: \(message)")
+            }
+        }
+    }
+}

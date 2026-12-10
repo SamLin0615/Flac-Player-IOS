@@ -13,6 +13,7 @@
 		A10000000000000000000018 = {isa = PBXBuildFile; fileRef = A10000000000000000000015; };
 		A1000000000000000000001A = {isa = PBXBuildFile; fileRef = A10000000000000000000019; };
 		A1000000000000000000001C = {isa = PBXBuildFile; fileRef = A1000000000000000000001B; };
+		A1000000000000000000001F = {isa = PBXBuildFile; fileRef = A1000000000000000000001E; };
 		22A0A3532FB734B4003D4C39 /* AudioToolbox.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 22A0A3522FB734B4003D4C39 /* AudioToolbox.framework */; };
 /* End PBXBuildFile section */
 
@@ -25,6 +26,7 @@
 		A10000000000000000000015 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "flac player/Models/MusicFolder.swift"; sourceTree = "<group>"; };
 		A10000000000000000000019 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "flac player/AudioEngine/RingBuffer.swift"; sourceTree = "<group>"; };
 		A1000000000000000000001B = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "flac player/AudioEngine/QueueSelection.swift"; sourceTree = "<group>"; };
+		A1000000000000000000001E = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "flac player/AudioEngine/PlaybackFailure.swift"; sourceTree = "<group>"; };
 		22A0A33A2FB72560003D4C39 /* flac player.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "flac player.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		22A0A3502FB73472003D4C39 /* FoundationModels.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = FoundationModels.framework; path = System/Library/Frameworks/FoundationModels.framework; sourceTree = SDKROOT; };
 		22A0A3522FB734B4003D4C39 /* AudioToolbox.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AudioToolbox.framework; path = System/Library/Frameworks/AudioToolbox.framework; sourceTree = SDKROOT; };
@@ -65,7 +67,7 @@
 		};
 		A1000000000000000000001D /* Shared test sources */ = {
 			isa = PBXGroup;
-			children = (A10000000000000000000013, A10000000000000000000014, A10000000000000000000015, A10000000000000000000019, A1000000000000000000001B);
+			children = (A10000000000000000000013, A10000000000000000000014, A10000000000000000000015, A10000000000000000000019, A1000000000000000000001B, A1000000000000000000001E);
 			name = "Shared test sources";
 			sourceTree = "<group>";
 		};
@@ -184,7 +186,7 @@
 
 /* Begin PBXSourcesBuildPhase section */
 		A10000000000000000000005 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
-		A10000000000000000000008 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A10000000000000000000012, A10000000000000000000016, A10000000000000000000017, A10000000000000000000018, A1000000000000000000001A, A1000000000000000000001C); runOnlyForDeploymentPostprocessing = 0; };
+		A10000000000000000000008 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A10000000000000000000012, A10000000000000000000016, A10000000000000000000017, A10000000000000000000018, A1000000000000000000001A, A1000000000000000000001C, A1000000000000000000001F); runOnlyForDeploymentPostprocessing = 0; };
 		22A0A3362FB72560003D4C39 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;

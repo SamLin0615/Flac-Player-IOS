@@ -3,6 +3,22 @@ import Synchronization
 import XCTest
 
 final class FoundationTests: XCTestCase {
+    func testPlaybackFailurePreservesTheSystemErrorAndSuppliesAUserMessage() {
+        XCTAssertNoThrow(try PlaybackFailure.check(0, "Could not start the audio output."))
+        XCTAssertThrowsError(try PlaybackFailure.check(-50, "Could not start the audio output.")) { error in
+            let failure = error as? PlaybackFailure
+            XCTAssertEqual(failure?.errorDescription, "Could not start the audio output.")
+            XCTAssertEqual(failure?.cause.domain, NSOSStatusErrorDomain)
+            XCTAssertEqual(failure?.cause.code, -50)
+        }
+
+        let error = NSError(domain: "TestAudioSession", code: 42)
+        let failure = PlaybackFailure("Could not activate the audio session.", underlying: error)
+        XCTAssertEqual(failure.errorDescription, "Could not activate the audio session.")
+        XCTAssertEqual(failure.cause.domain, "TestAudioSession")
+        XCTAssertEqual(failure.cause.code, 42)
+    }
+
     func testSourceIdentityKeepsRelativePathAndSeparatesRoots() {
         let root = URL(fileURLWithPath: "/music", isDirectory: true)
         let file = root.appendingPathComponent("日本語/Track 02.flac")

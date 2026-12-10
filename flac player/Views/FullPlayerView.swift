@@ -80,6 +80,7 @@ struct FullPlayerView: View {
         #if os(macOS)
         .frame(minWidth: 560, minHeight: 640)
         #endif
+        .playbackErrorBanner(player.playbackError)
         .onAppear { seekTime = player.currentTime }
         .onChange(of: player.currentTime) { _, time in if !seeking { seekTime = time } }
         .onChange(of: player.currentSong?.id) { _, _ in seeking = false; seekTime = player.currentTime }

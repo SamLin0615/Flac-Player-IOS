@@ -14,6 +14,7 @@ struct flac_playerApp: App {
     var body: some Scene {
         WindowGroup {
             platformRoot
+                .playbackErrorBanner(player.playbackError)
                 .environmentObject(library)
                 .environmentObject(player)
                 .environmentObject(presets)
