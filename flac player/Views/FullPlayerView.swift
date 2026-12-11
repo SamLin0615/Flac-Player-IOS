@@ -1,5 +1,6 @@
 import SwiftUI
 
+#if os(iOS)
 struct FullPlayerView: View {
     @EnvironmentObject private var player: FLACPlayer
     @Environment(\.dismiss) private var dismiss
@@ -9,12 +10,10 @@ struct FullPlayerView: View {
     @State private var showingEQ = false
     @State private var showingLyrics = false
     @State private var addingToPlaylist = false
-    #if os(iOS)
     let goToAlbum: (Song) -> Void
     let goToArtist: (Song) -> Void
     @GestureState private var dismissDrag: CGFloat = 0
     @State private var showSystemControls = false
-    #endif
 
     var body: some View {
         playerContent
@@ -28,7 +27,6 @@ struct FullPlayerView: View {
             .sheet(isPresented: $addingToPlaylist) { if let song = player.currentSong { AddToPlaylistView(songs: [song]) } }
     }
 
-    #if os(iOS)
     private var playerContent: some View {
         GeometryReader { geometry in
             let width = min(geometry.size.width, 600)
@@ -168,68 +166,6 @@ struct FullPlayerView: View {
             }
         }.frame(height: 44)
     }
-    #else
-    private var playerContent: some View {
-        NavigationStack {
-            ScrollView {
-                if let song = player.currentSong {
-                    VStack(spacing: 20) {
-                        GeometryReader { geometry in
-                            ArtworkView(artwork: song.artwork, size: min(340, geometry.size.width))
-                                .frame(maxWidth: .infinity)
-                                .gesture(DragGesture(minimumDistance: 30).onEnded { value in
-                                    guard abs(value.translation.width) > abs(value.translation.height) else { return }
-                                    if value.translation.width < -50 { player.next() }
-                                    else if value.translation.width > 50 { player.previous() }
-                                })
-                        }.frame(height: 340)
-                        VStack(spacing: 6) {
-                            Text(song.title).font(.title2.bold()).multilineTextAlignment(.center)
-                            Text(song.artist).font(.title3).foregroundStyle(.secondary)
-                            Text(song.album).font(.subheadline).foregroundStyle(.secondary)
-                            HStack(spacing: 8) {
-                                Text("\(song.formatName) · \(song.bitDepth)-bit / \(String(format: "%g", song.sampleRate / 1000)) kHz")
-                                if player.replayGainMode != .off && (song.replayGainTrackDB != nil || song.replayGainAlbumDB != nil) { Text("RG").bold().accessibilityLabel("ReplayGain active") }
-                                if !player.isEQBypassed { Text("EQ").bold().accessibilityLabel("Equalizer enabled") }
-                            }.font(.caption).padding(.horizontal, 12).padding(.vertical, 6).background(.quaternary, in: Capsule())
-                            if let path = player.signalPath { SignalPathBadge(path: path) }
-                        }
-                        VStack(spacing: 8) {
-                            WaveformScrubber(duration: song.duration, amplitudes: player.currentAmplitude, currentTime: $seekTime, seeking: $seeking) { player.seek(to: $0) }
-                            HStack {
-                                Text(MusicFormatting.duration(seekTime))
-                                Spacer()
-                                Text("−" + MusicFormatting.duration(max(0, song.duration - seekTime)))
-                            }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                        }
-                        transport
-                        HStack(spacing: 12) {
-                            Button { showingLyrics = true } label: { Image(systemName: "quote.bubble").frame(maxWidth: .infinity, minHeight: 44) }
-                                .accessibilityLabel("Lyrics").disabled(song.lyrics?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false)
-                            Button { showingQueue = true } label: { Image(systemName: "list.bullet").frame(maxWidth: .infinity, minHeight: 44) }.accessibilityLabel("Queue")
-                            Button { showingEQ = true } label: { Image(systemName: "slider.horizontal.3").frame(maxWidth: .infinity, minHeight: 44) }.accessibilityLabel("Equalizer")
-                            moreMenu.frame(maxWidth: .infinity)
-                        }.font(.title3).buttonStyle(.bordered)
-                        if let end = player.sleepTimerEndDate {
-                            TimelineView(.periodic(from: .now, by: 1)) { context in
-                                let remaining = max(0, end.timeIntervalSince(context.date))
-                                Text(remaining > 0 ? "Sleep in \(MusicFormatting.duration(remaining))" : "Fading out…")
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }
-                        } else if player.sleepAtEndOfTrack {
-                            Text("Sleep at end of track").font(.caption).foregroundStyle(.secondary)
-                        }
-                    }.padding(.horizontal, 24).padding(.bottom, 24).frame(maxWidth: 600).frame(maxWidth: .infinity)
-                } else {
-                    ContentUnavailableView("Nothing Playing", systemImage: "music.note")
-                }
-            }
-            .navigationTitle("Now Playing").inlineNavigationTitle()
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
-        }
-        .frame(minWidth: 560, minHeight: 640)
-    }
-    #endif
 
     private var transport: some View {
         HStack(spacing: 12) {
@@ -274,6 +210,7 @@ struct FullPlayerView: View {
             .accessibilityLabel("More playback options")
     }
 }
+#endif
 
 struct WaveformScrubber: View {
     let duration: TimeInterval

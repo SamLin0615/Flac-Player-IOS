@@ -10,6 +10,11 @@ struct flac_playerApp: App {
     @StateObject private var library = MusicLibrary()
     @StateObject private var player = FLACPlayer()
     @StateObject private var presets = EQPresetManager()
+    #if os(macOS)
+    @FocusedValue(\.macLibraryActions) private var macLibraryActions
+    @AppStorage("MacLibraryWindowWidth") private var windowWidth = 1060.0
+    @AppStorage("MacLibraryWindowHeight") private var windowHeight = 720.0
+    #endif
 
     var body: some Scene {
         WindowGroup {
@@ -58,8 +63,22 @@ struct flac_playerApp: App {
                 #endif
         }
         #if os(macOS)
+        .defaultSize(width: windowWidth, height: windowHeight)
         .commands {
             CommandMenu("Controls") {
+                Button(player.isPlaying ? "Pause" : "Play") { player.togglePlayPause() }
+                    .keyboardShortcut(.space, modifiers: []).disabled(player.currentSong == nil)
+                Button("Previous Track") { player.previous() }
+                    .keyboardShortcut(.leftArrow, modifiers: .command).disabled(player.currentSong == nil)
+                Button("Next Track") { player.next() }
+                    .keyboardShortcut(.rightArrow, modifiers: .command).disabled(player.currentSong == nil)
+                Divider()
+                Button("Search Library") { macLibraryActions?.search() }
+                    .keyboardShortcut("f", modifiers: .command).disabled(macLibraryActions == nil)
+                Button("Equalizer") { macLibraryActions?.equalizer() }
+                    .keyboardShortcut("e", modifiers: [.command, .option]).disabled(macLibraryActions == nil)
+                Button("Toggle Queue") { macLibraryActions?.queue() }.disabled(macLibraryActions == nil)
+                Divider()
                 Button("Volume Up") { player.handleVolumeKey(.adjust(OutputPolicy.hardwareVolumeStep())) }
                     .keyboardShortcut(.upArrow, modifiers: .command)
                 Button("Volume Down") { player.handleVolumeKey(.adjust(-OutputPolicy.hardwareVolumeStep())) }

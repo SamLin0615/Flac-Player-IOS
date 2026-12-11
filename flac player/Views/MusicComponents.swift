@@ -139,9 +139,10 @@ private struct SongActions: ViewModifier {
     }
 }
 
-private struct CollectionActions: ViewModifier {
+private struct CollectionActions<Extra: View>: ViewModifier {
     @EnvironmentObject private var player: FLACPlayer
     let songs: [Song]
+    @ViewBuilder let extra: () -> Extra
     @State private var addingToPlaylist = false
 
     func body(content: Content) -> some View {
@@ -151,6 +152,7 @@ private struct CollectionActions: ViewModifier {
             Button { player.playNext(songs) } label: { Label("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") }
             Button { player.addToQueue(songs) } label: { Label("Add to Queue", systemImage: "text.badge.plus") }
             Button { addingToPlaylist = true } label: { Label("Add to Playlist…", systemImage: "music.note.list") }
+            extra()
         }
         .sheet(isPresented: $addingToPlaylist) { AddToPlaylistView(songs: songs) }
     }
@@ -160,7 +162,10 @@ extension View {
     func songActions(_ song: Song, allowsQueueSwipes: Bool = true) -> some View {
         modifier(SongActions(song: song, allowsQueueSwipes: allowsQueueSwipes))
     }
-    func collectionActions(_ songs: [Song]) -> some View { modifier(CollectionActions(songs: songs)) }
+    func collectionActions(_ songs: [Song]) -> some View { collectionActions(songs) { EmptyView() } }
+    func collectionActions<Extra: View>(_ songs: [Song], @ViewBuilder extra: @escaping () -> Extra) -> some View {
+        modifier(CollectionActions(songs: songs, extra: extra))
+    }
 }
 
 struct SongListView: View {

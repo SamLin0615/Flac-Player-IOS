@@ -5,6 +5,7 @@ struct QueueView: View {
     @Environment(\.dismiss) private var dismiss
     #if os(macOS)
     @State private var selection: Set<UUID> = []
+    var closeInspector: (() -> Void)? = nil
     #endif
 
     var body: some View {
@@ -25,12 +26,20 @@ struct QueueView: View {
             #endif
         }
         #if os(macOS)
-        .frame(minWidth: 480, minHeight: 480)
+        .frame(minWidth: closeInspector == nil ? 480 : nil, minHeight: closeInspector == nil ? 480 : nil)
         #endif
     }
 
     @ToolbarContentBuilder private var queueToolbar: some ToolbarContent {
-        ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+        ToolbarItem(placement: .confirmationAction) {
+            Button("Done") {
+                #if os(macOS)
+                if let closeInspector { closeInspector() } else { dismiss() }
+                #else
+                dismiss()
+                #endif
+            }
+        }
         ToolbarItem(placement: .cancellationAction) { Button("Clear") { player.clearUpNext() }.disabled(player.upcomingSongs.isEmpty) }
         #if os(iOS)
         ToolbarItem(placement: .primaryAction) { EditButton().disabled(player.upcomingSongs.isEmpty) }
