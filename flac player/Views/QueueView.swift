@@ -20,7 +20,6 @@ struct QueueView: View {
                 .toolbar { queueToolbar }
             #else
             List { sections }
-                .environment(\.editMode, .constant(.active))
                 .navigationTitle("Queue")
                 .toolbar { queueToolbar }
             #endif
@@ -33,6 +32,9 @@ struct QueueView: View {
     @ToolbarContentBuilder private var queueToolbar: some ToolbarContent {
         ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
         ToolbarItem(placement: .cancellationAction) { Button("Clear") { player.clearUpNext() }.disabled(player.upcomingSongs.isEmpty) }
+        #if os(iOS)
+        ToolbarItem(placement: .primaryAction) { EditButton().disabled(player.upcomingSongs.isEmpty) }
+        #endif
     }
 
     @ViewBuilder private var sections: some View {
@@ -44,7 +46,7 @@ struct QueueView: View {
                 }.songActions(song)
                 #else
                 Button { if let index = player.currentIndex { player.jump(toQueueIndex: index) } } label: { SongRow(song: song) }
-                    .buttonStyle(.plain).disabled(!song.isAvailable).songActions(song)
+                    .buttonStyle(.plain).disabled(!song.isAvailable).songActions(song, allowsQueueSwipes: false)
                 #endif
             }
         }
@@ -84,7 +86,12 @@ struct QueueView: View {
             #else
             ForEach(Array(player.upcomingSongs.enumerated()), id: \.offset) { offset, song in
                 Button { player.jump(toQueueIndex: (player.currentIndex ?? -1) + 1 + offset) } label: { SongRow(song: song) }
-                    .buttonStyle(.plain).disabled(!song.isAvailable).songActions(song)
+                    .buttonStyle(.plain).disabled(!song.isAvailable).songActions(song, allowsQueueSwipes: false)
+                    .swipeActions {
+                        Button("Remove", systemImage: "trash", role: .destructive) {
+                            player.removeUpcoming(at: IndexSet(integer: offset))
+                        }
+                    }
             }
             .onMove { player.moveUpcoming(from: $0, to: $1) }
             .onDelete { player.removeUpcoming(at: $0) }

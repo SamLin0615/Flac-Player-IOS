@@ -17,9 +17,18 @@ struct AlbumDetailView: View {
                 if let year = currentAlbum.year { Text(String(year)).font(.caption).foregroundStyle(.secondary) }
                 CollectionPlaybackHeader(songs: songs)
             }.frame(maxWidth: .infinity).listRowSeparator(.hidden).collectionActions(songs)
-            ForEach(Array(songs.enumerated()), id: \.offset) { index, song in
-                Button { player.play(songs: songs, startAt: index) } label: { SongRow(song: song, showTrackNumber: true) }
-                    .buttonStyle(.plain).disabled(!song.isAvailable).songActions(song)
+            let discs = Dictionary(grouping: songs, by: { $0.discNumber ?? 1 })
+            ForEach(discs.keys.sorted(), id: \.self) { disc in
+                Section {
+                    ForEach(discs[disc] ?? []) { song in
+                        Button { player.play(songs: songs, startAt: songs.firstIndex(of: song)) } label: {
+                            SongRow(song: song, showTrackNumber: true)
+                        }
+                        .buttonStyle(.plain).disabled(!song.isAvailable).songActions(song)
+                    }
+                } header: {
+                    if discs.count > 1 { Text("Disc \(disc)") }
+                }
             }
         }.listStyle(.plain).navigationTitle(currentAlbum.title).inlineNavigationTitle()
     }

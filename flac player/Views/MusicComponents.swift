@@ -113,6 +113,7 @@ enum MusicFormatting {
 private struct SongActions: ViewModifier {
     @EnvironmentObject private var player: FLACPlayer
     let song: Song
+    let allowsQueueSwipes: Bool
     @State private var addingToPlaylist = false
 
     func body(content: Content) -> some View {
@@ -125,10 +126,14 @@ private struct SongActions: ViewModifier {
                 Button { addingToPlaylist = true } label: { Label("Add to Playlist…", systemImage: "music.note.list") }
             }
             .swipeActions(edge: .leading) {
-                Button { player.playNext([song]) } label: { Label("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") }.tint(.indigo)
+                if allowsQueueSwipes {
+                    Button { player.playNext([song]) } label: { Label("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") }.tint(.indigo)
+                }
             }
             .swipeActions(edge: .trailing) {
-                Button { player.addToQueue([song]) } label: { Label("Add to Queue", systemImage: "text.badge.plus") }.tint(.orange)
+                if allowsQueueSwipes {
+                    Button { player.addToQueue([song]) } label: { Label("Add to Queue", systemImage: "text.badge.plus") }.tint(.orange)
+                }
             }
             .sheet(isPresented: $addingToPlaylist) { AddToPlaylistView(songs: [song]) }
     }
@@ -152,7 +157,9 @@ private struct CollectionActions: ViewModifier {
 }
 
 extension View {
-    func songActions(_ song: Song) -> some View { modifier(SongActions(song: song)) }
+    func songActions(_ song: Song, allowsQueueSwipes: Bool = true) -> some View {
+        modifier(SongActions(song: song, allowsQueueSwipes: allowsQueueSwipes))
+    }
     func collectionActions(_ songs: [Song]) -> some View { modifier(CollectionActions(songs: songs)) }
 }
 

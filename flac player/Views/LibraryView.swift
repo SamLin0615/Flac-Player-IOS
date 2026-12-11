@@ -5,7 +5,7 @@ struct LibraryView: View {
     @EnvironmentObject private var library: MusicLibrary
     @EnvironmentObject private var player: FLACPlayer
     @AppStorage("LibrarySongSort") private var sortOrder = "Title"
-    @State private var filter: LibraryFilter = .songs
+    @State private var filter: LibraryFilter = .albums
     @State private var importing = false
     @State private var showingFolders = false
     @State private var importError: String?
@@ -39,6 +39,25 @@ struct LibraryView: View {
         }
     }
 
+    private var sortedAlbums: [Album] {
+        let albums = library.albums
+        if sortOrder == "Title" || sortOrder == "Album" {
+            return albums.sorted {
+                MusicLibrary.localizedLess($0.songs.first?.albumSort ?? $0.title, $1.songs.first?.albumSort ?? $1.title,
+                                          tie: ($0.artist, $1.artist))
+            }
+        }
+        let rank = Dictionary(uniqueKeysWithValues: sortedSongs.enumerated().map { ($0.element.id, $0.offset) })
+        func order(_ album: Album) -> Int { album.songs.compactMap { rank[$0.id] }.min() ?? Int.max }
+        return albums.map { (order($0), $0) }.sorted { $0.0 < $1.0 }.map(\.1)
+    }
+
+    private var sortedArtists: [String] {
+        guard sortOrder == "Date Added" || sortOrder == "Album" else { return library.artists }
+        var seen = Set<String>()
+        return sortedAlbums.map(\.artist).filter { seen.insert($0).inserted }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             Picker("Library", selection: $filter) {
@@ -68,14 +87,14 @@ struct LibraryView: View {
                 case .albums:
                     ScrollView {
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 145), spacing: 16)], spacing: 24) {
-                            ForEach(library.albums) { album in
+                            ForEach(sortedAlbums) { album in
                                 NavigationLink { AlbumDetailView(album: album) } label: { AlbumCard(album: album) }
                                     .buttonStyle(.plain).collectionActions(album.songs)
                             }
                         }.padding()
                     }
                 case .artists:
-                    List(library.artists, id: \.self) { artist in
+                    List(sortedArtists, id: \.self) { artist in
                         NavigationLink { ArtistDetailView(artist: artist) } label: {
                             Label(artist, systemImage: "person.crop.circle").frame(minHeight: 44)
                         }
@@ -93,14 +112,12 @@ struct LibraryView: View {
             ToolbarItem(placement: .primaryAction) {
                 Button("Music Folders", systemImage: "folder") { showingFolders = true }
             }
-            if filter == .songs {
-                ToolbarItem(placement: .automatic) {
-                    Menu {
-                        Picker("Sort Songs", selection: $sortOrder) {
-                            ForEach(["Title", "Artist", "Album", "Date Added"], id: \.self) { Text($0).tag($0) }
-                        }
-                    } label: { Label("Sort Songs", systemImage: "arrow.up.arrow.down") }
-                }
+            ToolbarItem(placement: .automatic) {
+                Menu {
+                    Picker("Sort", selection: $sortOrder) {
+                        ForEach(["Title", "Artist", "Album", "Date Added"], id: \.self) { Text($0).tag($0) }
+                    }
+                } label: { Label("Sort", systemImage: "arrow.up.arrow.down") }
             }
         }
         #if os(iOS)
