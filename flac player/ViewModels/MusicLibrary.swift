@@ -2,112 +2,356 @@ import Foundation
 import Combine
 
 class MusicLibrary: ObservableObject {
-    @Published var songs: [Song] = []
+    @Published var songs: [Song] = [] { didSet { rebuildGroups() } }
     @Published var playlists: [Playlist] = []
-    @Published var newTracksAdded: Int = 0
-
-    private var previousCount: Int = 0
+    @Published var newTracksAdded = 0
+    @Published private(set) var playStats: [String: PlayStats] = [:]
+    @Published private(set) var folders: [MusicFolder] = []
+    @Published private(set) var folderSongCounts: [UUID: Int] = [:]
+    @Published private(set) var isScanning = false
+    var onScanFinished: (() -> Void)?
+    private let folderStore = MusicFolderStore()
+    private let scanQueue = DispatchQueue(label: "library.scan", qos: .userInitiated)
+    private var scanGeneration = 0
+    private var pendingRescan = false
+    private final class ScanCancellation {
+        private let lock = NSLock()
+        private var cancelled = false
+        func cancel() { lock.lock(); cancelled = true; lock.unlock() }
+        var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
+    }
+    private var activeScan: ScanCancellation?
+    private var unavailableRoots: Set<UUID> = []
+    private var legacyAliases: [String: String] = [:]
+    private(set) var albums: [Album] = []
+    private(set) var artists: [String] = []
+    private var songsByID: [String: Song] = [:]
     private let playlistsURL: URL
     private let cacheURL: URL
+    private let statsURL: URL
+    private let indexURL: URL
+    private var legacyCache: [String: [Float]] = [:]
     private var amplitudeCache: [String: [Float]] = [:]
-    private let amplitudeQueue = DispatchQueue(label: "amplitude", qos: .utility)
-    
-    var artists: [String] {
-        Array(Set(songs.map { $0.artist })).sorted()
-    }
+    private var completedAmplitudes: [String: [Float]] = [:]
+    private var cacheSave: DispatchWorkItem?
+    private var completedSinceSave = 0
 
-    var albums: [(key: String, songs: [Song])] {
-        Dictionary(grouping: songs) { $0.album }
-            .sorted { $0.key < $1.key }
-            .map { ($0.key, $0.value.sorted {
-                ($0.discNumber ?? 0, $0.trackNumber ?? 0) < ($1.discNumber ?? 0, $1.trackNumber ?? 0)
-            }) }
+    var recentlyAdded: [Song] { Array(songs.sorted { $0.dateAdded > $1.dateAdded }.prefix(50)) }
+    var recentlyPlayed: [Song] {
+        Array(songs.filter { playStats[$0.id]?.lastPlayed != nil }.sorted {
+            (playStats[$0.id]?.lastPlayed ?? .distantPast) > (playStats[$1.id]?.lastPlayed ?? .distantPast)
+        }.prefix(50))
+    }
+    var mostPlayed: [Song] {
+        Array(songs.filter { (playStats[$0.id]?.playCount ?? 0) > 0 }.sorted {
+            let left = playStats[$0.id]?.playCount ?? 0
+            let right = playStats[$1.id]?.playCount ?? 0
+            return left == right ? $0.title < $1.title : left > right
+        }.prefix(50))
     }
 
     init() {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-        playlistsURL = docs.appendingPathComponent("playlists.json")
-        cacheURL = docs.appendingPathComponent("amplitudeCache.json")
+        let support = MusicFolderStore.supportDirectory
+        #if os(iOS)
+        let storage = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        #else
+        let storage = support
+        #endif
+        playlistsURL = storage.appendingPathComponent("playlists.json")
+        cacheURL = storage.appendingPathComponent("amplitudeCache.v2.json")
+        statsURL = storage.appendingPathComponent("playStats.json")
+        indexURL = support.appendingPathComponent("library-index.v1.json")
+        folders = folderStore.folders
         loadPlaylists()
-        loadCache()
+        if let data = try? Data(contentsOf: cacheURL),
+           let decoded = try? JSONDecoder().decode([String: [Float]].self, from: data) { amplitudeCache = decoded }
+        if let data = try? Data(contentsOf: statsURL),
+           let decoded = try? JSONDecoder().decode([String: PlayStats].self, from: data) { playStats = decoded }
+        if let data = try? Data(contentsOf: storage.appendingPathComponent("amplitudeCache.json")),
+           let decoded = try? JSONDecoder().decode([String: [Float]].self, from: data) { legacyCache = decoded }
+        if let data = try? Data(contentsOf: indexURL),
+           let decoded = try? JSONDecoder().decode([Song].self, from: data) {
+            let roots = rootsByID()
+            songs = decoded.map { entry in
+                var song = entry
+                if let root = roots[song.sourceID] {
+                    song.url = root.appendingPathComponent(song.relativePath)
+                    song.isAvailable = true
+                }
+                song.amplitudeData = amplitudeCache[song.id] ?? []
+                return song
+            }
+            rebuildGroups()
+        }
     }
 
-    // MARK: - Refresh song list
-    func refresh() {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self = self else { return }
-            guard let enumerator = FileManager.default.enumerator(at: docs, includingPropertiesForKeys: [.isRegularFileKey]) else { return }
-            var found: [Song] = []
-            for case let fileURL as URL in enumerator {
-                if fileURL.pathExtension.lowercased() == "flac",
-                   let song = Song(url: fileURL) {
-                    var s = song
-                    s.amplitudeData = self.amplitudeCache[fileURL.path] ?? []
-                    found.append(s)
-                }
+    func isReachable(_ folder: MusicFolder) -> Bool { folderStore.isReachable(folder) }
+
+    func addFolder(pickedURL: URL) throws {
+        try folderStore.add(pickedURL: pickedURL)
+        folders = folderStore.folders
+        refresh()
+    }
+
+    func removeFolder(_ folder: MusicFolder) {
+        invalidateScan()
+        folderStore.remove(folder)
+        folders = folderStore.folders
+        songs.removeAll { $0.sourceID == folder.id.uuidString }
+        saveIndex()
+        refresh()
+    }
+
+    func disconnectVolume(_ volume: URL, stopPlayback: (Set<String>) -> Void) {
+        let root = volume.standardizedFileURL.path
+        let disconnected = folderStore.reachable.filter {
+            let path = $0.url.standardizedFileURL.path
+            return path == root || path.hasPrefix(root + "/")
+        }.map { $0.folder.id }
+        guard !disconnected.isEmpty else { return }
+        unavailableRoots.formUnion(disconnected)
+        stopPlayback(Set(disconnected.map(\.uuidString)))
+        invalidateScan()
+        for id in disconnected { folderStore.disconnect(id) }
+        songs = songs.map { entry in
+            var song = entry
+            if let id = UUID(uuidString: song.sourceID), unavailableRoots.contains(id) {
+                song.isAvailable = false
             }
-            let sorted = found.sorted { $0.title.localizedCompare($1.title) == .orderedAscending }
-            DispatchQueue.main.async {
-                self.objectWillChange.send()
-                self.songs = sorted
-                // compute missing amplitudes on the background queue again
-                for song in sorted where self.amplitudeCache[song.url.path] == nil {
-                    self.computeAndCacheAmplitude(for: song)
+            return song
+        }
+    }
+
+    func volumeMounted() {
+        unavailableRoots.removeAll()
+        refresh()
+    }
+
+    private func invalidateScan() {
+        scanGeneration += 1
+        activeScan?.cancel()
+        scanQueue.sync {}
+        activeScan = nil
+        isScanning = false
+        pendingRescan = false
+    }
+
+    private func rootsByID() -> [String: URL] {
+        var roots = Dictionary(uniqueKeysWithValues: folderStore.reachable.compactMap { entry -> (String, URL)? in
+            unavailableRoots.contains(entry.folder.id) ? nil : (entry.folder.id.uuidString, entry.url)
+        })
+        #if os(iOS)
+        roots[SongIdentity.documents] = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        #endif
+        return roots
+    }
+
+    func song(withID id: String) -> Song? { songsByID[id] }
+
+    func migratedSongID(_ id: String) -> String {
+        songsByID[id] != nil ? id : SongIdentity.migrate(id, aliases: legacyAliases)
+    }
+
+    private func saveIndex() {
+        if let data = try? JSONEncoder().encode(songs) { try? data.write(to: indexURL, options: .atomic) }
+    }
+
+    private func rebuildGroups() {
+        songsByID = Dictionary(songs.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let artistKeys = Dictionary(songs.map { ($0.albumArtist, $0.albumArtistSort) }, uniquingKeysWith: { first, _ in first })
+        artists = artistKeys.keys.sorted {
+            Self.localizedLess(artistKeys[$0] ?? $0, artistKeys[$1] ?? $1, tie: ($0, $1))
+        }
+        albums = Dictionary(grouping: songs) { Album.ID(artist: $0.albumArtist, title: $0.album, compilation: $0.isCompilation) }
+            .map { key, tracks in
+                let sorted = tracks.sorted {
+                    let left = ($0.discNumber ?? 0, $0.trackNumber ?? 0)
+                    let right = ($1.discNumber ?? 0, $1.trackNumber ?? 0)
+                    return left == right ? Self.localizedLess($0.titleSort, $1.titleSort, tie: ($0.id, $1.id)) : left < right
                 }
+                return Album(id: key, title: key.title, artist: key.artist,
+                             year: sorted.compactMap { $0.year }.first,
+                             artwork: sorted.compactMap { $0.artwork }.first, songs: sorted)
+            }.sorted {
+                let left = $0.songs.first, right = $1.songs.first
+                let a = left?.albumArtistSort ?? $0.artist, b = right?.albumArtistSort ?? $1.artist
+                if a.localizedStandardCompare(b) != .orderedSame { return Self.localizedLess(a, b) }
+                return Self.localizedLess(left?.albumSort ?? $0.title, right?.albumSort ?? $1.title,
+                                          tie: ($0.songs.first?.id ?? "", $1.songs.first?.id ?? ""))
+            }
+    }
+
+    static func localizedLess(_ a: String, _ b: String, tie: (String, String) = ("", "")) -> Bool {
+        let comparison = a.localizedStandardCompare(b)
+        return comparison == .orderedSame ? tie.0 < tie.1 : comparison == .orderedAscending
+    }
+
+    func refresh() {
+        guard !isScanning else { pendingRescan = true; return }
+        isScanning = true
+        let generation = scanGeneration
+        folderStore.reconnectAll(excluding: unavailableRoots)
+        folders = folderStore.folders
+        let roots = rootsByID()
+        let old = songsByID
+        let names = Dictionary(uniqueKeysWithValues: folders.map { ($0.id.uuidString, $0.name) })
+        let scan = ScanCancellation()
+        activeScan = scan
+        scanQueue.async { [weak self] in
+            var found: [String: Song] = [:]
+            var scanned = Set<String>()
+            let keys: Set<URLResourceKey> = [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]
+            for (source, root) in roots {
+                if scan.isCancelled { return }
+                var complete = true
+                guard let enumerator = FileManager.default.enumerator(at: root,
+                    includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles, .skipsPackageDescendants],
+                    errorHandler: { _, _ in complete = false; return true }) else { continue }
+                for case let url as URL in enumerator {
+                    if scan.isCancelled { return }
+                    guard !url.lastPathComponent.hasPrefix("._"),
+                          Song.supportedExtensions.contains(url.pathExtension.lowercased()),
+                          let relative = SongIdentity.relativePath(of: url, in: root) else { continue }
+                    guard let values = try? url.resourceValues(forKeys: keys) else { complete = false; continue }
+                    guard values.isRegularFile == true else { continue }
+                    let id = SongIdentity.id(source: source, relativePath: relative)
+                    if var cached = old[id], let size = values.fileSize, let modified = values.contentModificationDate,
+                       cached.fileSize == size, cached.modified == modified, cached.hasArtwork {
+                        cached.url = url
+                        cached.isAvailable = true
+                        found[id] = cached
+                    } else if let song = Song(url: url, sourceID: source, relativePath: relative, fileSize: values.fileSize,
+                                              modified: values.contentModificationDate) {
+                        found[id] = song
+                    }
+                }
+                if complete { scanned.insert(source) }
+            }
+            for (id, entry) in old where !scanned.contains(entry.sourceID) && found[id] == nil {
+                var offline = entry
+                offline.isAvailable = false
+                found[id] = offline
+            }
+            let sorted = found.values.sorted { Self.localizedLess($0.titleSort, $1.titleSort, tie: ($0.id, $1.id)) }
+            DispatchQueue.main.async {
+                guard let self, self.scanGeneration == generation else { return }
+                let previousCache = self.amplitudeCache
+                for song in sorted {
+                    if let before = old[song.id], (before.fileSize != song.fileSize || before.modified != song.modified) {
+                        self.amplitudeCache.removeValue(forKey: song.id)
+                        self.completedAmplitudes.removeValue(forKey: song.id)
+                        self.legacyCache.removeValue(forKey: song.url.path)
+                    }
+                }
+                self.migrate(using: sorted, folderNames: names)
+                if self.amplitudeCache != previousCache, let data = try? JSONEncoder().encode(self.amplitudeCache) {
+                    try? data.write(to: self.cacheURL, options: .atomic)
+                }
+                self.newTracksAdded = sorted.filter { old[$0.id] == nil }.count
+                self.songs = sorted.map { song in
+                    var updated = song
+                    updated.amplitudeData = self.amplitudeCache[song.id] ?? []
+                    return updated
+                }
+                self.folderSongCounts = self.songs.reduce(into: [:]) { counts, song in
+                    if let id = UUID(uuidString: song.sourceID) { counts[id, default: 0] += 1 }
+                }
+                self.saveIndex()
+                self.activeScan = nil
+                self.isScanning = false
+                self.onScanFinished?()
+                if self.pendingRescan { self.pendingRescan = false; self.refresh() }
             }
         }
     }
 
-    private func loadCache() {
-        if let data = try? Data(contentsOf: cacheURL),
-           let dict = try? JSONDecoder().decode([String: [Float]].self, from: data) {
-            amplitudeCache = dict
+    private func migrate(using scanned: [Song], folderNames: [String: String]) {
+        for song in scanned {
+            if song.sourceID == SongIdentity.documents { legacyAliases[song.relativePath] = song.id }
+            legacyAliases[SongIdentity.legacyUUID(folderName: folderNames[song.sourceID], relativePath: song.relativePath)] = song.id
+        }
+        let ids = Set(scanned.map(\.id))
+        func mapped(_ id: String) -> String {
+            ids.contains(id) ? id : SongIdentity.migrate(id, aliases: legacyAliases)
+        }
+        var updated = playlists
+        for index in updated.indices { updated[index].songIDs = updated[index].songIDs.map(mapped) }
+        if updated != playlists { playlists = updated; savePlaylists() }
+        for key in Array(amplitudeCache.keys) where mapped(key) != key {
+            let value = amplitudeCache.removeValue(forKey: key)
+            if amplitudeCache[mapped(key)] == nil { amplitudeCache[mapped(key)] = value }
+        }
+        for song in scanned where amplitudeCache[song.id] == nil {
+            if let waveform = legacyCache[song.url.path] { amplitudeCache[song.id] = waveform }
+        }
+        var stats = playStats
+        for key in Array(stats.keys) where mapped(key) != key {
+            if let previous = stats.removeValue(forKey: key) {
+                let target = mapped(key)
+                var combined = stats[target] ?? PlayStats()
+                combined.playCount += previous.playCount
+                combined.lastPlayed = [combined.lastPlayed, previous.lastPlayed].compactMap { $0 }.max()
+                stats[target] = combined
+            }
+        }
+        if stats != playStats {
+            playStats = stats
+            if let data = try? JSONEncoder().encode(stats) { try? data.write(to: statsURL, options: .atomic) }
         }
     }
 
     private func saveCache() {
-        if let data = try? JSONEncoder().encode(amplitudeCache) {
-            try? data.write(to: cacheURL)
-        }
-    }
-
-    private func computeAndCacheAmplitude(for song: Song) {
-        let key = song.url.path
-        guard amplitudeCache[key] == nil else { return }
-        amplitudeQueue.async { [weak self] in
-            guard let self = self else { return }
-            let data = AmplitudeEngine.compute(for: song.url)
-            DispatchQueue.main.async {
-                self.amplitudeCache[key] = data
-                self.saveCache()
-                // update the song in the published array
-                if let idx = self.songs.firstIndex(where: { $0.url.path == key }) {
-                    var updated = self.songs[idx]
-                    updated.amplitudeData = data
-                    self.songs[idx] = updated
-                }
+        cacheSave?.cancel()
+        completedSinceSave = 0
+        let results = completedAmplitudes
+        completedAmplitudes.removeAll()
+        if !results.isEmpty {
+            songs = songs.map { song in
+                guard let amplitude = results[song.id] else { return song }
+                var updated = song
+                updated.amplitudeData = amplitude
+                return updated
             }
         }
+        if let data = try? JSONEncoder().encode(amplitudeCache) { try? data.write(to: cacheURL, options: .atomic) }
     }
 
-    // MARK: - Playlists
+    func cacheAmplitude(_ data: [Float], for song: Song) {
+        guard !data.isEmpty, let current = songsByID[song.id], current.modified == song.modified,
+              current.fileSize == song.fileSize, amplitudeCache[song.id] == nil else { return }
+        amplitudeCache[song.id] = data
+        songsByID[song.id]?.amplitudeData = data
+        completedAmplitudes[song.id] = data
+        completedSinceSave += 1
+        cacheSave?.cancel()
+        if completedSinceSave >= 20 { saveCache() }
+        else {
+            let work = DispatchWorkItem { [weak self] in self?.saveCache() }
+            cacheSave = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: work)
+        }
+    }
+
     func loadPlaylists() {
         if let data = try? Data(contentsOf: playlistsURL),
-           let decoded = try? JSONDecoder().decode([Playlist].self, from: data) {
-            playlists = decoded
-        }
+           let decoded = try? JSONDecoder().decode([Playlist].self, from: data) { playlists = decoded }
     }
 
     func savePlaylists() {
-        if let data = try? JSONEncoder().encode(playlists) {
-            try? data.write(to: playlistsURL)
-        }
+        if let data = try? JSONEncoder().encode(playlists) { try? data.write(to: playlistsURL, options: .atomic) }
     }
 
-    func createPlaylist(name: String) {
-        let new = Playlist(name: name)
-        playlists.append(new)
+    @discardableResult
+    func createPlaylist(name: String) -> Playlist {
+        let playlist = Playlist(name: name)
+        playlists.append(playlist)
+        savePlaylists()
+        return playlist
+    }
+
+    func renamePlaylist(_ playlist: Playlist, name: String) {
+        guard let index = playlists.firstIndex(where: { $0.id == playlist.id }) else { return }
+        playlists[index].name = name
         savePlaylists()
     }
 
@@ -116,23 +360,43 @@ class MusicLibrary: ObservableObject {
         savePlaylists()
     }
 
-    func addSong(_ song: Song, to playlist: Playlist) {
-        if let idx = playlists.firstIndex(where: { $0.id == playlist.id }) {
-            if !playlists[idx].songIDs.contains(song.id) {
-                playlists[idx].songIDs.append(song.id)
-                savePlaylists()
-            }
-        }
+    func addSongs(_ songs: [Song], to playlist: Playlist) {
+        guard let index = playlists.firstIndex(where: { $0.id == playlist.id }) else { return }
+        var existing = Set(playlists[index].songIDs)
+        for song in songs where existing.insert(song.id).inserted { playlists[index].songIDs.append(song.id) }
+        savePlaylists()
     }
 
-    func removeSong(_ song: Song, from playlist: Playlist) {
-        if let idx = playlists.firstIndex(where: { $0.id == playlist.id }) {
-            playlists[idx].songIDs.removeAll { $0 == song.id }
-            savePlaylists()
+    func removeSongs(at offsets: IndexSet, from playlist: Playlist) {
+        guard let index = playlists.firstIndex(where: { $0.id == playlist.id }) else { return }
+        for offset in offsets.sorted(by: >) where playlists[index].songIDs.indices.contains(offset) {
+            playlists[index].songIDs.remove(at: offset)
         }
+        savePlaylists()
+    }
+
+    func moveSongs(from offsets: IndexSet, to destination: Int, in playlist: Playlist) {
+        guard let index = playlists.firstIndex(where: { $0.id == playlist.id }) else { return }
+        var ids = playlists[index].songIDs
+        let valid = offsets.filter { ids.indices.contains($0) }
+        let moving = valid.map { ids[$0] }
+        let target = min(max(destination, 0), ids.count)
+        for offset in valid.reversed() { ids.remove(at: offset) }
+        ids.insert(contentsOf: moving, at: target - valid.filter { $0 < target }.count)
+        playlists[index].songIDs = ids
+        savePlaylists()
     }
 
     func songsForPlaylist(_ playlist: Playlist) -> [Song] {
-        playlist.songIDs.compactMap { id in songs.first { $0.id == id } }
+        let current = playlists.first { $0.id == playlist.id } ?? playlist
+        return current.songIDs.compactMap { songsByID[$0] }
+    }
+
+    func recordPlay(_ song: Song) {
+        var stats = playStats[song.id] ?? PlayStats()
+        stats.playCount += 1
+        stats.lastPlayed = Date()
+        playStats[song.id] = stats
+        if let data = try? JSONEncoder().encode(playStats) { try? data.write(to: statsURL, options: .atomic) }
     }
 }

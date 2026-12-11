@@ -7,10 +7,34 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		A10000000000000000000012 = {isa = PBXBuildFile; fileRef = A10000000000000000000011; };
+		A10000000000000000000016 = {isa = PBXBuildFile; fileRef = A10000000000000000000013; };
+		A10000000000000000000017 = {isa = PBXBuildFile; fileRef = A10000000000000000000014; };
+		A10000000000000000000018 = {isa = PBXBuildFile; fileRef = A10000000000000000000015; };
+		A1000000000000000000001A = {isa = PBXBuildFile; fileRef = A10000000000000000000019; };
+		A1000000000000000000001C = {isa = PBXBuildFile; fileRef = A1000000000000000000001B; };
+		A1000000000000000000001F = {isa = PBXBuildFile; fileRef = A1000000000000000000001E; };
+		A10000000000000000000021 = {isa = PBXBuildFile; fileRef = A10000000000000000000020; };
+		A10000000000000000000023 = {isa = PBXBuildFile; fileRef = A10000000000000000000022; };
+		A10000000000000000000025 = {isa = PBXBuildFile; fileRef = A10000000000000000000024; };
+		A10000000000000000000027 = {isa = PBXBuildFile; fileRef = A10000000000000000000026; };
 		22A0A3532FB734B4003D4C39 /* AudioToolbox.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 22A0A3522FB734B4003D4C39 /* AudioToolbox.framework */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		A10000000000000000000003 = {isa = PBXFileReference; explicitFileType = wrapper.application; path = "Flac Player Mac.app"; sourceTree = BUILT_PRODUCTS_DIR; };
+		A10000000000000000000004 = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; path = "FlacPlayerTests.xctest"; sourceTree = BUILT_PRODUCTS_DIR; };
+		A10000000000000000000011 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Tests/FoundationTests.swift"; sourceTree = "<group>"; };
+		A10000000000000000000013 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "flac player/Models/SongIdentity.swift"; sourceTree = "<group>"; };
+		A10000000000000000000014 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "flac player/Models/FLACMetadataReader.swift"; sourceTree = "<group>"; };
+		A10000000000000000000015 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "flac player/Models/MusicFolder.swift"; sourceTree = "<group>"; };
+		A10000000000000000000019 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "flac player/AudioEngine/RingBuffer.swift"; sourceTree = "<group>"; };
+		A1000000000000000000001B = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "flac player/AudioEngine/QueueSelection.swift"; sourceTree = "<group>"; };
+		A1000000000000000000001E = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "flac player/AudioEngine/PlaybackFailure.swift"; sourceTree = "<group>"; };
+		A10000000000000000000020 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "flac player/AudioEngine/OutputPolicy.swift"; sourceTree = "<group>"; };
+		A10000000000000000000022 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "flac player/AudioEngine/EQEngine.swift"; sourceTree = "<group>"; };
+		A10000000000000000000024 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "flac player/AudioEngine/HeadphoneEQ.swift"; sourceTree = "<group>"; };
+		A10000000000000000000026 = {isa = PBXFileReference; lastKnownFileType = folder; path = "Tests/Fixtures"; sourceTree = "<group>"; };
 		22A0A33A2FB72560003D4C39 /* flac player.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "flac player.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		22A0A3502FB73472003D4C39 /* FoundationModels.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = FoundationModels.framework; path = System/Library/Frameworks/FoundationModels.framework; sourceTree = SDKROOT; };
 		22A0A3522FB734B4003D4C39 /* AudioToolbox.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AudioToolbox.framework; path = System/Library/Frameworks/AudioToolbox.framework; sourceTree = SDKROOT; };
@@ -25,6 +49,8 @@
 /* End PBXFileSystemSynchronizedRootGroup section */
 
 /* Begin PBXFrameworksBuildPhase section */
+		A10000000000000000000006 = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		A10000000000000000000009 = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
 		22A0A3372FB72560003D4C39 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
@@ -40,15 +66,26 @@
 			isa = PBXGroup;
 			children = (
 				22A0A33C2FB72560003D4C39 /* flac player */,
+				A10000000000000000000011 /* FoundationTests.swift */,
+				A10000000000000000000026 /* Fixtures */,
+				A1000000000000000000001D /* Shared test sources */,
 				22A0A34F2FB73472003D4C39 /* Frameworks */,
 				22A0A33B2FB72560003D4C39 /* Products */,
 			);
+			sourceTree = "<group>";
+		};
+		A1000000000000000000001D /* Shared test sources */ = {
+			isa = PBXGroup;
+			children = (A10000000000000000000013, A10000000000000000000014, A10000000000000000000015, A10000000000000000000019, A1000000000000000000001B, A1000000000000000000001E, A10000000000000000000020, A10000000000000000000022, A10000000000000000000024);
+			name = "Shared test sources";
 			sourceTree = "<group>";
 		};
 		22A0A33B2FB72560003D4C39 /* Products */ = {
 			isa = PBXGroup;
 			children = (
 				22A0A33A2FB72560003D4C39 /* flac player.app */,
+				A10000000000000000000003 /* Flac Player Mac.app */,
+				A10000000000000000000004 /* FlacPlayerTests.xctest */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -65,6 +102,27 @@
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
+		A10000000000000000000001 = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A1000000000000000000000B;
+			buildPhases = (A10000000000000000000005, A10000000000000000000006, A10000000000000000000007);
+			buildRules = ();
+			dependencies = ();
+			fileSystemSynchronizedGroups = (22A0A33C2FB72560003D4C39);
+			name = "Flac Player Mac";
+			productReference = A10000000000000000000003;
+			productType = "com.apple.product-type.application";
+		};
+		A10000000000000000000002 = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A1000000000000000000000C;
+			buildPhases = (A10000000000000000000008, A10000000000000000000009, A1000000000000000000000A);
+			buildRules = ();
+			dependencies = ();
+			name = "FlacPlayerTests";
+			productReference = A10000000000000000000004;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
 		22A0A3392FB72560003D4C39 /* flac player */ = {
 			isa = PBXNativeTarget;
 			buildConfigurationList = 22A0A34A2FB72560003D4C39 /* Build configuration list for PBXNativeTarget "flac player" */;
@@ -117,11 +175,15 @@
 			projectRoot = "";
 			targets = (
 				22A0A3392FB72560003D4C39 /* flac player */,
+				A10000000000000000000001 /* Flac Player Mac */,
+				A10000000000000000000002 /* FlacPlayerTests */,
 			);
 		};
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
+		A10000000000000000000007 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		A1000000000000000000000A = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (A10000000000000000000027); runOnlyForDeploymentPostprocessing = 0; };
 		22A0A3382FB72560003D4C39 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -132,6 +194,8 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
+		A10000000000000000000005 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		A10000000000000000000008 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A10000000000000000000012, A10000000000000000000016, A10000000000000000000017, A10000000000000000000018, A1000000000000000000001A, A1000000000000000000001C, A1000000000000000000001F, A10000000000000000000021, A10000000000000000000023, A10000000000000000000025); runOnlyForDeploymentPostprocessing = 0; };
 		22A0A3362FB72560003D4C39 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -142,6 +206,84 @@
 /* End PBXSourcesBuildPhase section */
 
 /* Begin XCBuildConfiguration section */
+		A1000000000000000000000D = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				DEVELOPMENT_TEAM = "";
+				ENABLE_APP_SANDBOX = NO;
+				ENABLE_HARDENED_RUNTIME = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.music";
+				MACOSX_DEPLOYMENT_TARGET = 26.0;
+				PRODUCT_BUNDLE_IDENTIFIER = "sam.flac-player.mac";
+				PRODUCT_MODULE_NAME = FlacPlayerMac;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				MARKETING_VERSION = 1.0;
+				CURRENT_PROJECT_VERSION = 1;
+				SDKROOT = macosx;
+				SUPPORTED_PLATFORMS = macosx;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		A1000000000000000000000E = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				DEVELOPMENT_TEAM = "";
+				ENABLE_APP_SANDBOX = NO;
+				ENABLE_HARDENED_RUNTIME = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.music";
+				MACOSX_DEPLOYMENT_TARGET = 26.0;
+				PRODUCT_BUNDLE_IDENTIFIER = "sam.flac-player.mac";
+				PRODUCT_MODULE_NAME = FlacPlayerMac;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				MARKETING_VERSION = 1.0;
+				CURRENT_PROJECT_VERSION = 1;
+				SDKROOT = macosx;
+				SUPPORTED_PLATFORMS = macosx;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		A1000000000000000000000F = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_IDENTITY = "-";
+				DEVELOPMENT_TEAM = "";
+				GENERATE_INFOPLIST_FILE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 26.0;
+				PRODUCT_BUNDLE_IDENTIFIER = "sam.flac-player.tests";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = auto;
+				SUPPORTED_PLATFORMS = "macosx iphonesimulator";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		A10000000000000000000010 = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_IDENTITY = "-";
+				DEVELOPMENT_TEAM = "";
+				GENERATE_INFOPLIST_FILE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 26.0;
+				PRODUCT_BUNDLE_IDENTIFIER = "sam.flac-player.tests";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = auto;
+				SUPPORTED_PLATFORMS = "macosx iphonesimulator";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
 		22A0A3482FB72560003D4C39 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
@@ -291,10 +433,11 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
-				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
 				SWIFT_VERSION = 5.0;
+				SUPPORTS_MACCATALYST = NO;
+				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Debug;
@@ -327,10 +470,11 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
-				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
 				SWIFT_VERSION = 5.0;
+				SUPPORTS_MACCATALYST = NO;
+				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Release;
@@ -338,6 +482,8 @@
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
+		A1000000000000000000000B = {isa = XCConfigurationList; buildConfigurations = (A1000000000000000000000D, A1000000000000000000000E); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		A1000000000000000000000C = {isa = XCConfigurationList; buildConfigurations = (A1000000000000000000000F, A10000000000000000000010); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
 		22A0A3352FB72560003D4C39 /* Build configuration list for PBXProject "flac player" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (

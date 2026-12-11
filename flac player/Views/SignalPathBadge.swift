@@ -1,0 +1,41 @@
+import SwiftUI
+
+struct SignalPathBadge: View {
+    let path: SignalPath
+    var minimumHeight: CGFloat? = nil
+    @State private var showingDetails = false
+
+    var body: some View {
+        Button { showingDetails.toggle() } label: {
+            Text(path.badge)
+                .font(.caption.weight(.semibold))
+                .lineLimit(1)
+                .frame(minHeight: minimumHeight)
+        }
+        .buttonStyle(.bordered)
+        .accessibilityHint("Show signal path")
+        .popover(isPresented: $showingDetails) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Signal Path").font(.headline)
+                Text("Source: \(path.codec), \(path.bitDepth)-bit, \(SignalPath.rateLabel(path.sourceRate)) kHz, \(path.channels) ch")
+                Text("Output: \(path.outputName)")
+                if !path.outputRoute.isEmpty { Text(path.outputRoute) }
+                if let rate = path.outputRate { Text("Output rate: \(SignalPath.rateLabel(rate)) kHz") }
+                Text("Exclusive: \(path.exclusive ? "Yes" : "No")")
+                Text(path.bitPerfect ? "No alterations detected" : "Altered: \(path.alterations.joined(separator: ", "))")
+                if let trim = path.headphoneTrimDB { Text("Headphone loudness trim: \(trim, specifier: "%+.1f") dB") }
+                if path.alterations.contains("Virtual or aggregate output") {
+                    Text("Bit-perfect and exclusive playback require a physical output device.")
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding()
+            #if os(iOS)
+            .presentationCompactAdaptation(.popover)
+            #endif
+            #if os(macOS)
+            .frame(minWidth: 320, maxWidth: 460)
+            #endif
+        }
+    }
+}

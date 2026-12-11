@@ -1,0 +1,8 @@
+{
+  "test-stargate-uid": {
+    "deviceUID": "test-stargate-uid",
+    "deviceName": "Stargate II",
+    "presetName": "Stargate test preset",
+    "autoApply": true
+  }
+}

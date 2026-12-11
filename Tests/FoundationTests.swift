@@ -1,0 +1,867 @@
+import Foundation
+import CoreGraphics
+import ImageIO
+import Synchronization
+import XCTest
+
+final class FoundationTests: XCTestCase {
+    private func headphoneEQFixtureDirectory() throws -> URL {
+        if let path = ProcessInfo.processInfo.environment["FLAC_TEST_FIXTURES"] { return URL(fileURLWithPath: path) }
+        return try XCTUnwrap(Bundle(for: FoundationTests.self).resourceURL?.appendingPathComponent("Fixtures"))
+    }
+
+    func testOnlyEQExclusionRequiresCurrentProcessesAndBundle() throws {
+        let data = Data(#"{"onlyEQPID":12,"configuredBundleIDs":["sam.flac-player.mac"],"excludedPIDs":[34]}"#.utf8)
+        let state = try JSONDecoder().decode(HeadphoneEQ.TapExclusions.self, from: data)
+        XCTAssertTrue(state.contains(bundleID: "sam.flac-player.mac", pid: 34, runningOnlyEQPIDs: [12]))
+        XCTAssertFalse(state.contains(bundleID: "sam.flac-player.mac", pid: 35, runningOnlyEQPIDs: [12]))
+        XCTAssertFalse(state.contains(bundleID: "sam.flac-player.mac", pid: 34, runningOnlyEQPIDs: [13]))
+        XCTAssertFalse(state.contains(bundleID: "sam.flac-player", pid: 34, runningOnlyEQPIDs: [12]))
+    }
+
+    func testRealNightfallPresetAndOnlyEQFolderMapping() throws {
+        let folder = try headphoneEQFixtureDirectory()
+        let nightfallText = try String(contentsOf: folder.appendingPathComponent("Nightfall-Endgame-IE.txt"), encoding: .utf8)
+        let authentic = try XCTUnwrap(HeadphoneEQ.parseEqualizerAPO(nightfallText, name: "Nightfall Endgame IE"))
+        XCTAssertEqual(authentic.preampDB, -5.4)
+        XCTAssertEqual(authentic.renderedBands.count, 10)
+        XCTAssertEqual(authentic.renderedBands[3].type, .lowShelf)
+        XCTAssertEqual(authentic.renderedBands[4].type, .highShelf)
+
+        let library = try HeadphoneEQ(directory: folder)
+        let jack = "BuiltInHeadphoneOutputDevice"
+        let active = try XCTUnwrap(library.selection(uid: jack, name: "Changed name", choice: nil, autoPreamp: false))
+        XCTAssertEqual(active.label, "CrinEar Nightfall – Nightfall synthetic match")
+        XCTAssertEqual(active.trimDB, -13.96, accuracy: 0.01)
+        XCTAssertEqual(active.preampDB, -16.96, accuracy: 0.01)
+        var choice = HeadphoneEQ.Choice()
+        choice.modelID = try XCTUnwrap(library.models(for: jack).first?.id)
+        let ar3000 = try XCTUnwrap(library.selection(uid: jack, name: "External Headphones", choice: choice, autoPreamp: false))
+        XCTAssertEqual(ar3000.label, "Aune AR3000 – AR3000 working snapshot")
+        XCTAssertEqual(ar3000.preampDB, -6, accuracy: 0.01)
+        XCTAssertEqual(library.deviceKey(uid: "changed-usb-uid", name: "Stargate II"), "test-stargate-uid")
+        let dac = try XCTUnwrap(library.selection(uid: "changed-usb-uid", name: "Stargate II", choice: nil, autoPreamp: false))
+        XCTAssertEqual(dac.presetName, "Stargate test preset")
+        XCTAssertEqual(dac.bands.count, 15)
+        XCTAssertTrue(dac.bands.contains { $0.type == .notch })
+        XCTAssertTrue(dac.bands.contains { $0.type == .bandPass })
+        XCTAssertNil(library.selection(uid: "Mac speakers", name: "Speakers", choice: nil, autoPreamp: false))
+        choice.usePlayerEQ = true
+        XCTAssertNil(library.selection(uid: jack, name: "External Headphones", choice: choice, autoPreamp: false))
+    }
+
+    func testImportedEQUsesTheEleventhBandAndPreampInRender() throws {
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "ImportedEQ.\(UUID().uuidString)"))
+        let engine = EQEngine(defaults: defaults)
+        let flat = EQRenderBand(type: .peaking, frequency: 1000, gain: 0, q: 1)
+        let pass = EQRenderBand(type: .bandPass, frequency: 1000, gain: 0, q: 1)
+        engine.setImportedEQ(bands: Array(repeating: flat, count: 10) + [pass], preampDB: -6)
+        engine.beginRender(resetHistory: true)
+        var impulse: [Float] = [1, 0, 0, 0]
+        impulse.withUnsafeMutableBufferPointer { engine.process(channel: 0, buffer: $0.baseAddress!, frames: $0.count) }
+        let expected = pass.coefficients(at: engine.sampleRate).b0 * pow(10.0, -6.0 / 20.0)
+        XCTAssertEqual(Double(impulse[0]), expected, accuracy: 1e-7)
+        XCTAssertEqual(engine.effectivePreampDB, -6)
+        engine.setImportedEQ(bands: nil)
+        engine.beginRender(resetHistory: false)
+        var unity: Float = 1
+        engine.process(channel: 0, buffer: &unity, frames: 1)
+        XCTAssertEqual(unity, 1)
+    }
+
+    func testPlaybackFailurePreservesTheSystemErrorAndSuppliesAUserMessage() {
+        XCTAssertNoThrow(try PlaybackFailure.check(0, "Could not start the audio output."))
+        XCTAssertThrowsError(try PlaybackFailure.check(-50, "Could not start the audio output.")) { error in
+            let failure = error as? PlaybackFailure
+            XCTAssertEqual(failure?.errorDescription, "Could not start the audio output.")
+            XCTAssertEqual(failure?.cause.domain, NSOSStatusErrorDomain)
+            XCTAssertEqual(failure?.cause.code, -50)
+        }
+
+        let error = NSError(domain: "TestAudioSession", code: 42)
+        let failure = PlaybackFailure("Could not activate the audio session.", underlying: error)
+        XCTAssertEqual(failure.errorDescription, "Could not activate the audio session.")
+        XCTAssertEqual(failure.cause.domain, "TestAudioSession")
+        XCTAssertEqual(failure.cause.code, 42)
+    }
+
+    func testSourceIdentityKeepsRelativePathAndSeparatesRoots() {
+        let root = URL(fileURLWithPath: "/music", isDirectory: true)
+        let file = root.appendingPathComponent("日本語/Track 02.flac")
+        let relative = SongIdentity.relativePath(of: file, in: root)
+        XCTAssertEqual(relative, "日本語/Track 02.flac")
+        XCTAssertNil(SongIdentity.relativePath(of: URL(fileURLWithPath: "/music2/track.flac"), in: root))
+        XCTAssertNotEqual(SongIdentity.id(source: "documents", relativePath: relative!),
+                          SongIdentity.id(source: UUID().uuidString, relativePath: relative!))
+    }
+
+    func testMigrationKeepsLegacyReferenceUntilFolderIsScanned() {
+        let path = "Disc 1/test.flac"
+        let legacy = UUID(stableKey: "folder:SSD/Disc 1/test.flac").uuidString
+        XCTAssertEqual(SongIdentity.legacyUUID(folderName: "SSD", relativePath: path), legacy)
+        XCTAssertEqual(SongIdentity.legacyUUID(folderName: nil, relativePath: path),
+                       UUID(stableKey: "docs/Disc 1/test.flac").uuidString)
+        XCTAssertEqual(SongIdentity.migrate(legacy, aliases: [:]), legacy)
+        let id = "F999F3B1-6D16-4E58-AC3F-C24BE4AA4CF4/" + path
+        let aliases = [legacy: id, path: "documents/" + path]
+        XCTAssertEqual(SongIdentity.migrate(legacy.lowercased(), aliases: aliases), id)
+        XCTAssertEqual(SongIdentity.migrate(path, aliases: aliases), "documents/" + path)
+        XCTAssertEqual(SongIdentity.migrate(id, aliases: aliases), id)
+    }
+
+    func testReadsFLACStreamInfoAndVorbisTags() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        try flacMetadata().write(to: url)
+        let metadata = try XCTUnwrap(FLACMetadataReader.read(url: url))
+        XCTAssertEqual(metadata.sampleRate, 48_000)
+        XCTAssertEqual(metadata.channels, 2)
+        XCTAssertEqual(metadata.bitDepth, 24)
+        XCTAssertEqual(metadata.duration, 2)
+        XCTAssertEqual(metadata.comments["ALBUMARTISTSORT"], "サンプル")
+        XCTAssertEqual(metadata.comments["COMPILATION"], "1")
+
+        try Data(flacMetadata().dropLast()).write(to: url)
+        XCTAssertNil(FLACMetadataReader.read(url: url))
+    }
+
+    func testFlacRetainsTagsAndUsesNonFrontArtworkAfterMalformedPicture() throws {
+        let folder = try makeArtworkTestFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let track = folder.appendingPathComponent("track.flac")
+        let image = try artworkData()
+        var metadata = flacMetadata()
+        let firstCommentHeader = 4 + 4 + 34
+        metadata[firstCommentHeader] = 4
+        metadata.append(contentsOf: [6, 0, 0, 2, 0, 0])
+        let picture: Data = [4, 0, 0, 900, 700, 32, 0, image.count].reduce(into: Data()) { bytes, value in
+            for shift in [24, 16, 8, 0] { bytes.append(UInt8(truncatingIfNeeded: value >> shift)) }
+        } + image
+        metadata.append(contentsOf: [0x86, UInt8(picture.count >> 16), UInt8(truncatingIfNeeded: picture.count >> 8),
+                                     UInt8(truncatingIfNeeded: picture.count)])
+        metadata.append(picture)
+        try metadata.write(to: track)
+        let result = try XCTUnwrap(FLACMetadataReader.read(url: track))
+        XCTAssertEqual(result.comments["ALBUMARTISTSORT"], "サンプル")
+        XCTAssertEqual(try XCTUnwrap(result.artwork).width, 600)
+    }
+
+    func testFolderArtworkMatchesMixedCaseAndSkipsUnreadablePreferredCover() throws {
+        let folder = try makeArtworkTestFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let track = folder.appendingPathComponent("track.flac")
+        try Data("not an image".utf8).write(to: folder.appendingPathComponent("cover.jpg"))
+        try artworkData().write(to: folder.appendingPathComponent("FoLdEr.PNG"))
+        let artwork = try XCTUnwrap(FLACMetadataReader.folderArtwork(for: track))
+        XCTAssertEqual(artwork.width, 600)
+    }
+
+    private func makeArtworkTestFolder() throws -> URL {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        return folder
+    }
+
+    private func artworkData() throws -> Data {
+        let space = CGColorSpaceCreateDeviceRGB()
+        let context = try XCTUnwrap(CGContext(data: nil, width: 900, height: 700, bitsPerComponent: 8, bytesPerRow: 0,
+                                               space: space, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        context.setFillColor(red: 1, green: 0, blue: 0, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: 900, height: 700))
+        return try XCTUnwrap(FLACMetadataReader.encodedThumbnail(try XCTUnwrap(context.makeImage())))
+    }
+
+    func testRingBufferRefillDelayTracksTimeToHalfFull() {
+        let ring = RingBuffer(capacityInFrames: 192_000, channels: 1)
+        XCTAssertEqual(ring.refillDelay(availableSpace: 0, sampleRate: 48_000), 2)
+        XCTAssertEqual(ring.refillDelay(availableSpace: 48_000, sampleRate: 48_000), 1)
+        XCTAssertEqual(ring.refillDelay(availableSpace: 96_000, sampleRate: 48_000), 0)
+        XCTAssertEqual(ring.refillDelay(availableSpace: 144_000, sampleRate: 48_000), 0)
+        XCTAssertEqual(ring.refillDelay(availableSpace: 0, sampleRate: 96_000), 1)
+    }
+
+    func testRingBufferPreservesSampleOrderAcrossWrapAndDiscard() {
+        let ring = RingBuffer(capacityInFrames: 4, channels: 1)
+        let buffer = PCMPlanes(channels: 1, frames: 4)
+        func write(_ values: [Float]) -> Int {
+            values.withUnsafeBufferPointer { buffer.pointers[0].update(from: $0.baseAddress!, count: $0.count) }
+            return ring.write(buffer.pointers, count: values.count)
+        }
+        func read(_ count: Int) -> [Float] {
+            let length = ring.read(buffer.pointers, count: count)
+            return Array(UnsafeBufferPointer(start: buffer.pointers[0], count: length))
+        }
+        XCTAssertEqual(write([1, 2, 3]), 3)
+        XCTAssertEqual(read(2), [1, 2])
+        XCTAssertEqual(write([4, 5, 6, 7]), 3)
+        XCTAssertEqual(read(4), [3, 4, 5, 6])
+        XCTAssertEqual(write([8, 9]), 2)
+        ring.discard(upTo: ring.producerIndex)
+        XCTAssertEqual(read(2), [])
+        XCTAssertEqual(ring.availableSpace, 4)
+    }
+
+    func testPCMTransportFlushesSeekWithoutCountingItAsUnderrun() throws {
+        let transport = PCMTransport(capacity: 4, channels: 1)
+        let buffer = PCMPlanes(channels: 1, frames: 4)
+        let initial = try XCTUnwrap(transport.seek.load())
+        transport.beginSeek(generation: initial.generation)
+        buffer.pointers[0].update(repeating: 1, count: 4)
+        XCTAssertEqual(transport.ring.write(buffer.pointers, count: 4), 4)
+        transport.markReady(generation: initial.generation)
+        XCTAssertEqual(transport.pull(buffer.pointers, frames: 2), 2)
+
+        transport.seek.publish(100)
+        transport.seek.publish(200)
+        let seek = try XCTUnwrap(transport.seek.load())
+        XCTAssertEqual(transport.position, 200)
+        transport.beginSeek(generation: seek.generation)
+        XCTAssertFalse(transport.hasAppliedSeek(seek.generation))
+        XCTAssertEqual(transport.pull(buffer.pointers, frames: 4), 0)
+        XCTAssertTrue(transport.hasAppliedSeek(seek.generation))
+        XCTAssertEqual(Array(UnsafeBufferPointer(start: buffer.pointers[0], count: 4)), [0, 0, 0, 0])
+        XCTAssertEqual(transport.ring.availableSpace, 4)
+        XCTAssertEqual(transport.dropouts.load(ordering: .relaxed), 0)
+        buffer.pointers[0].update(repeating: 2, count: 2)
+        XCTAssertEqual(transport.ring.write(buffer.pointers, count: 2), 2)
+        transport.markReady(generation: seek.generation)
+        XCTAssertEqual(transport.pull(buffer.pointers, frames: 4), 2)
+        XCTAssertEqual(Array(UnsafeBufferPointer(start: buffer.pointers[0], count: 4)), [2, 2, 0, 0])
+        XCTAssertEqual(transport.position, 202)
+        XCTAssertEqual(transport.playedFrames.load(ordering: .relaxed), 4)
+        XCTAssertEqual(transport.dropouts.load(ordering: .relaxed), 1)
+        transport.markEOF(generation: seek.generation)
+        XCTAssertEqual(transport.pull(buffer.pointers, frames: 4), 0)
+        XCTAssertTrue(transport.ended)
+        XCTAssertEqual(transport.dropouts.load(ordering: .relaxed), 1)
+    }
+
+    func testEOFDrainDelayUsesCurrentSeekBufferedFramesAtRingPullRate() throws {
+        let transport = PCMTransport(capacity: 8, channels: 1)
+        let buffer = PCMPlanes(channels: 1, frames: 8)
+        let initial = try XCTUnwrap(transport.seek.load())
+        transport.beginSeek(generation: initial.generation)
+        XCTAssertEqual(transport.ring.write(buffer.pointers, count: 4), 4)
+        transport.markEOF(generation: initial.generation)
+
+        transport.seek.publish(200)
+        let seek = try XCTUnwrap(transport.seek.load())
+        XCTAssertNil(transport.eofDrainDelay(generation: initial.generation, pullRate: 96_000))
+        transport.beginSeek(generation: seek.generation)
+        XCTAssertNil(transport.eofDrainDelay(generation: seek.generation, pullRate: 96_000))
+        XCTAssertEqual(transport.ring.write(buffer.pointers, count: 4), 4)
+        transport.markEOF(generation: seek.generation)
+
+        XCTAssertEqual(transport.eofDrainDelay(generation: seek.generation, pullRate: 96_000), 4.0 / 96_000)
+        XCTAssertEqual(transport.pull(buffer.pointers, frames: 2), 2)
+        XCTAssertEqual(transport.eofDrainDelay(generation: seek.generation, pullRate: 96_000), 2.0 / 96_000)
+        XCTAssertFalse(transport.ended)
+        XCTAssertEqual(transport.pull(buffer.pointers, frames: 2), 2)
+        XCTAssertEqual(transport.eofDrainDelay(generation: seek.generation, pullRate: 96_000), 0)
+        XCTAssertTrue(transport.ended)
+    }
+
+    func testPCMTransportIsBitExactAtRealtimeCadenceWithConcurrentStatePolling() throws {
+        let quantum = 512
+        let quanta = 260
+        let totalFrames = quantum * quanta
+        let capacity = quantum * 16
+        let transport = PCMTransport(capacity: capacity, channels: 2)
+        let generation = try XCTUnwrap(transport.seek.load()).generation
+        let input = PCMPlanes(channels: 2, frames: totalFrames)
+        let actual = PCMPlanes(channels: 2, frames: totalFrames)
+        for frame in 0..<totalFrames {
+            input.pointers[0][frame] = Float(1 + frame % 32_767) / 32_768
+            input.pointers[1][frame] = -Float(1 + (frame * 113) % 8_388_607) / 8_388_608
+        }
+        let primed = DispatchSemaphore(value: 0)
+        let group = DispatchGroup()
+        let state = PCMTestState()
+        let queue = DispatchQueue.global(qos: .userInitiated)
+        queue.async(group: group) {
+            let source = PCMPlanes(channels: 2, frames: 1)
+            transport.beginSeek(generation: generation)
+            var offset = 0
+            while offset < totalFrames && !state.stop.load(ordering: .acquiring) {
+                let count = min(1024, totalFrames - offset, transport.ring.availableSpace)
+                if count == 0 {
+                    Thread.sleep(forTimeInterval: 0.001)
+                    continue
+                }
+                for channel in 0..<2 { source.pointers[channel] = input.pointers[channel] + offset }
+                offset += transport.ring.write(source.pointers, count: count)
+                if offset == capacity {
+                    transport.markReady(generation: generation)
+                    primed.signal()
+                }
+            }
+            if offset == totalFrames { transport.markEOF(generation: generation) }
+        }
+        queue.async(group: group) {
+            defer { state.stop.store(true, ordering: .releasing) }
+            guard primed.wait(timeout: .now() + .seconds(3)) == .success else {
+                state.stalled.store(true, ordering: .relaxed)
+                return
+            }
+            let destination = PCMPlanes(channels: 2, frames: 1)
+            let start = DispatchTime.now().uptimeNanoseconds
+            for index in 0..<quanta {
+                let deadline = start + UInt64(Double(index * quantum) / 44_100 * 1_000_000_000)
+                let now = DispatchTime.now().uptimeNanoseconds
+                if deadline > now { Thread.sleep(forTimeInterval: Double(deadline - now) / 1_000_000_000) }
+                for channel in 0..<2 { destination.pointers[channel] = actual.pointers[channel] + index * quantum }
+                _ = transport.pull(destination.pointers, frames: quantum)
+            }
+        }
+        queue.async(group: group) {
+            while !state.stop.load(ordering: .acquiring) {
+                _ = transport.position
+                _ = transport.playedFrames.load(ordering: .relaxed)
+                _ = transport.ended
+                _ = transport.dropouts.load(ordering: .relaxed)
+                _ = state.polls.wrappingAdd(1, ordering: .relaxed)
+                Thread.sleep(forTimeInterval: 0.001)
+            }
+        }
+        guard group.wait(timeout: .now() + .seconds(10)) == .success else {
+            state.stop.store(true, ordering: .releasing)
+            return XCTFail("PCM workers did not complete")
+        }
+        XCTAssertFalse(state.stalled.load(ordering: .relaxed))
+        XCTAssertGreaterThan(state.polls.load(ordering: .relaxed), 1)
+        XCTAssertEqual(transport.playedFrames.load(ordering: .relaxed), Int64(totalFrames))
+        XCTAssertEqual(transport.dropouts.load(ordering: .relaxed), 0)
+        for channel in 0..<2 {
+            let mismatch = (0..<totalFrames).first {
+                input.pointers[channel][$0].bitPattern != actual.pointers[channel][$0].bitPattern
+            }
+            XCTAssertNil(mismatch, "Channel \(channel) first mismatching frame: \(String(describing: mismatch))")
+        }
+    }
+
+    func testQueueSelectionSkipsUnavailableTracksAndWrapsOnlyWhenRequested() {
+        let available = Set([1, 4])
+        XCTAssertEqual(QueueSelection.nextIndex(after: 1, count: 5, isAvailable: available.contains), 4)
+        XCTAssertNil(QueueSelection.nextIndex(after: 4, count: 5, isAvailable: available.contains))
+        XCTAssertEqual(QueueSelection.previousIndex(before: 4, count: 5, wraps: false, isAvailable: available.contains), 1)
+        XCTAssertEqual(QueueSelection.previousIndex(before: 1, count: 5, wraps: true, isAvailable: available.contains), 4)
+        XCTAssertEqual(QueueSelection.previousIndex(before: 1, count: 5, wraps: false, isAvailable: available.contains), 1)
+    }
+
+    func testHardwareVolumeStepsAndBounds() {
+        XCTAssertEqual(OutputPolicy.hardwareVolumeStep(), 0.0625)
+        XCTAssertEqual(OutputPolicy.hardwareVolumeStep(fine: true), 0.015625)
+        XCTAssertEqual(OutputPolicy.boundedHardwareVolume(0.5 + OutputPolicy.hardwareVolumeStep()), 0.5625)
+        XCTAssertEqual(OutputPolicy.boundedHardwareVolume(0.99 + OutputPolicy.hardwareVolumeStep()), 1)
+        XCTAssertEqual(OutputPolicy.boundedHardwareVolume(0.01 - OutputPolicy.hardwareVolumeStep()), 0)
+    }
+
+    func testOutputRatePolicyPrefersExactThenHighestMultipleThenHighestRate() {
+        let rates: [ClosedRange<Double>] = [44_100...44_100, 48_000...48_000, 96_000...96_000, 176_400...176_400, 192_000...192_000]
+        XCTAssertEqual(OutputPolicy.sampleRate(for: 44_100, supported: rates), 44_100)
+        XCTAssertEqual(OutputPolicy.sampleRate(for: 88_200, supported: rates), 176_400)
+        XCTAssertEqual(OutputPolicy.sampleRate(for: 24_000, supported: [90_000...100_000, 110_000...115_000]), 96_000)
+        XCTAssertEqual(OutputPolicy.sampleRate(for: 96_000, supported: [90_000...100_000, 192_000...192_000]), 96_000)
+        XCTAssertEqual(OutputPolicy.sampleRate(for: 32_000, supported: [44_100...44_100, 48_000...48_000]), 48_000)
+        XCTAssertNil(OutputPolicy.sampleRate(for: 44_100, supported: []))
+    }
+
+    private typealias RouteDevice = OutputPolicy.RouteDevice
+    private let speakers = RouteDevice(uid: "speakers", id: 5, kind: .builtInSpeakers)
+    private let headphones = RouteDevice(uid: "headphones", id: 8, kind: .builtInHeadphones)
+
+    func testAutomaticRoutingReplaysJackChangesAndIgnoresDefaultFlips() {
+        var router = OutputPolicy.Router(manualUID: nil)
+        for (index, plugged) in [true, false, true, false, true].enumerated() {
+            let hardware: OutputPolicy.RouteEvent = .snapshot([speakers, headphones], jacks: ["headphones": plugged])
+            XCTAssertTrue(router.receive(hardware).isEmpty)
+            XCTAssertEqual(router.receive(.evaluate), [.bind(.init(device: plugged ? headphones : speakers, jackConnected: false),
+                                                           dropOutput: index > 0 && !plugged)])
+            // A default flip supplies no router input; unchanged hardware snapshots still do nothing.
+            XCTAssertTrue(router.receive(hardware).isEmpty)
+            XCTAssertTrue(router.receive(.evaluate).isEmpty)
+        }
+    }
+
+    func testManualRouteFallsBackAndReturnsByUID() {
+        let dac = RouteDevice(uid: "DAC", id: 12, kind: .external)
+        let replugged = RouteDevice(uid: dac.uid, id: 18, kind: .external)
+        var router = OutputPolicy.Router(manualUID: nil)
+        _ = router.receive(.snapshot([speakers, dac], jacks: [:]))
+        _ = router.receive(.pick(dac.uid))
+        XCTAssertEqual(router.target?.device, dac)
+        _ = router.receive(.snapshot([speakers], jacks: [:]))
+        XCTAssertEqual(router.receive(.evaluate), [.bind(.init(device: speakers, jackConnected: false), dropOutput: true)])
+        XCTAssertEqual(router.manualUID, dac.uid)
+        _ = router.receive(.snapshot([speakers, replugged], jacks: [:]))
+        XCTAssertEqual(router.receive(.evaluate), [.bind(.init(device: replugged, jackConnected: false), dropOutput: false)])
+    }
+
+    func testAirPodsTakeOverFromBuiltInJack() {
+        var router = OutputPolicy.Router(manualUID: nil)
+        let airPods = RouteDevice(uid: "AirPods", id: 12, kind: .external)
+        _ = router.receive(.snapshot([speakers, headphones], jacks: ["headphones": false]))
+        _ = router.receive(.evaluate)
+        _ = router.receive(.snapshot([speakers, headphones], jacks: ["headphones": true]))
+        _ = router.receive(.evaluate)
+        XCTAssertEqual(router.target?.device, headphones)
+        _ = router.receive(.snapshot([speakers, headphones, airPods], jacks: ["headphones": true]))
+        XCTAssertEqual(router.receive(.evaluate), [.bind(.init(device: airPods, jackConnected: false), dropOutput: false)])
+    }
+
+    func testConnectedJackBeatsExternalPresentAtLaunch() {
+        let monitor = RouteDevice(uid: "monitor", id: 50, kind: .external)
+        var router = OutputPolicy.Router(manualUID: nil)
+        _ = router.receive(.snapshot([speakers, headphones, monitor], jacks: ["headphones": true]))
+        XCTAssertEqual(router.receive(.evaluate), [.bind(.init(device: headphones, jackConnected: false), dropOutput: false)])
+    }
+
+    func testJackInsertionBeatsAnEarlierExternalConnectionUntilUnplugged() {
+        let dac = RouteDevice(uid: "DAC", id: 50, kind: .external)
+        var router = OutputPolicy.Router(manualUID: nil)
+        _ = router.receive(.snapshot([speakers, headphones], jacks: ["headphones": false]))
+        _ = router.receive(.evaluate)
+        _ = router.receive(.snapshot([speakers, headphones, dac], jacks: ["headphones": false]))
+        _ = router.receive(.evaluate)
+        XCTAssertEqual(router.target?.device, dac)
+        _ = router.receive(.snapshot([speakers, headphones, dac], jacks: ["headphones": true]))
+        XCTAssertEqual(router.receive(.evaluate), [.bind(.init(device: headphones, jackConnected: false), dropOutput: false)])
+        _ = router.receive(.snapshot([speakers, headphones, dac], jacks: ["headphones": false]))
+        XCTAssertEqual(router.receive(.evaluate), [.bind(.init(device: dac, jackConnected: false), dropOutput: true)])
+    }
+
+    func testAirPlayRequiresManualPickEvenAfterConnecting() {
+        let airPlay = RouteDevice(uid: "AirPlay", id: 50, kind: .airPlay)
+        var router = OutputPolicy.Router(manualUID: nil)
+        _ = router.receive(.snapshot([airPlay, speakers], jacks: [:]))
+        _ = router.receive(.evaluate)
+        XCTAssertEqual(router.target?.device, speakers)
+        _ = router.receive(.snapshot([speakers], jacks: [:]))
+        _ = router.receive(.snapshot([airPlay, speakers], jacks: [:]))
+        XCTAssertTrue(router.receive(.evaluate).isEmpty)
+        _ = router.receive(.pick(airPlay.uid))
+        XCTAssertEqual(router.target?.device, airPlay)
+    }
+
+    func testNewPhysicalOutputsBeatLaunchDevicesAndVirtualRequiresManualPick() {
+        let launch = RouteDevice(uid: "launch DAC", id: 50, kind: .external)
+        let older = RouteDevice(uid: "older DAC", id: 25, kind: .external)
+        let next = RouteDevice(uid: "new DAC", id: 10, kind: .external)
+        let virtual = RouteDevice(uid: "loopback", id: 95, kind: .manualOnly)
+        var router = OutputPolicy.Router(manualUID: nil)
+        _ = router.receive(.snapshot([speakers, launch, older, virtual], jacks: [:]))
+        _ = router.receive(.evaluate)
+        XCTAssertEqual(router.target?.device, launch)
+        _ = router.receive(.snapshot([speakers, launch, older, virtual, next], jacks: [:]))
+        _ = router.receive(.evaluate)
+        XCTAssertEqual(router.target?.device, next)
+        _ = router.receive(.pick(virtual.uid))
+        XCTAssertEqual(router.target?.device, virtual)
+    }
+
+    func testOutputBurstCoalescesToLatestRouteAndPreservesRemoval() {
+        var router = OutputPolicy.Router(manualUID: nil)
+        let first = RouteDevice(uid: "first", id: 20, kind: .external)
+        let last = RouteDevice(uid: "last", id: 15, kind: .external)
+        _ = router.receive(.snapshot([first], jacks: [:]))
+        _ = router.receive(.evaluate)
+        XCTAssertTrue(router.receive(.snapshot([speakers], jacks: [:])).isEmpty)
+        XCTAssertTrue(router.receive(.snapshot([speakers, first], jacks: [:])).isEmpty)
+        XCTAssertTrue(router.receive(.snapshot([speakers, first, last], jacks: [:])).isEmpty)
+        XCTAssertEqual(router.receive(.evaluate), [.bind(.init(device: last, jackConnected: false), dropOutput: true)])
+        XCTAssertTrue(router.receive(.evaluate).isEmpty)
+    }
+
+    func testDisplayIsPickerOnlyAtLaunchAndAfterHeadphoneRemoval() {
+        let display = RouteDevice(uid: "27G15", id: 85, kind: .display)
+        var router = OutputPolicy.Router(manualUID: nil)
+        _ = router.receive(.snapshot([display, speakers], jacks: [:]))
+        _ = router.receive(.evaluate)
+        XCTAssertEqual(router.target?.device, speakers)
+        _ = router.receive(.snapshot([display, speakers, headphones], jacks: [:]))
+        XCTAssertEqual(router.receive(.evaluate), [.bind(.init(device: headphones, jackConnected: false), dropOutput: false)])
+        _ = router.receive(.snapshot([display, speakers], jacks: [:]))
+        XCTAssertEqual(router.receive(.evaluate), [.bind(.init(device: speakers, jackConnected: false), dropOutput: true)])
+        _ = router.receive(.pick(display.uid))
+        XCTAssertEqual(router.target?.device, display)
+    }
+
+    func testHeadphonePresenceWithoutJackPropertyWinsOverAnEarlierExternal() {
+        let dac = RouteDevice(uid: "DAC", id: 29, kind: .external)
+        var router = OutputPolicy.Router(manualUID: nil)
+        _ = router.receive(.snapshot([speakers], jacks: [:]))
+        _ = router.receive(.snapshot([speakers, dac], jacks: [:]))
+        _ = router.receive(.evaluate)
+        XCTAssertEqual(router.target?.device, dac)
+        _ = router.receive(.snapshot([speakers, dac, headphones], jacks: [:]))
+        XCTAssertEqual(router.receive(.evaluate), [.bind(.init(device: headphones, jackConnected: false), dropOutput: false)])
+    }
+
+    func testTopologyGenerationInvalidatesPendingWorkEvenWhenSelectedRouteDoesNotChange() {
+        let display = RouteDevice(uid: "display", id: 85, kind: .display)
+        var router = OutputPolicy.Router(manualUID: nil)
+        _ = router.receive(.snapshot([speakers], jacks: [:], deviceIDs: [speakers.id, 90]))
+        _ = router.receive(.evaluate)
+        let captured = router.topologyGeneration
+        _ = router.receive(.snapshot([speakers], jacks: [:], deviceIDs: [speakers.id, 90]))
+        XCTAssertEqual(router.topologyGeneration, captured)
+        _ = router.receive(.snapshot([speakers], jacks: [:], deviceIDs: [speakers.id, 91]))
+        XCTAssertNotEqual(router.topologyGeneration, captured)
+        let afterReplacement = router.topologyGeneration
+        _ = router.receive(.snapshot([speakers, display], jacks: [:]))
+        XCTAssertNotEqual(router.topologyGeneration, afterReplacement)
+        XCTAssertTrue(router.receive(.evaluate).isEmpty)
+        XCTAssertEqual(router.target?.device, speakers)
+    }
+
+    func testFailedManualRouteFallsThroughAutomaticCandidatesUntilTopologyChanges() {
+        let manual = RouteDevice(uid: "manual", id: 21, kind: .display)
+        let dac = RouteDevice(uid: "DAC", id: 22, kind: .external)
+        let devices = [speakers, manual, dac]
+        var router = OutputPolicy.Router(manualUID: manual.uid)
+        _ = router.receive(.snapshot(devices, jacks: [:]))
+        _ = router.receive(.evaluate)
+        XCTAssertEqual(router.target?.device, manual)
+        let generation = router.topologyGeneration
+        _ = router.receive(.startFailed(uid: manual.uid, generation: generation))
+        XCTAssertEqual(router.target?.device, dac)
+        _ = router.receive(.snapshot(devices.reversed(), jacks: [:]))
+        XCTAssertTrue(router.receive(.evaluate).isEmpty)
+        _ = router.receive(.startFailed(uid: dac.uid, generation: generation))
+        XCTAssertEqual(router.target?.device, speakers)
+        XCTAssertEqual(router.receive(.startFailed(uid: speakers.uid, generation: generation)),
+                       [.bind(nil, dropOutput: false)])
+        XCTAssertEqual(router.manualUID, manual.uid)
+        _ = router.receive(.snapshot(devices, jacks: [:], deviceIDs: Set(devices.map(\.id) + [100])))
+        _ = router.receive(.startFailed(uid: manual.uid, generation: generation))
+        XCTAssertEqual(router.target?.device, manual)
+    }
+
+    func testExplicitPickerRetriesFailedUIDWithoutTopologyChange() {
+        let dac = RouteDevice(uid: "DAC", id: 90, kind: .external)
+        var router = OutputPolicy.Router(manualUID: nil)
+        _ = router.receive(.snapshot([speakers, dac], jacks: [:]))
+        _ = router.receive(.evaluate)
+        let generation = router.topologyGeneration
+        _ = router.receive(.startFailed(uid: dac.uid, generation: generation))
+        XCTAssertEqual(router.target?.device, speakers)
+        XCTAssertEqual(router.receive(.pick(dac.uid)), [.bind(.init(device: dac, jackConnected: false), dropOutput: false)])
+        XCTAssertEqual(router.reason, "manual selection")
+        XCTAssertTrue(router.receive(.evaluate).isEmpty)
+        XCTAssertEqual(router.topologyGeneration, generation)
+        _ = router.receive(.startFailed(uid: dac.uid, generation: generation))
+        XCTAssertEqual(router.target?.device, speakers)
+        XCTAssertEqual(router.manualUID, dac.uid)
+        XCTAssertEqual(router.preferredProbe?.device, dac)
+        XCTAssertFalse(router.receive(.pick(dac.uid)).isEmpty)
+        XCTAssertEqual(router.target?.device, dac)
+    }
+
+    func testPreferredProbeKeepsFallbackUntilSuccessAndRejectsStaleGeneration() throws {
+        var router = OutputPolicy.Router(manualUID: nil)
+        _ = router.receive(.snapshot([speakers, headphones], jacks: [:]))
+        _ = router.receive(.evaluate)
+        _ = router.receive(.startFailed(uid: headphones.uid, generation: router.topologyGeneration))
+        let probe = try XCTUnwrap(router.preferredProbe)
+        XCTAssertEqual(probe.device, headphones)
+        var schedule = OutputPolicy.ProbeSchedule()
+        XCTAssertEqual((0..<4).map { _ in schedule.nextDelay(for: probe) }, [2, 5, 10, 10])
+        XCTAssertEqual(router.target?.device, speakers)
+        XCTAssertEqual(router.receive(.probeSucceeded(probe)),
+                       [.bind(.init(device: headphones, jackConnected: false), dropOutput: false)])
+        _ = router.receive(.snapshot([speakers, headphones], jacks: [:], deviceIDs: [speakers.id, headphones.id, 99]))
+        _ = router.receive(.startFailed(uid: headphones.uid, generation: router.topologyGeneration))
+        let fresh = try XCTUnwrap(router.preferredProbe)
+        XCTAssertTrue(router.receive(.probeSucceeded(probe)).isEmpty)
+        XCTAssertEqual(router.target?.device, speakers)
+        XCTAssertEqual(schedule.nextDelay(for: fresh), 2)
+        schedule.cancel()
+        XCTAssertNil(schedule.target)
+        XCTAssertEqual(schedule.nextDelay(for: fresh), 2)
+    }
+
+    func testBuiltInSpeakersAreSharedAndReleaseHogBeforeBindingOnUnplug() {
+        XCTAssertFalse(speakers.allowsHog(enabled: true))
+        XCTAssertFalse(headphones.allowsHog(enabled: true))
+        var router = OutputPolicy.Router(manualUID: nil)
+        _ = router.receive(.snapshot([speakers, headphones], jacks: [:]))
+        _ = router.receive(.evaluate)
+        _ = router.receive(.snapshot([speakers], jacks: [:]))
+        guard case let .bind(target, dropOutput) = router.receive(.evaluate).first else {
+            return XCTFail("Expected a binding after unplug")
+        }
+        XCTAssertTrue(dropOutput)
+        XCTAssertEqual(target?.device, speakers)
+        var steps: [String] = []
+        XCTAssertTrue(OutputPolicy.replaceBinding(releaseHog: { steps.append("release"); return true },
+                                                   bind: { steps.append("bind speakers") }))
+        XCTAssertEqual(steps, ["release", "bind speakers"])
+        XCTAssertFalse(OutputPolicy.replaceBinding(releaseHog: { false }, bind: { XCTFail("Hog still held") }))
+    }
+
+    func testHogIsLimitedToWiredExternalTransports() {
+        for transport: OutputPolicy.Transport in [.usb, .thunderbolt, .fireWire] {
+            let device = RouteDevice(uid: "wired", id: 20, kind: .external, transport: transport)
+            XCTAssertTrue(device.allowsHog(enabled: true))
+            XCTAssertFalse(device.allowsHog(enabled: false))
+        }
+        let wireless = RouteDevice(uid: "AirPods", id: 21, kind: .external, transport: .bluetooth)
+        let display = RouteDevice(uid: "display", id: 22, kind: .display, transport: .usb)
+        XCTAssertFalse(wireless.allowsHog(enabled: true))
+        XCTAssertFalse(display.allowsHog(enabled: true))
+
+        var router = OutputPolicy.Router(manualUID: nil)
+        _ = router.receive(.snapshot([speakers], jacks: [:]))
+        _ = router.receive(.snapshot([speakers, wireless], jacks: [:]))
+        _ = router.receive(.evaluate)
+        XCTAssertEqual(router.target?.device, wireless)
+    }
+
+    func testUSBUnplugGatesBindingAndUsesTheFallbackTransportPolicy() {
+        let dac = RouteDevice(uid: "DAC", id: 20, kind: .external, transport: .usb)
+        let fireWire = RouteDevice(uid: "FireWire", id: 21, kind: .external, transport: .fireWire)
+        for (fallback, expectsHog) in [(headphones, false), (fireWire, true)] {
+            var router = OutputPolicy.Router(manualUID: nil)
+            _ = router.receive(.snapshot([speakers, fallback], jacks: [:]))
+            _ = router.receive(.snapshot([speakers, fallback, dac], jacks: [:]))
+            _ = router.receive(.evaluate)
+            XCTAssertEqual(router.target?.device, dac)
+            XCTAssertTrue(dac.allowsHog(enabled: true))
+            _ = router.receive(.snapshot([speakers, fallback], jacks: [:]))
+            guard case let .bind(target, dropOutput) = router.receive(.evaluate).first else {
+                return XCTFail("Expected a binding after DAC removal")
+            }
+            XCTAssertTrue(dropOutput)
+            XCTAssertEqual(target?.device, fallback)
+            for priorStillReachable in [true, false] {
+                var steps: [String] = []
+                XCTAssertTrue(OutputPolicy.replaceBinding(releaseHog: {
+                    steps.append(priorStillReachable ? "release" : "skip missing device")
+                    return true
+                }, bind: {
+                    steps.append("bind")
+                    XCTAssertEqual(target?.device.allowsHog(enabled: true), expectsHog)
+                }))
+                XCTAssertEqual(steps, [priorStillReachable ? "release" : "skip missing device", "bind"])
+            }
+        }
+    }
+
+    func testMuteTransitionRestoresTargetOnceAndReconcilesOnlyAfterStart() {
+        typealias Output = OutputPolicy.MuteState.Output
+        let speakerOutput = Output(uid: speakers.uid, id: speakers.id)
+        let headphoneOutput = Output(uid: headphones.uid, id: headphones.id)
+        let dac = Output(uid: "DAC", id: 42)
+        let outputs: Set<Output> = [speakerOutput, headphoneOutput, dac]
+        var state = OutputPolicy.MuteState()
+        XCTAssertEqual(state.reconcile(outputs, hoggedUID: dac.uid).mute, [speakerOutput, headphoneOutput])
+        state.beginSwitch()
+        var restores = 0
+        for _ in 0..<5 {
+            XCTAssertTrue(state.prepareTarget(speakerOutput) { restores += 1; return true })
+            let pending = state.reconcile(outputs, hoggedUID: nil)
+            XCTAssertTrue(pending.mute.isEmpty)
+            XCTAssertTrue(pending.restore.isEmpty)
+        }
+        XCTAssertEqual(restores, 1)
+        state.finishTransition()
+        let shared = state.reconcile(outputs, hoggedUID: nil)
+        XCTAssertTrue(shared.mute.isEmpty)
+        XCTAssertEqual(shared.restore, [headphoneOutput])
+        let idle = state.reconcile(outputs, hoggedUID: nil)
+        XCTAssertTrue(idle.mute.isEmpty)
+        XCTAssertTrue(idle.restore.isEmpty)
+    }
+
+    func testMuteDiffTouchesOnlyChangedOutputsAndNewDevices() {
+        typealias Output = OutputPolicy.MuteState.Output
+        let speakers = Output(uid: "speakers", id: 71)
+        let headphones = Output(uid: "headphones", id: 128)
+        let display = Output(uid: "display", id: 85)
+        let repluggedDisplay = Output(uid: display.uid, id: 99)
+        var state = OutputPolicy.MuteState()
+        _ = state.reconcile([speakers, headphones], hoggedUID: nil)
+        var changes = state.reconcile([speakers, headphones], hoggedUID: headphones.uid)
+        XCTAssertEqual(changes.mute, [speakers])
+        XCTAssertTrue(changes.restore.isEmpty)
+        changes = state.reconcile([speakers, headphones], hoggedUID: headphones.uid)
+        XCTAssertTrue(changes.mute.isEmpty)
+        XCTAssertTrue(changes.restore.isEmpty)
+        changes = state.reconcile([speakers, headphones, display], hoggedUID: headphones.uid)
+        XCTAssertEqual(changes.mute, [display])
+        XCTAssertTrue(changes.restore.isEmpty)
+        changes = state.reconcile([speakers, headphones, repluggedDisplay], hoggedUID: headphones.uid)
+        XCTAssertEqual(changes.mute, [repluggedDisplay])
+        XCTAssertTrue(changes.restore.isEmpty)
+        changes = state.reconcile([speakers, headphones, repluggedDisplay], hoggedUID: speakers.uid)
+        XCTAssertEqual(changes.mute, [headphones])
+        XCTAssertEqual(changes.restore, [speakers])
+        changes = state.reconcile([speakers, headphones, repluggedDisplay], hoggedUID: nil)
+        XCTAssertTrue(changes.mute.isEmpty)
+        XCTAssertEqual(changes.restore, [headphones, repluggedDisplay])
+    }
+
+    func testStartFailureBackoffAllowsFourRetriesThenStops() {
+        XCTAssertEqual((0...4).map { OutputPolicy.startRetryDelay(afterAttempt: $0) }, [100, 250, 500, 1_000, nil])
+        XCTAssertNil(OutputPolicy.startRetryDelay(afterAttempt: -1))
+    }
+
+    func testOutputMuteJournalRecoversOutstandingControlsEvenFromLegacyCleanExit() throws {
+        let legacy = Data(#"{"cleanExit":true,"controls":[{"uid":"speakers","element":0}]}"#.utf8)
+        var ledger = try JSONDecoder().decode(OutputMuteLedger.self, from: legacy)
+        let speakerMute = OutputMuteLedger.Control(uid: "speakers", element: 0)
+        let unplugged = OutputMuteLedger.Control(uid: "USB", scope: 42, element: 1, priorValue: 2)
+        XCTAssertEqual(ledger.controls(for: "speakers"), [speakerMute])
+        ledger.record(unplugged)
+        ledger.record(unplugged)
+        ledger.remove(speakerMute)
+        let data = try JSONEncoder().encode(ledger)
+        let recovered = try JSONDecoder().decode(OutputMuteLedger.self, from: data)
+        XCTAssertEqual(recovered.controls, [unplugged])
+        XCTAssertEqual(recovered.controls(for: "USB"), [unplugged])
+    }
+
+    func testAutomaticFallbackMuteIsRestoredAndVerifiedBeforeResume() throws {
+        let loopback = RouteDevice(uid: "loopback", id: 42, kind: .manualOnly)
+        let dac = RouteDevice(uid: "DAC", id: 20, kind: .external, transport: .usb)
+        let outputs = [speakers, dac, loopback]
+        var router = OutputPolicy.Router(manualUID: nil)
+        _ = router.receive(.snapshot(outputs, jacks: [:]))
+        _ = router.receive(.evaluate)
+        let activeUID = try XCTUnwrap(router.target?.device.uid)
+        XCTAssertEqual(activeUID, dac.uid)
+        var muteState = OutputPolicy.MuteState()
+        let identities = Set(outputs.map { OutputPolicy.MuteState.Output(uid: $0.uid, id: $0.id) })
+        let mutedUIDs = Set(muteState.reconcile(identities, hoggedUID: activeUID).mute.map(\.uid))
+        XCTAssertEqual(mutedUIDs, [speakers.uid, loopback.uid])
+        var ledger = OutputMuteLedger()
+        var hardwareMutes: [String: UInt32] = [:]
+        for uid in mutedUIDs {
+            ledger.record(.init(uid: uid, element: 0))
+            hardwareMutes[uid] = 1
+        }
+
+        _ = router.receive(.snapshot([speakers, loopback], jacks: [:]))
+        XCTAssertEqual(router.receive(.evaluate), [.bind(.init(device: speakers, jackConnected: false), dropOutput: true)])
+        let targetUID = try XCTUnwrap(router.target?.device.uid)
+        XCTAssertEqual(hardwareMutes[targetUID], 1)
+        let ignoredWrite = ledger.restore(uid: targetUID, read: { hardwareMutes[$0.uid] }, write: { _, _ in true })
+        XCTAssertTrue(ignoredWrite.isEmpty)
+        XCTAssertFalse(ledger.controls(for: targetUID).isEmpty)
+        let restored = ledger.restore(uid: targetUID, read: { hardwareMutes[$0.uid] }, write: { control, observed in
+            XCTAssertEqual(observed, 1)
+            hardwareMutes[control.uid] = control.priorValue
+            return true
+        })
+        XCTAssertEqual(restored.map(\.uid), [speakers.uid])
+        XCTAssertTrue(ledger.controls(for: targetUID).isEmpty)
+        XCTAssertEqual(hardwareMutes[targetUID], 0)
+        XCTAssertEqual(hardwareMutes[loopback.uid], 1)
+    }
+
+    func testUnityRenderingIsBitExactFor16And24BitPCMWithFlatOrBypassedEQ() throws {
+        let frames = 512
+        let suite = "RenderBitExact.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let eq = EQEngine(defaults: defaults)
+        let source = PCMPlanes(channels: 2, frames: frames)
+        let destination = PCMPlanes(channels: 2, frames: frames)
+        for depth in [16, 24] {
+            let scale = 1 << (depth - 1)
+            for channel in 0..<2 {
+                for frame in 0..<frames {
+                    let sample = (frame * (2 * channel + 71) + channel) % (2 * scale) - scale
+                    source.pointers[channel][frame] = Float(sample) / Float(scale)
+                }
+                source.pointers[channel][1] = -0.0
+                source.pointers[channel][2] = Float(scale - 1) / Float(scale)
+            }
+            for bypass in [false, true] {
+                eq.setBypass(bypass)
+                if bypass { eq.updateBand(index: 1, gainDB: 3) }
+                else { eq.updateBand(index: 1, gainDB: 0) }
+                let transport = PCMTransport(capacity: frames, channels: 2)
+                let command = try XCTUnwrap(transport.seek.load())
+                transport.beginSeek(generation: command.generation)
+                XCTAssertEqual(transport.ring.write(source.pointers, count: frames), frames)
+                transport.markReady(generation: command.generation)
+                let pulled = transport.pull(destination.pointers, frames: frames)
+                XCTAssertEqual(pulled, frames)
+                eq.beginRender(resetHistory: true)
+                for channel in 0..<2 {
+                    eq.process(channel: channel, buffer: destination.pointers[channel], frames: pulled)
+                    let mismatch = (0..<frames).first {
+                        source.pointers[channel][$0].bitPattern != destination.pointers[channel][$0].bitPattern
+                    }
+                    XCTAssertNil(mismatch, "\(depth)-bit channel \(channel), EQ bypassed: \(bypass)")
+                }
+                let ramp = DeclickRamp()
+                let rampFrames = 480
+                ramp.request(up: false, frames: rampFrames)
+                ramp.process(destination.pointers, channels: 2, frames: frames)
+                XCTAssertTrue(ramp.isSilent)
+                XCTAssertEqual(destination.pointers[0][frames - 1], 0)
+                for channel in 0..<2 {
+                    destination.pointers[channel].update(from: source.pointers[channel], count: frames)
+                }
+                ramp.request(up: true, frames: rampFrames)
+                ramp.process(destination.pointers, channels: 2, frames: frames)
+                for channel in 0..<2 {
+                    for frame in rampFrames..<frames {
+                        XCTAssertEqual(destination.pointers[channel][frame].bitPattern, source.pointers[channel][frame].bitPattern)
+                    }
+                    destination.pointers[channel].update(from: source.pointers[channel], count: frames)
+                }
+                ramp.process(destination.pointers, channels: 2, frames: frames)
+                for channel in 0..<2 {
+                    XCTAssertTrue((0..<frames).allSatisfy {
+                        destination.pointers[channel][$0].bitPattern == source.pointers[channel][$0].bitPattern
+                    })
+                }
+            }
+        }
+    }
+
+    private func flacMetadata() -> Data {
+        let packed = (UInt64(48_000) << 44) | (UInt64(1) << 41) | (UInt64(23) << 36) | UInt64(96_000)
+        let stream = [UInt8](repeating: 0, count: 10) +
+            (0..<8).reversed().map { UInt8(truncatingIfNeeded: packed >> ($0 * 8)) } +
+            [UInt8](repeating: 0, count: 16)
+        let values = ["albumartistsort=サンプル", "compilation=1"]
+        var comments: [UInt8] = [0, 0, 0, 0, UInt8(values.count), 0, 0, 0]
+        for value in values {
+            comments += [UInt8(value.utf8.count), 0, 0, 0] + Array(value.utf8)
+        }
+        return Data(Array("fLaC".utf8) + [0, 0, 0, 34] + stream + [0x84, 0, 0, UInt8(comments.count)] + comments)
+    }
+}
+
+private final class PCMTestState: Sendable {
+    let stop = Atomic<Bool>(false)
+    let polls = Atomic<Int>(0)
+    let stalled = Atomic<Bool>(false)
+}
+
+private final class PCMPlanes: @unchecked Sendable {
+    let pointers: UnsafeMutablePointer<UnsafeMutablePointer<Float>>
+    private let storage: UnsafeMutablePointer<Float>
+    private let sampleCount: Int
+    private let channels: Int
+
+    init(channels: Int, frames: Int) {
+        self.channels = channels
+        sampleCount = channels * frames
+        storage = .allocate(capacity: sampleCount)
+        storage.initialize(repeating: 0, count: sampleCount)
+        pointers = .allocate(capacity: channels)
+        for channel in 0..<channels { (pointers + channel).initialize(to: storage + channel * frames) }
+    }
+
+    deinit {
+        pointers.deinitialize(count: channels)
+        pointers.deallocate()
+        storage.deinitialize(count: sampleCount)
+        storage.deallocate()
+    }
+}

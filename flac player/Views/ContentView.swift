@@ -1,77 +1,61 @@
+#if os(iOS)
 import SwiftUI
-import UniformTypeIdentifiers
 
 struct ContentView: View {
-    @EnvironmentObject var library: MusicLibrary
-    @StateObject private var player = FLACPlayer()
-    @State private var showFileImporter = false
-    @State private var showSearch = false
-    @State private var playerOffsetY: CGFloat = ScreenBounds.current.height
+    @EnvironmentObject private var library: MusicLibrary
+    @EnvironmentObject private var player: FLACPlayer
+    @State private var showingPlayer = false
+    @State private var tab: Page = .library
+    @State private var libraryPath: [Destination] = []
+
+    private enum Page: Hashable { case library, playlists, search }
+    private enum Destination: Hashable { case album(Album.ID), artist(String) }
 
     var body: some View {
-        ZStack(alignment: .bottom) {
-            NavigationView {
-                VStack(spacing: 0) {
-                    LibraryView(player: player)
-                }
-                .navigationBarTitleDisplayMode(.inline)
-                .navigationTitle("Library")
-                .toolbar {
-                    ToolbarItem(placement: .navigationBarLeading) {
-                        Button("Import") { showFileImporter = true }
-                    }
-                    ToolbarItem(placement: .navigationBarTrailing) {
-                        Button(action: { showSearch = true }) {
-                            Image(systemName: "magnifyingglass")
+        TabView(selection: $tab) {
+            Tab("Library", systemImage: "music.note.house", value: .library) {
+                NavigationStack(path: $libraryPath) {
+                    LibraryView()
+                        .navigationDestination(for: Destination.self) { destination in
+                            switch destination {
+                            case .album(let id):
+                                if let album = library.albums.first(where: { $0.id == id }) {
+                                    AlbumDetailView(album: album)
+                                }
+                            case .artist(let artist): ArtistDetailView(artist: artist)
+                            }
                         }
-                    }
                 }
             }
-            .navigationViewStyle(.stack)
-            .padding(.bottom, 70)
-
-            MiniPlayerView(player: player,
-                           playerOffsetY: $playerOffsetY,
-                           isPlayerVisible: playerOffsetY < ScreenBounds.current.height * 0.5)
-
-            FullPlayerView(player: player,
-                           playerOffsetY: $playerOffsetY,
-                           dismiss: {
-                withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
-                    playerOffsetY = ScreenBounds.current.height
-                }
-            })
-            .offset(y: playerOffsetY)
-            .allowsHitTesting(playerOffsetY < ScreenBounds.current.height * 0.5)
-            .ignoresSafeArea()
+            Tab("Playlists", systemImage: "music.note.list", value: .playlists) {
+                NavigationStack { PlaylistsListView() }
+            }
+            Tab(value: .search, role: .search) {
+                NavigationStack { SearchView() }
+            }
         }
-        .onAppear { playerOffsetY = ScreenBounds.current.height }
-        .sheet(isPresented: $showSearch) { SearchView(library: library, player: player) }
-        .fileImporter(isPresented: $showFileImporter,
-                      allowedContentTypes: [UTType(filenameExtension: "flac")!]) { result in
-            DispatchQueue.global(qos: .userInitiated).async {
-                do {
-                    let src = try result.get()
-                    let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-                    var dest = docs.appendingPathComponent(src.lastPathComponent)
-                    var i = 1
-                    while FileManager.default.fileExists(atPath: dest.path) {
-                        dest = docs.appendingPathComponent("\(i)_\(src.lastPathComponent)")
-                        i += 1
-                    }
-                    if src.startAccessingSecurityScopedResource() {
-                        defer { src.stopAccessingSecurityScopedResource() }
-                        try FileManager.default.copyItem(at: src, to: dest)
-                    } else {
-                        try FileManager.default.copyItem(at: src, to: dest)
-                    }
-                    DispatchQueue.main.async {
-                        library.refresh()
-                    }
-                } catch {
-                    print("Import error: \(error)")
-                }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if player.currentSong != nil {
+                MiniPlayerView { showingPlayer = true }
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 6)
             }
+        }
+        .fullScreenCover(isPresented: $showingPlayer) {
+            FullPlayerView(goToAlbum: { song in
+                if let album = library.albums.first(where: { $0.songs.contains(song) }) {
+                    show(.album(album.id))
+                }
+            }, goToArtist: { song in
+                show(.artist(library.artists.contains(song.artist) ? song.artist : song.albumArtist))
+            })
         }
     }
+
+    private func show(_ destination: Destination) {
+        tab = .library
+        libraryPath = [destination]
+        showingPlayer = false
+    }
 }
+#endif
