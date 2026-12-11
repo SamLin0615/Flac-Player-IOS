@@ -30,6 +30,26 @@ struct FLACMetadataReader {
         return CGImageDestinationFinalize(destination) ? data as Data : nil
     }
 
+    static func folderArtwork(for track: URL) -> CGImage? {
+        let folder = track.deletingLastPathComponent()
+        let names = ["cover", "folder", "front"]
+        let extensions = ["jpg", "jpeg", "png"]
+        guard let files = try? FileManager.default.contentsOfDirectory(at: folder,
+                includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) else { return nil }
+        let candidates = Dictionary(grouping: files, by: { $0.lastPathComponent.lowercased() })
+        for name in names {
+            for ext in extensions {
+                for url in (candidates["\(name).\(ext)"] ?? []).sorted(by: { $0.path < $1.path }) {
+                    guard (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+                          let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+                          let image = thumbnail(from: data) else { continue }
+                    return image
+                }
+            }
+        }
+        return nil
+    }
+
     static func read(url: URL) -> Metadata? {
         guard let file = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? file.close() }
@@ -95,18 +115,11 @@ struct FLACMetadataReader {
                             }
                         }
                     case 6:
-                        let pictureType = try cursor.integer(4)
-                        let mimeLength = Int(try cursor.integer(4))
-                        try cursor.skip(mimeLength)
-                        let descriptionLength = Int(try cursor.integer(4))
-                        try cursor.skip(descriptionLength)
-                        try cursor.skip(16)
-                        let size = Int(try cursor.integer(4))
-                        let bytes = try cursor.bytes(size)
-                        if !hasFrontCover && (result.artwork == nil || pictureType == 3),
-                           let artwork = thumbnail(from: bytes) {
+                        if !hasFrontCover, let picture = try? readPicture(&cursor),
+                           result.artwork == nil || picture.type == 3,
+                           let artwork = thumbnail(from: picture.data) {
                             result.artwork = artwork
-                            hasFrontCover = pictureType == 3
+                            hasFrontCover = picture.type == 3
                         }
                     default: break
                     }
@@ -118,6 +131,17 @@ struct FLACMetadataReader {
             }
             return hasStreamInfo ? result : nil
         } catch { return nil }
+    }
+
+    private static func readPicture(_ cursor: inout Cursor) throws -> (type: UInt64, data: Data) {
+        let pictureType = try cursor.integer(4)
+        let mimeLength = Int(try cursor.integer(4))
+        try cursor.skip(mimeLength)
+        let descriptionLength = Int(try cursor.integer(4))
+        try cursor.skip(descriptionLength)
+        try cursor.skip(16)
+        let size = Int(try cursor.integer(4))
+        return (pictureType, try cursor.bytes(size))
     }
 
     private struct Cursor {

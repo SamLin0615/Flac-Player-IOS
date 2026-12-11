@@ -39,6 +39,7 @@ struct Song: Identifiable, Hashable, Codable {
     let channels: Int
     var formatName: String { url.pathExtension.uppercased() }
     private let artworkData: Data?
+    var hasArtwork: Bool { artworkData != nil }
     private static let artworkCache = NSCache<NSData, CGImage>()
     var artwork: CGImage? {
         guard let artworkData else { return nil }
@@ -167,21 +168,11 @@ struct Song: Identifiable, Hashable, Codable {
         let embedded: CGImage? = meta["ARTWORK"].flatMap { value in
             CFGetTypeID(value as CFTypeRef) == CGImage.typeID ? (value as! CGImage) : nil
         }
-        let artwork = native?.artwork ?? embedded ?? Self.folderArtwork(for: url)
+        let artwork = native?.artwork ?? embedded ?? (native != nil ? Self.audioFileArtwork(for: url) : nil)
+            ?? FLACMetadataReader.folderArtwork(for: url)
         self.artworkData = artwork.flatMap(FLACMetadataReader.encodedThumbnail)
         self.lyrics = text("LYRICS", "UNSYNCEDLYRICS")
         self.dateAdded = (try? url.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
-    }
-
-    private static func folderArtwork(for url: URL) -> CGImage? {
-        let folder = url.deletingLastPathComponent()
-        for name in ["cover", "folder", "front"] {
-            for ext in ["jpg", "png"] {
-                let candidate = folder.appendingPathComponent(name).appendingPathExtension(ext)
-                if let data = try? Data(contentsOf: candidate), let image = FLACMetadataReader.thumbnail(from: data) { return image }
-            }
-        }
-        return nil
     }
 
     static func == (lhs: Song, rhs: Song) -> Bool {
@@ -207,14 +198,7 @@ struct Song: Identifiable, Hashable, Codable {
             meta = validDict
         }
         
-        var imageData: CFData?
-        var imageSize = UInt32(MemoryLayout<CFData?>.size)
-        let imgErr = withUnsafeMutablePointer(to: &imageData) { ptr in
-            AudioFileGetProperty(fileID, kAudioFilePropertyAlbumArtwork, &imageSize, UnsafeMutableRawPointer(ptr))
-        }
-        if imgErr == noErr, let validData = imageData as Data?, let image = FLACMetadataReader.thumbnail(from: validData) {
-            meta["artwork"] = image
-        }
+        if let image = audioFileArtwork(fileID) { meta["artwork"] = image }
 
         var asbd = AudioStreamBasicDescription()
         var asbdSize = UInt32(MemoryLayout.size(ofValue: asbd))
@@ -233,5 +217,20 @@ struct Song: Identifiable, Hashable, Codable {
         let channels = Int(asbd.mChannelsPerFrame)
 
         return (meta, (duration: TimeInterval(duration), sampleRate: sampleRate, bitDepth: bitDepth, channels: channels))
+    }
+
+    private static func audioFileArtwork(for url: URL) -> CGImage? {
+        var file: AudioFileID?
+        guard AudioFileOpenURL(url as CFURL, .readPermission, 0, &file) == noErr, let file else { return nil }
+        defer { AudioFileClose(file) }
+        return audioFileArtwork(file)
+    }
+
+    private static func audioFileArtwork(_ file: AudioFileID) -> CGImage? {
+        var data: CFData?
+        var size = UInt32(MemoryLayout<CFData?>.size)
+        guard AudioFileGetProperty(file, kAudioFilePropertyAlbumArtwork, &size, &data) == noErr,
+              let data = data as Data? else { return nil }
+        return FLACMetadataReader.thumbnail(from: data)
     }
 }

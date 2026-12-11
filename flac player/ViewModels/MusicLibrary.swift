@@ -216,7 +216,7 @@ class MusicLibrary: ObservableObject {
                     guard values.isRegularFile == true else { continue }
                     let id = SongIdentity.id(source: source, relativePath: relative)
                     if var cached = old[id], let size = values.fileSize, let modified = values.contentModificationDate,
-                       cached.fileSize == size, cached.modified == modified {
+                       cached.fileSize == size, cached.modified == modified, cached.hasArtwork {
                         cached.url = url
                         cached.isAvailable = true
                         found[id] = cached

@@ -1,4 +1,6 @@
 import Foundation
+import CoreGraphics
+import ImageIO
 import Synchronization
 import XCTest
 
@@ -121,6 +123,52 @@ final class FoundationTests: XCTestCase {
 
         try Data(flacMetadata().dropLast()).write(to: url)
         XCTAssertNil(FLACMetadataReader.read(url: url))
+    }
+
+    func testFlacRetainsTagsAndUsesNonFrontArtworkAfterMalformedPicture() throws {
+        let folder = try makeArtworkTestFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let track = folder.appendingPathComponent("track.flac")
+        let image = try artworkData()
+        var metadata = flacMetadata()
+        let firstCommentHeader = 4 + 4 + 34
+        metadata[firstCommentHeader] = 4
+        metadata.append(contentsOf: [6, 0, 0, 2, 0, 0])
+        let picture: Data = [4, 0, 0, 900, 700, 32, 0, image.count].reduce(into: Data()) { bytes, value in
+            for shift in [24, 16, 8, 0] { bytes.append(UInt8(truncatingIfNeeded: value >> shift)) }
+        } + image
+        metadata.append(contentsOf: [0x86, UInt8(picture.count >> 16), UInt8(truncatingIfNeeded: picture.count >> 8),
+                                     UInt8(truncatingIfNeeded: picture.count)])
+        metadata.append(picture)
+        try metadata.write(to: track)
+        let result = try XCTUnwrap(FLACMetadataReader.read(url: track))
+        XCTAssertEqual(result.comments["ALBUMARTISTSORT"], "サンプル")
+        XCTAssertEqual(try XCTUnwrap(result.artwork).width, 600)
+    }
+
+    func testFolderArtworkMatchesMixedCaseAndSkipsUnreadablePreferredCover() throws {
+        let folder = try makeArtworkTestFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let track = folder.appendingPathComponent("track.flac")
+        try Data("not an image".utf8).write(to: folder.appendingPathComponent("cover.jpg"))
+        try artworkData().write(to: folder.appendingPathComponent("FoLdEr.PNG"))
+        let artwork = try XCTUnwrap(FLACMetadataReader.folderArtwork(for: track))
+        XCTAssertEqual(artwork.width, 600)
+    }
+
+    private func makeArtworkTestFolder() throws -> URL {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        return folder
+    }
+
+    private func artworkData() throws -> Data {
+        let space = CGColorSpaceCreateDeviceRGB()
+        let context = try XCTUnwrap(CGContext(data: nil, width: 900, height: 700, bitsPerComponent: 8, bytesPerRow: 0,
+                                               space: space, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        context.setFillColor(red: 1, green: 0, blue: 0, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: 900, height: 700))
+        return try XCTUnwrap(FLACMetadataReader.encodedThumbnail(try XCTUnwrap(context.makeImage())))
     }
 
     func testRingBufferRefillDelayTracksTimeToHalfFull() {
