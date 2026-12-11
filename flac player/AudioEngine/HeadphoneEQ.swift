@@ -3,6 +3,17 @@ import Foundation
 struct HeadphoneEQ {
     static let bundleID = "com.onlyeq.app"
     static let aggregateUIDPrefix = "OnlyEQ-Aggregate-"
+    static let tapExclusionsChanged = Notification.Name("com.onlyeq.app.tapExclusionsChanged")
+
+    struct TapExclusions: Decodable {
+        private let onlyEQPID: Int32
+        private let configuredBundleIDs: Set<String>
+        private let excludedPIDs: Set<Int32>
+
+        func contains(bundleID: String, pid: Int32, runningOnlyEQPIDs: Set<Int32>) -> Bool {
+            runningOnlyEQPIDs.contains(onlyEQPID) && configuredBundleIDs.contains(bundleID) && excludedPIDs.contains(pid)
+        }
+    }
 
     struct Band: Decodable {
         enum Kind: String, Decodable {

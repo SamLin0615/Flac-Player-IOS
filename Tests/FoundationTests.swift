@@ -8,6 +8,15 @@ final class FoundationTests: XCTestCase {
         return try XCTUnwrap(Bundle(for: FoundationTests.self).resourceURL?.appendingPathComponent("Fixtures"))
     }
 
+    func testOnlyEQExclusionRequiresCurrentProcessesAndBundle() throws {
+        let data = Data(#"{"onlyEQPID":12,"configuredBundleIDs":["sam.flac-player.mac"],"excludedPIDs":[34]}"#.utf8)
+        let state = try JSONDecoder().decode(HeadphoneEQ.TapExclusions.self, from: data)
+        XCTAssertTrue(state.contains(bundleID: "sam.flac-player.mac", pid: 34, runningOnlyEQPIDs: [12]))
+        XCTAssertFalse(state.contains(bundleID: "sam.flac-player.mac", pid: 35, runningOnlyEQPIDs: [12]))
+        XCTAssertFalse(state.contains(bundleID: "sam.flac-player.mac", pid: 34, runningOnlyEQPIDs: [13]))
+        XCTAssertFalse(state.contains(bundleID: "sam.flac-player", pid: 34, runningOnlyEQPIDs: [12]))
+    }
+
     func testRealNightfallPresetAndOnlyEQFolderMapping() throws {
         let folder = try headphoneEQFixtureDirectory()
         let nightfallText = try String(contentsOf: folder.appendingPathComponent("Nightfall-Endgame-IE.txt"), encoding: .utf8)

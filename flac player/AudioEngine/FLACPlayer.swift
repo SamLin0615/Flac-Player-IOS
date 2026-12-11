@@ -165,6 +165,7 @@ final class FLACPlayer: ObservableObject {
     @Published private(set) var headphoneEQSelection: HeadphoneEQ.Selection?
     @Published private(set) var headphoneEQError: String?
     @Published private(set) var onlyEQIsRunning = false
+    @Published private var onlyEQExcludesPlayer = false
     private var headphoneEQ: HeadphoneEQ?
     private var headphoneEQChoices: [String: HeadphoneEQ.Choice] =
         UserDefaults.standard.data(forKey: "HeadphoneEQChoices").flatMap {
@@ -315,6 +316,10 @@ final class FLACPlayer: ObservableObject {
                 .sink { [weak self] _ in self?.refreshOnlyEQStatus() }
                 .store(in: &observers)
         }
+        DistributedNotificationCenter.default().publisher(for: HeadphoneEQ.tapExclusionsChanged)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.refreshOnlyEQStatus() }
+            .store(in: &observers)
         refreshOnlyEQStatus()
         reloadHeadphoneEQ()
         output.startMonitoring()
@@ -548,22 +553,31 @@ final class FLACPlayer: ObservableObject {
     }
 
     private func refreshOnlyEQStatus() {
-        onlyEQIsRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: HeadphoneEQ.bundleID).isEmpty
+        let pids = Set(NSRunningApplication.runningApplications(withBundleIdentifier: HeadphoneEQ.bundleID).map(\.processIdentifier))
+        onlyEQIsRunning = !pids.isEmpty
+        let path = Self.defaultHeadphoneEQFolder.appendingPathComponent("tap-exclusions.json")
+        if !pids.isEmpty, let bundleID = Bundle.main.bundleIdentifier,
+           let data = try? Data(contentsOf: path),
+           let state = try? JSONDecoder().decode(HeadphoneEQ.TapExclusions.self, from: data) {
+            onlyEQExcludesPlayer = state.contains(bundleID: bundleID, pid: ProcessInfo.processInfo.processIdentifier,
+                                                  runningOnlyEQPIDs: pids)
+        } else {
+            onlyEQExcludesPlayer = false
+        }
         publishSignalPath()
     }
 
     var headphoneEQWarning: String? {
-        guard !eqEngine.bypassed, let device = output.device else { return nil }
-        let appliesEQ = headphoneEQSelection?.altersSignal ??
-            (eqEngine.effectivePreampDB != 0 || eqEngine.bandGains.contains { $0 != 0 })
-        guard appliesEQ else { return nil }
+        guard let device = output.device else { return nil }
+        let appliesEQ = !eqEngine.bypassed && (headphoneEQSelection?.altersSignal ??
+            (eqEngine.effectivePreampDB != 0 || eqEngine.bandGains.contains { $0 != 0 }))
         if device.uid.hasPrefix(HeadphoneEQ.aggregateUIDPrefix) || device.name == "OnlyEQ" {
-            return "Possible double EQ: the selected output is an OnlyEQ device."
+            return appliesEQ ? "Possible double EQ: the selected output is an OnlyEQ device." :
+                "The selected OnlyEQ output may alter the signal even when the player’s EQ is off."
         }
-        guard !output.exclusive, onlyEQIsRunning else { return nil }
-        if let bundleID = Bundle.main.bundleIdentifier,
-           UserDefaults(suiteName: HeadphoneEQ.bundleID)?.stringArray(forKey: "excludedApps")?.contains(bundleID) == true { return nil }
-        return "Possible double EQ: OnlyEQ is running and can process this shared output. Disable its EQ or exclude this app in OnlyEQ."
+        guard !output.exclusive, onlyEQIsRunning, !onlyEQExcludesPlayer else { return nil }
+        return appliesEQ ? "Possible double EQ: OnlyEQ can process this shared output. Disable its EQ or exclude this app in OnlyEQ." :
+            "OnlyEQ may process this shared output even when the player’s EQ is off. Exclude this app in OnlyEQ for unprocessed playback."
     }
 
     private func scheduleOutputProbe() {
@@ -1542,7 +1556,9 @@ final class FLACPlayer: ObservableObject {
         rate = context == nil ? nil : output.actualRate
         exclusive = output.exclusive
         if !exclusive { alterations.insert("Shared output", at: 0) }
-        if headphoneEQWarning != nil { alterations.insert("Possible double EQ", at: 0) }
+        if let warning = headphoneEQWarning {
+            alterations.insert(warning.hasPrefix("Possible double EQ") ? "Possible double EQ" : "Possible OnlyEQ processing", at: 0)
+        }
         if device?.physical == false { alterations.append("Virtual or aggregate output") }
         if let depth = output.physicalBitDepth {
             if depth < song.bitDepth { alterations.append("Output limited to \(depth)-bit") }
