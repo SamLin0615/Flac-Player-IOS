@@ -3,12 +3,36 @@ import SwiftUI
 struct QueueView: View {
     @Environment(FLACPlayer.self) private var player
     @Environment(\.dismiss) private var dismiss
+    @State private var confirmingClear = false
     #if os(macOS)
     @State private var selection: Set<UUID> = []
     var closeInspector: (() -> Void)? = nil
+    #else
+    var embedded = false
     #endif
 
     var body: some View {
+        #if os(iOS)
+        if embedded {
+            VStack(spacing: 0) {
+                HStack {
+                    Text("Up Next").font(.headline)
+                    Spacer()
+                    clearButton
+                }.padding(.horizontal)
+                List { sections }.listStyle(.plain).scrollContentBackground(.hidden)
+            }.confirmationDialog("Clear Up Next?", isPresented: $confirmingClear, titleVisibility: .visible) {
+                Button("Clear", role: .destructive) { player.clearUpNext() }
+            }
+        } else {
+            window
+        }
+        #else
+        window
+        #endif
+    }
+
+    private var window: some View {
         NavigationStack {
             #if os(macOS)
             List(selection: $selection) { sections }
@@ -25,6 +49,9 @@ struct QueueView: View {
                 .toolbar { queueToolbar }
             #endif
         }
+        .confirmationDialog("Clear Up Next?", isPresented: $confirmingClear, titleVisibility: .visible) {
+            Button("Clear", role: .destructive) { player.clearUpNext() }
+        }
         #if os(macOS)
         .frame(minWidth: closeInspector == nil ? 480 : nil, minHeight: closeInspector == nil ? 480 : nil)
         #endif
@@ -40,10 +67,20 @@ struct QueueView: View {
                 #endif
             }
         }
-        ToolbarItem(placement: .cancellationAction) { Button("Clear") { player.clearUpNext() }.disabled(player.upcomingSongs.isEmpty) }
+        ToolbarItem(placement: .cancellationAction) { clearButton }
         #if os(iOS)
         ToolbarItem(placement: .primaryAction) { EditButton().disabled(player.upcomingSongs.isEmpty) }
         #endif
+    }
+
+    private var clearButton: some View {
+        Button("Clear") { confirmingClear = true }.disabled(player.upcomingQueueIDs.isEmpty)
+    }
+
+    private struct QueueRow: Identifiable {
+        let id: UUID
+        let offset: Int
+        let song: Song
     }
 
     @ViewBuilder private var sections: some View {
@@ -93,7 +130,12 @@ struct QueueView: View {
             }
             .onMove { player.moveUpcoming(from: $0, to: $1) }
             #else
-            ForEach(Array(player.upcomingSongs.enumerated()), id: \.offset) { offset, song in
+            let rows = zip(player.upcomingQueueIDs, player.upcomingSongs).enumerated().map {
+                QueueRow(id: $0.element.0, offset: $0.offset, song: $0.element.1)
+            }
+            ForEach(rows) { row in
+                let offset = row.offset
+                let song = row.song
                 Button { player.jump(toQueueIndex: (player.currentIndex ?? -1) + 1 + offset) } label: { SongRow(song: song) }
                     .buttonStyle(.plain).disabled(!song.isAvailable).songActions(song, allowsQueueSwipes: false)
                     .swipeActions {

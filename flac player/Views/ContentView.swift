@@ -5,15 +5,18 @@ struct ContentView: View {
     @Environment(MusicLibrary.self) private var library
     @Environment(FLACPlayer.self) private var player
     @State private var showingPlayer = false
-    @State private var tab: Page = .library
+    @State private var tab: Page = .home
     @State private var libraryPath: [Destination] = []
 
-    private enum Page: Hashable { case library, playlists, search }
+    private enum Page: Hashable { case home, library, search }
     private enum Destination: Hashable { case album(Album.ID), artist(String) }
 
     var body: some View {
         TabView(selection: $tab) {
-            Tab("Library", systemImage: "music.note.house", value: .library) {
+            Tab("Home", systemImage: "house", value: .home) {
+                NavigationStack { MusicHomeView() }
+            }
+            Tab("Library", systemImage: "music.note.list", value: .library) {
                 NavigationStack(path: $libraryPath) {
                     LibraryView()
                         .navigationDestination(for: Destination.self) { destination in
@@ -27,20 +30,16 @@ struct ContentView: View {
                         }
                 }
             }
-            Tab("Playlists", systemImage: "music.note.list", value: .playlists) {
-                NavigationStack { PlaylistsListView() }
-            }
             Tab(value: .search, role: .search) {
                 NavigationStack { SearchView() }
             }
         }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
+        .tabViewBottomAccessory {
             if player.currentSong != nil {
                 MiniPlayerView { showingPlayer = true }
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 6)
             }
         }
+        .tabBarMinimizeBehavior(.onScrollDown)
         .fullScreenCover(isPresented: $showingPlayer) {
             FullPlayerView(goToAlbum: { song in
                 if let album = library.albums.first(where: { $0.songs.contains(song) }) {
@@ -56,6 +55,40 @@ struct ContentView: View {
         tab = .library
         libraryPath = [destination]
         showingPlayer = false
+    }
+}
+
+private struct MusicHomeView: View {
+    @Environment(MusicLibrary.self) private var library
+
+    var body: some View {
+        ScrollView {
+            if library.songs.isEmpty {
+                ContentUnavailableView("Nothing to Play Yet", systemImage: "music.note",
+                                       description: Text("Add music from the Library tab."))
+            } else {
+                VStack(alignment: .leading, spacing: 22) {
+                    shelf("Recently Played", albums: library.albums(containing: library.recentlyPlayed))
+                    shelf("Recently Added", albums: library.albums(containing: library.recentlyAdded))
+                    shelf("Most Played", albums: library.albums(containing: library.mostPlayed))
+                }.padding(.vertical)
+            }
+        }.navigationTitle("Home")
+    }
+
+    @ViewBuilder private func shelf(_ title: String, albums: [Album]) -> some View {
+        if !albums.isEmpty {
+            Text(title).font(.title2.bold()).accessibilityAddTraits(.isHeader).padding(.horizontal)
+            ScrollView(.horizontal) {
+                LazyHStack(alignment: .top, spacing: 14) {
+                    ForEach(albums) { album in
+                        NavigationLink { AlbumDetailView(album: album) } label: {
+                            AlbumCard(album: album).frame(width: 148)
+                        }.buttonStyle(.plain).collectionActions(album.songs)
+                    }
+                }.padding(.horizontal)
+            }.scrollIndicators(.hidden)
+        }
     }
 }
 #endif

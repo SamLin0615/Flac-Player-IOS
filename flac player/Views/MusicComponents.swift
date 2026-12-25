@@ -204,8 +204,8 @@ struct SongListView: View {
     var body: some View {
         List {
             CollectionPlaybackHeader(songs: songs)
-            ForEach(Array(songs.enumerated()), id: \.offset) { index, song in
-                Button { player.play(songs: songs, startAt: index) } label: { SongRow(song: song) }
+            ForEach(songs) { song in
+                Button { player.play(songs: songs, startAt: songs.firstIndex(of: song)) } label: { SongRow(song: song) }
                     .buttonStyle(.plain).songActions(song)
             }
         }

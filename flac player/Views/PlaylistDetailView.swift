@@ -16,9 +16,9 @@ struct PlaylistDetailView: View {
                 Button("Add Songs", systemImage: "plus") { addingSongs = true }.frame(minHeight: 44)
             }
             Section("Songs") {
-                ForEach(Array(current.songIDs.enumerated()), id: \.offset) { index, id in
+                ForEach(current.songIDs, id: \.self) { id in
                     if let song = library.song(withID: id) {
-                        Button { player.play(songs: songs, startAt: current.songIDs[..<index].filter { library.song(withID: $0) != nil }.count) } label: { SongRow(song: song) }
+                        Button { player.play(songs: songs, startAt: songs.firstIndex(of: song)) } label: { SongRow(song: song) }
                             .buttonStyle(.plain).disabled(!song.isAvailable).songActions(song)
                     } else {
                         Label("Unavailable track", systemImage: "music.note").foregroundStyle(.secondary)

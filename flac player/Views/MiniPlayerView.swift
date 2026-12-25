@@ -5,21 +5,27 @@ struct MiniPlayerView: View {
     let openPlayer: () -> Void
     #if os(iOS)
     @GestureState private var drag = PlayerDragPolicy()
+    @Environment(\.tabViewBottomAccessoryPlacement) private var accessoryPlacement
     #endif
+
+    private var inline: Bool {
+        #if os(iOS)
+        accessoryPlacement == .inline
+        #else
+        false
+        #endif
+    }
 
     var body: some View {
         if let song = player.currentSong {
             VStack(spacing: 0) {
-                #if os(iOS)
-                MiniPlayerProgress(duration: song.duration)
-                #endif
                 HStack(spacing: 8) {
                     Button(action: openPlayer) {
                         HStack(spacing: 10) {
-                            ThumbnailArtworkView(song: song, size: 40)
+                            ThumbnailArtworkView(song: song, size: inline ? 28 : 40)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(song.title).font(.subheadline.weight(.semibold)).lineLimit(1)
-                                Text(song.artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                if !inline { Text(song.artist).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
                             }.frame(maxWidth: .infinity, alignment: .leading)
                         }.contentShape(Rectangle())
                     }.buttonStyle(.plain).accessibilityLabel("Open player: \(song.title), \(song.artist)")
@@ -29,21 +35,16 @@ struct MiniPlayerView: View {
                     Button { player.togglePlayPause() } label: {
                         Image(systemName: player.isPlaying ? "pause.fill" : "play.fill").font(.title3).frame(width: 44, height: 44)
                     }.accessibilityLabel(player.isPlaying ? "Pause" : "Play")
-                    #if os(macOS)
                     Button { player.next() } label: {
                         Image(systemName: "forward.end.fill").font(.title3).frame(width: 44, height: 44)
                     }.accessibilityLabel("Next track")
-                    #endif
-                }.padding(.horizontal).padding(.vertical, 6)
+                }.padding(.horizontal, inline ? 4 : 12)
                 #if os(macOS)
                 MiniPlayerProgress(duration: song.duration)
                 #endif
             }
             #if os(iOS)
-            .background(.regularMaterial, in: Capsule())
-            .clipShape(Capsule())
-            .contentShape(Capsule())
-            .shadow(color: .black.opacity(0.2), radius: 12, y: 4)
+            .contentShape(Rectangle())
             .simultaneousGesture(DragGesture(minimumDistance: PlayerDragPolicy.lockDistance)
                 .updating($drag) { value, state, _ in
                     state.update(x: value.translation.width, y: value.translation.height)

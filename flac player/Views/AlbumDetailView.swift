@@ -15,7 +15,9 @@ struct AlbumDetailView: View {
                     .shadow(color: .black.opacity(0.18), radius: 16, y: 8)
                     .padding(.bottom, 8)
                 Text(currentAlbum.title).font(.title2.weight(.semibold)).multilineTextAlignment(.center)
-                Text(currentAlbum.artist).foregroundStyle(.secondary)
+                NavigationLink { ArtistDetailView(artist: currentAlbum.artist) } label: {
+                    Text(currentAlbum.artist).foregroundStyle(.secondary).frame(minHeight: 44)
+                }.buttonStyle(.plain)
                 if let year = currentAlbum.year { Text(String(year)).font(.caption).foregroundStyle(.secondary) }
                 CollectionPlaybackHeader(songs: songs)
             }.frame(maxWidth: .infinity).padding(.vertical, 16).listRowSeparator(.hidden).collectionActions(songs)

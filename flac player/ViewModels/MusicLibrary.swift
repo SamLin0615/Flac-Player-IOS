@@ -43,6 +43,14 @@ class MusicLibrary {
     private var completedSinceSave = 0
 
     var recentlyAdded: [Song] { Array(songs.sorted { $0.dateAdded > $1.dateAdded }.prefix(50)) }
+    func albums(containing rankedSongs: [Song]) -> [Album] {
+        let byID = Dictionary(uniqueKeysWithValues: albums.map { ($0.id, $0) })
+        var seen = Set<Album.ID>()
+        return rankedSongs.compactMap { song in
+            let id = Album.ID(artist: song.albumArtist, title: song.album, compilation: song.isCompilation)
+            return seen.insert(id).inserted ? byID[id] : nil
+        }
+    }
     var recentlyPlayed: [Song] {
         Array(songs.filter { playStats[$0.id]?.lastPlayed != nil }.sorted {
             (playStats[$0.id]?.lastPlayed ?? .distantPast) > (playStats[$1.id]?.lastPlayed ?? .distantPast)

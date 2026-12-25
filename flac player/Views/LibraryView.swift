@@ -1,3 +1,4 @@
+#if os(iOS)
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -5,15 +6,12 @@ struct LibraryView: View {
     @Environment(MusicLibrary.self) private var library
     @Environment(FLACPlayer.self) private var player
     @AppStorage("LibrarySongSort") private var sortOrder = "Title"
-    @State private var filter: LibraryFilter = .albums
+    @AppStorage("LibraryAlbumSort") private var albumOrder = "Title"
     @State private var importing = false
     @State private var showingFolders = false
     @State private var importError: String?
     @State private var showingImportError = false
 
-    private enum LibraryFilter: String, CaseIterable {
-        case songs = "Songs", albums = "Albums", artists = "Artists"
-    }
 
     private var sortedSongs: [Song] {
         library.songs.sorted { left, right in
@@ -41,28 +39,28 @@ struct LibraryView: View {
 
     private var sortedAlbums: [Album] {
         let albums = library.albums
-        if sortOrder == "Title" || sortOrder == "Album" {
+        if albumOrder == "Title" {
             return albums.sorted {
                 MusicLibrary.localizedLess($0.songs.first?.albumSort ?? $0.title, $1.songs.first?.albumSort ?? $1.title,
                                           tie: ($0.artist, $1.artist))
             }
         }
-        let rank = Dictionary(uniqueKeysWithValues: sortedSongs.enumerated().map { ($0.element.id, $0.offset) })
-        func order(_ album: Album) -> Int { album.songs.compactMap { rank[$0.id] }.min() ?? Int.max }
-        return albums.map { (order($0), $0) }.sorted { $0.0 < $1.0 }.map(\.1)
-    }
-
-    private var sortedArtists: [String] {
-        guard sortOrder == "Date Added" || sortOrder == "Album" else { return library.artists }
-        var seen = Set<String>()
-        return sortedAlbums.map(\.artist).filter { seen.insert($0).inserted }
+        if albumOrder == "Artist" { return albums }
+        return albums.map { ($0.songs.map(\.dateAdded).max() ?? .distantPast, $0) }
+            .sorted { $0.0 > $1.0 }.map(\.1)
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            Picker("Library", selection: $filter) {
-                ForEach(LibraryFilter.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-            }.pickerStyle(.segmented).padding()
+        List {
+            Section {
+                NavigationLink { PlaylistsListView() } label: { category("Playlists", icon: "music.note.list") }
+                NavigationLink { artistsPage } label: { category("Artists", icon: "music.mic") }
+                NavigationLink { albumsPage } label: { category("Albums", icon: "square.stack") }
+                NavigationLink {
+                    songsList.navigationTitle("Songs").toolbar { sortMenu(["Title", "Artist", "Album", "Date Added"], selection: $sortOrder) }
+                } label: { category("Songs", icon: "music.note") }
+                NavigationLink { MusicFoldersView() } label: { category("Folders", icon: "folder") }
+            }
             if library.songs.isEmpty {
                 ContentUnavailableView {
                     Label("Your Music, Lossless", systemImage: "music.note")
@@ -82,42 +80,18 @@ struct LibraryView: View {
                     #endif
                 }
             } else {
-                switch filter {
-                case .songs: songsList
-                case .albums:
-                    ScrollView {
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 145), spacing: 16)], spacing: 24) {
-                            ForEach(sortedAlbums) { album in
-                                NavigationLink { AlbumDetailView(album: album) } label: { AlbumCard(album: album) }
-                                    .buttonStyle(.plain).collectionActions(album.songs)
-                            }
-                        }.padding()
-                    }
-                case .artists:
-                    List(sortedArtists, id: \.self) { artist in
-                        NavigationLink { ArtistDetailView(artist: artist) } label: {
-                            Label(artist, systemImage: "person.crop.circle").frame(minHeight: 44)
-                        }
-                    }.listStyle(.plain)
+                Section("Recently Added") {
+                    albumGrid(library.albums(containing: library.recentlyAdded)).listRowSeparator(.hidden)
                 }
             }
         }
         .navigationTitle("Library")
         .toolbar {
-            #if os(iOS)
-            ToolbarItem(placement: .topBarTrailing) {
-                Button("Import", systemImage: "square.and.arrow.down") { importing = true }
-            }
-            #endif
             ToolbarItem(placement: .primaryAction) {
-                Button("Music Folders", systemImage: "folder") { showingFolders = true }
-            }
-            ToolbarItem(placement: .automatic) {
                 Menu {
-                    Picker("Sort", selection: $sortOrder) {
-                        ForEach(["Title", "Artist", "Album", "Date Added"], id: \.self) { Text($0).tag($0) }
-                    }
-                } label: { Label("Sort", systemImage: "arrow.up.arrow.down") }
+                    Button("Import Music", systemImage: "square.and.arrow.down") { importing = true }
+                    Button("Music Folders", systemImage: "folder") { showingFolders = true }
+                } label: { Label("Library Options", systemImage: "ellipsis.circle") }
             }
         }
         #if os(iOS)
@@ -131,15 +105,45 @@ struct LibraryView: View {
         .sheet(isPresented: $showingFolders) { MusicFoldersView() }
     }
 
+    private func category(_ title: String, icon: String) -> some View {
+        Label(title, systemImage: icon).frame(minHeight: 44)
+    }
+
+    private var artistsPage: some View {
+        List(library.artists, id: \.self) { artist in
+            NavigationLink { ArtistDetailView(artist: artist) } label: { Text(artist).frame(minHeight: 44) }
+        }.listStyle(.plain).navigationTitle("Artists")
+    }
+
+    private var albumsPage: some View {
+        ScrollView { albumGrid(sortedAlbums).padding() }
+            .navigationTitle("Albums")
+            .toolbar { sortMenu(["Title", "Artist", "Recently Added"], selection: $albumOrder) }
+    }
+
+    private func albumGrid(_ albums: [Album]) -> some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 135), spacing: 16)], spacing: 24) {
+            ForEach(albums) { album in
+                NavigationLink { AlbumDetailView(album: album) } label: { AlbumCard(album: album) }
+                    .buttonStyle(.plain).collectionActions(album.songs)
+            }
+        }
+    }
+
+    private func sortMenu(_ options: [String], selection: Binding<String>) -> some View {
+        Menu {
+            Picker("Sort", selection: selection) {
+                ForEach(options, id: \.self) { Text($0).tag($0) }
+            }
+        } label: { Label("Sort", systemImage: "arrow.up.arrow.down") }
+    }
+
     private var songsList: some View {
         let songs = sortedSongs
         return List {
-            HStack {
-                Button { player.play(songs: songs, shuffle: true) } label: { Label("Shuffle All", systemImage: "shuffle").frame(maxWidth: .infinity, minHeight: 44) }
-                Button { player.play(songs: songs) } label: { Label("Play", systemImage: "play.fill").frame(maxWidth: .infinity, minHeight: 44) }
-            }.buttonStyle(.bordered).listRowSeparator(.hidden)
-            ForEach(Array(songs.enumerated()), id: \.offset) { index, song in
-                Button { player.play(songs: songs, startAt: index) } label: { SongRow(song: song) }
+            CollectionPlaybackHeader(songs: songs).listRowSeparator(.hidden)
+            ForEach(songs) { song in
+                Button { player.play(songs: songs, startAt: songs.firstIndex(of: song)) } label: { SongRow(song: song) }
                     .buttonStyle(.plain).disabled(!song.isAvailable).songActions(song)
             }
         }.listStyle(.plain)
@@ -172,3 +176,4 @@ struct LibraryView: View {
         }
     }
 }
+#endif
