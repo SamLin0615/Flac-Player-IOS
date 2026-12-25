@@ -3,6 +3,9 @@ import SwiftUI
 struct MiniPlayerView: View {
     @EnvironmentObject private var player: FLACPlayer
     let openPlayer: () -> Void
+    #if os(iOS)
+    @GestureState private var drag = PlayerDragPolicy()
+    #endif
 
     var body: some View {
         if let song = player.currentSong {
@@ -47,13 +50,24 @@ struct MiniPlayerView: View {
             .clipShape(Capsule())
             .contentShape(Capsule())
             .shadow(color: .black.opacity(0.2), radius: 12, y: 4)
-            .simultaneousGesture(DragGesture(minimumDistance: 24).onEnded { value in
-                let dx = value.translation.width
-                guard abs(dx) > max(abs(value.translation.height), 45) else { return }
-                if dx < 0 { player.next() } else { player.previous() }
-            })
-            .accessibilityAction(named: Text("Next track")) { player.next() }
-            .accessibilityAction(named: Text("Previous track")) { player.previous() }
+            .simultaneousGesture(DragGesture(minimumDistance: PlayerDragPolicy.lockDistance)
+                .updating($drag) { value, state, _ in
+                    state.update(x: value.translation.width, y: value.translation.height)
+                }
+                .onEnded { value in
+                    var policy = drag
+                    let x = Double(value.translation.width)
+                    let y = Double(value.translation.height)
+                    policy.update(x: x, y: y)
+                    switch policy.action(surface: .miniPlayer, x: x, y: y, verticalVelocity: value.velocity.height) {
+                    case .open: openPlayer()
+                    case .next: player.swipeTrack(forward: true)
+                    case .previous: player.swipeTrack(forward: false)
+                    default: break
+                    }
+                })
+            .accessibilityAction(named: Text("Next track")) { player.swipeTrack(forward: true) }
+            .accessibilityAction(named: Text("Previous track")) { player.swipeTrack(forward: false) }
             #endif
         }
     }

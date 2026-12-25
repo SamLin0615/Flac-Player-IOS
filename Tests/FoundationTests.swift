@@ -5,6 +5,29 @@ import Synchronization
 import XCTest
 
 final class FoundationTests: XCTestCase {
+    func testPlayerDragLocksOnceWithTwoToOneDominance() {
+        var drag = PlayerDragPolicy()
+        drag.update(x: 9, y: 0)
+        drag.update(x: 15, y: 10)
+        XCTAssertNil(drag.axis)
+        drag.update(x: -10, y: 5)
+        XCTAssertEqual(drag.axis, .horizontal)
+        drag.update(x: -48, y: 120)
+        XCTAssertNil(drag.action(surface: .upperPlayer, x: -48, y: 120, verticalVelocity: 900))
+        XCTAssertEqual(drag.action(surface: .upperPlayer, x: -50, y: 120, verticalVelocity: 900), .next)
+        XCTAssertNil(drag.action(surface: .grabber, x: -80, y: 0, verticalVelocity: 0))
+    }
+
+    func testPlayerDragRequiresDeliberateDismissAndOpensMiniPlayerUpward() {
+        var drag = PlayerDragPolicy()
+        drag.update(x: 5, y: 10)
+        XCTAssertNil(drag.action(surface: .upperPlayer, x: 90, y: 59, verticalVelocity: 0))
+        XCTAssertEqual(drag.action(surface: .upperPlayer, x: 90, y: 60, verticalVelocity: 0), .dismiss)
+        XCTAssertEqual(drag.action(surface: .grabber, x: 0, y: 11, verticalVelocity: 650), .dismiss)
+        XCTAssertNil(drag.action(surface: .miniPlayer, x: 0, y: 80, verticalVelocity: 650))
+        XCTAssertEqual(drag.action(surface: .miniPlayer, x: 0, y: -11, verticalVelocity: -650), .open)
+    }
+
     private func headphoneEQFixtureDirectory() throws -> URL {
         if let path = ProcessInfo.processInfo.environment["FLAC_TEST_FIXTURES"] { return URL(fileURLWithPath: path) }
         return try XCTUnwrap(Bundle(for: FoundationTests.self).resourceURL?.appendingPathComponent("Fixtures"))

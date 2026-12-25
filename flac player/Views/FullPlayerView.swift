@@ -12,8 +12,19 @@ struct FullPlayerView: View {
     @State private var addingToPlaylist = false
     let goToAlbum: (Song) -> Void
     let goToArtist: (Song) -> Void
-    @GestureState private var dismissDrag: CGFloat = 0
+    @GestureState(resetTransaction: Transaction(animation: .spring(response: 0.32, dampingFraction: 0.84)))
+    private var drag = UpperDrag()
     @State private var showSystemControls = false
+
+    private struct UpperDrag {
+        var policy = PlayerDragPolicy()
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var surface = PlayerDragPolicy.Surface.upperPlayer
+
+        var horizontal: CGFloat { policy.axis == .horizontal && surface == .upperPlayer ? x : 0 }
+        var downward: CGFloat { policy.axis == .vertical ? max(0, y) : 0 }
+    }
 
     var body: some View {
         playerContent
@@ -37,29 +48,34 @@ struct FullPlayerView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Dismiss Now Playing")
-                    .simultaneousGesture(playerDrag)
+                    .gesture(playerDrag(.grabber))
                     if let song = player.currentSong {
-                        playerArtwork(song, width: width)
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(song.title).font(.title2.bold()).accessibilityAddTraits(.isHeader)
-                            Text(song.artist).font(.title3)
-                            Text(song.album).font(.subheadline).foregroundStyle(.secondary)
-                            HStack {
-                                Text("\(song.formatName) · \(song.bitDepth)-bit / \(SignalPath.rateLabel(song.sampleRate)) kHz")
-                                    .font(.caption).foregroundStyle(.secondary)
-                                if let path = player.signalPath { SignalPathBadge(path: path) }
-                            }
-                            HStack {
-                                if player.replayGainMode != .off && (song.replayGainTrackDB != nil || song.replayGainAlbumDB != nil) {
-                                    Text("RG").bold().accessibilityLabel("ReplayGain active")
+                        VStack(spacing: 16) {
+                            playerArtwork(song, width: width)
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text(song.title).font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                                Text(song.artist).font(.title3)
+                                Text(song.album).font(.subheadline).foregroundStyle(.secondary)
+                                HStack {
+                                    Text("\(song.formatName) · \(song.bitDepth)-bit / \(SignalPath.rateLabel(song.sampleRate)) kHz")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                    if let path = player.signalPath { SignalPathBadge(path: path) }
                                 }
-                                if !player.isEQBypassed { Text("EQ").bold().accessibilityLabel("Equalizer enabled") }
-                            }.font(.caption)
-                        }.frame(maxWidth: .infinity, alignment: .leading)
+                                HStack {
+                                    if player.replayGainMode != .off && (song.replayGainTrackDB != nil || song.replayGainAlbumDB != nil) {
+                                        Text("RG").bold().accessibilityLabel("ReplayGain active")
+                                    }
+                                    if !player.isEQBypassed { Text("EQ").bold().accessibilityLabel("Equalizer enabled") }
+                                }.font(.caption)
+                            }.frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .contentShape(Rectangle())
+                        .gesture(playerDrag(.upperPlayer))
                         VStack(spacing: 6) {
                             WaveformScrubber(duration: song.duration, amplitudes: player.currentAmplitude,
                                             currentTime: $seekTime, seeking: $seeking,
-                                            playedColor: .white, unplayedColor: .white.opacity(0.28)) { player.seek(to: $0) }
+                                            playedColor: .white, unplayedColor: .white.opacity(0.28),
+                                            minimumHitHeight: 44) { player.seek(to: $0) }
                             HStack {
                                 Text(MusicFormatting.duration(seekTime))
                                 Spacer()
@@ -110,8 +126,13 @@ struct FullPlayerView: View {
                     }
                 }.clipped().ignoresSafeArea().accessibilityHidden(true)
             }
-            .offset(y: dismissDrag)
+            .offset(y: drag.downward)
+            .background(Color.black.opacity(drag.downward == 0 ? 0 : max(0.28, 0.72 - Double(drag.downward / 550)))
+                .ignoresSafeArea())
         }
+        .presentationBackground(.clear)
+        .sensoryFeedback(.impact(weight: .light),
+                         trigger: abs(drag.horizontal) >= PlayerDragPolicy.skipDistance) { _, crossed in crossed }
         .preferredColorScheme(.dark)
         .task {
             #if DEBUG
@@ -125,6 +146,20 @@ struct FullPlayerView: View {
 
     private func playerArtwork(_ song: Song, width: CGFloat) -> some View {
         let artworkSize = max(0, width - (player.isPlaying ? 32 : 90))
+        let offset = drag.horizontal
+        let step = artworkSize + 16
+        return ZStack {
+            if offset != 0, let preview = player.swipePreview(forward: offset < 0) {
+                albumImage(preview, size: artworkSize)
+                    .offset(x: offset + (offset < 0 ? step : -step))
+            }
+            albumImage(song, size: artworkSize).offset(x: offset)
+        }
+        .frame(maxWidth: .infinity)
+        .accessibilityHidden(true)
+    }
+
+    private func albumImage(_ song: Song, size: CGFloat) -> some View {
         return ZStack {
             if let art = song.artwork {
                 Image(decorative: art, scale: 1).resizable().scaledToFill()
@@ -132,27 +167,31 @@ struct FullPlayerView: View {
                 Color.white.opacity(0.10).overlay { Image(systemName: "music.note").font(.largeTitle) }
             }
         }
-        .frame(width: artworkSize, height: artworkSize)
+        .frame(width: size, height: size)
         .clipShape(RoundedRectangle(cornerRadius: player.isPlaying ? 6 : 22))
         .shadow(color: .black.opacity(player.isPlaying ? 0.65 : 0.25),
                 radius: player.isPlaying ? 22 : 9, y: player.isPlaying ? 12 : 5)
         .animation(.spring(response: 0.38, dampingFraction: 0.8), value: player.isPlaying)
-        .contentShape(Rectangle())
-        .gesture(playerDrag)
-        .accessibilityHidden(true)
     }
 
-    private var playerDrag: some Gesture {
-        DragGesture(minimumDistance: 20)
-            .updating($dismissDrag) { value, offset, _ in
-                if value.translation.height > abs(value.translation.width) { offset = value.translation.height }
+    private func playerDrag(_ surface: PlayerDragPolicy.Surface) -> some Gesture {
+        DragGesture(minimumDistance: PlayerDragPolicy.lockDistance, coordinateSpace: .global)
+            .updating($drag) { value, state, _ in
+                state.surface = surface
+                state.x = value.translation.width
+                state.y = value.translation.height
+                state.policy.update(x: state.x, y: state.y)
             }
             .onEnded { value in
-                let dx = value.translation.width
-                let dy = value.translation.height
-                if dy > 90 && dy > abs(dx) { dismiss() }
-                else if abs(dx) > max(abs(dy), 50) {
-                    if dx < 0 { player.next() } else { player.previous() }
+                var policy = drag.policy
+                let x = Double(value.translation.width)
+                let y = Double(value.translation.height)
+                policy.update(x: x, y: y)
+                switch policy.action(surface: surface, x: x, y: y, verticalVelocity: value.velocity.height) {
+                case .dismiss: dismiss()
+                case .next: player.swipeTrack(forward: true)
+                case .previous: player.swipeTrack(forward: false)
+                default: break
                 }
             }
     }
@@ -220,6 +259,7 @@ struct WaveformScrubber: View {
     var height: CGFloat = 64
     var playedColor: Color = .accentColor
     var unplayedColor: Color = .secondary.opacity(0.25)
+    var minimumHitHeight: CGFloat = 0
     let onSeek: (TimeInterval) -> Void
 
     private var bars: [Float] {
@@ -244,15 +284,15 @@ struct WaveformScrubber: View {
                     .frame(height: max(4, CGFloat(values[index]) * (height - 4)))
                 }
             }
-            .frame(height: height).contentShape(Rectangle())
-            .gesture(DragGesture(minimumDistance: 0)
+            .frame(height: max(height, minimumHitHeight)).contentShape(Rectangle())
+            .highPriorityGesture(DragGesture(minimumDistance: 0)
                 .onChanged { value in seeking = true; currentTime = position(value.location.x, width: geometry.size.width) }
                 .onEnded { value in
                     currentTime = position(value.location.x, width: geometry.size.width)
                     onSeek(currentTime); seeking = false
                 })
         }
-        .frame(height: height)
+        .frame(height: max(height, minimumHitHeight))
         .accessibilityElement()
         .accessibilityLabel("Playback position")
         .accessibilityValue(MusicFormatting.duration(currentTime))

@@ -869,6 +869,28 @@ final class FLACPlayer: ObservableObject {
     }
     func jump(toQueueIndex index: Int) { requireMain(); guard queue.indices.contains(index) else { return }; prepare(index: index, autoplay: true) }
 
+    #if os(iOS)
+    func swipePreview(forward: Bool) -> Song? {
+        guard let index = swipeIndex(forward: forward) else { return nil }
+        return resolveSong?(queue[index].id) ?? queue[index]
+    }
+
+    func swipeTrack(forward: Bool) {
+        guard let index = swipeIndex(forward: forward) else { return }
+        jump(toQueueIndex: index)
+    }
+
+    private func swipeIndex(forward: Bool) -> Int? {
+        guard let index = currentIndex else { return nil }
+        if forward {
+            return QueueSelection.nextIndex(after: index, count: queue.count, isAvailable: { isAvailable(queue[$0]) })
+                ?? (repeatMode == .all ? queue.indices.first(where: { isAvailable(queue[$0]) }) : nil)
+        }
+        return QueueSelection.previousIndex(before: index, count: queue.count, wraps: repeatMode == .all,
+                                            isAvailable: { isAvailable(queue[$0]) })
+    }
+    #endif
+
     private func advance(natural: Bool) {
         guard let index = currentIndex else { return }
         if natural && sleepAtEndOfTrack { pause(); cancelSleepTimer(); return }
