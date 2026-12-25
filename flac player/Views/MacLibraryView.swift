@@ -12,10 +12,8 @@ extension FocusedValues {
 }
 
 struct MacLibraryView: View {
-    @EnvironmentObject private var library: MusicLibrary
+    @Environment(MusicLibrary.self) private var library
     @AppStorage("MacLibrarySelection") private var selected = "albums"
-    @AppStorage("MacLibraryWindowWidth") private var windowWidth = 1060.0
-    @AppStorage("MacLibraryWindowHeight") private var windowHeight = 720.0
     @State private var showingPlayer = false
     @State private var showingQueue = false
     @State private var showingEQ = false
@@ -43,6 +41,9 @@ struct MacLibraryView: View {
     }
 
     var body: some View {
+        #if DEBUG
+        let _ = PlaybackUITrace.signposter.emitEvent("MacLibraryView body")
+        #endif
         NavigationSplitView {
             sidebar
                 .navigationSplitViewColumnWidth(min: 170, ideal: 200, max: 260)
@@ -93,12 +94,6 @@ struct MacLibraryView: View {
             Button("Cancel", role: .cancel) {}
         }
         .frame(minWidth: 620, minHeight: 480)
-        .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
-            if size.width >= 620, size.height >= 480 {
-                windowWidth = size.width
-                windowHeight = size.height
-            }
-        }
     }
 
     private var sidebar: some View {
@@ -250,10 +245,11 @@ private enum MacLibraryDrag {
 }
 
 private struct MacSongTable: View {
-    @EnvironmentObject private var library: MusicLibrary
-    @EnvironmentObject private var player: FLACPlayer
+    @Environment(MusicLibrary.self) private var library
+    @Environment(FLACPlayer.self) private var player
     @State private var selection = Set<String>()
     @State private var sortOrder: [KeyPathComparator<Row>] = []
+    @State private var rows: [Row] = []
     @State private var playlistSongs: [Song] = []
     @State private var addingToPlaylist = false
     let songs: [Song]
@@ -270,13 +266,17 @@ private struct MacSongTable: View {
         var format: String { song.formatName }
     }
 
-    private var rows: [Row] {
-        let rows = songs.map { Row(song: $0, plays: library.playStats[$0.id]?.playCount ?? 0) }
-        return sortOrder.isEmpty ? rows : rows.sorted(using: sortOrder)
+    private struct RowInputs: Equatable {
+        var songs: [Song]
+        var revision: Int
+        var playStats: [String: PlayStats]
+        var sortOrder: [KeyPathComparator<Row>]
     }
 
     var body: some View {
-        let rows = rows
+        #if DEBUG
+        let _ = PlaybackUITrace.signposter.emitEvent("MacSongTable body")
+        #endif
         Table(rows, selection: $selection, sortOrder: $sortOrder) {
             TableColumn("#", sortUsing: KeyPathComparator(\Row.track)) { row in
                 Text(row.song.trackNumber.map(String.init) ?? "–")
@@ -325,6 +325,16 @@ private struct MacSongTable: View {
             if rows.isEmpty { ContentUnavailableView("No Songs", systemImage: "music.note").allowsHitTesting(false) }
         }
         .sheet(isPresented: $addingToPlaylist) { AddToPlaylistView(songs: playlistSongs) }
+        .onChange(of: RowInputs(songs: songs, revision: library.songsRevision, playStats: library.playStats,
+                                 sortOrder: sortOrder), initial: true) { _, inputs in
+            #if DEBUG
+            let interval = PlaybackUITrace.signposter.beginInterval("MacSongTable build rows")
+            defer { PlaybackUITrace.signposter.endInterval("MacSongTable build rows", interval) }
+            #endif
+            let updated = inputs.songs.map { Row(song: $0, plays: inputs.playStats[$0.id]?.playCount ?? 0) }
+            rows = inputs.sortOrder.isEmpty ? updated : updated.sorted(using: inputs.sortOrder)
+            selection.formIntersection(Set(rows.map(\.id)))
+        }
     }
 
     private func play(_ rows: [Row], ids: Set<String>) {
@@ -337,10 +347,19 @@ private struct MacSongTable: View {
 }
 
 private struct MacNowPlaying: View {
-    @EnvironmentObject private var player: FLACPlayer
+    @Environment(FLACPlayer.self) private var player
     @State private var addingToPlaylist = false
+    @State private var backdrop: CGImage?
+
+    private struct BackdropRequest: Hashable {
+        let id: String
+        let modified: Date?
+    }
 
     var body: some View {
+        #if DEBUG
+        let _ = PlaybackUITrace.signposter.emitEvent("MacNowPlaying body")
+        #endif
         GeometryReader { geometry in
             if let song = player.currentSong {
                 ScrollView {
@@ -368,14 +387,19 @@ private struct MacNowPlaying: View {
                 .background {
                     ZStack {
                         Color.black
-                        if let art = player.currentArtwork {
+                        if let art = backdrop {
                             Image(decorative: art, scale: 1).resizable().scaledToFill()
                                 .frame(width: geometry.size.width, height: geometry.size.height)
-                                .clipped().blur(radius: 55).overlay(Color.black.opacity(0.62))
+                                .clipped().overlay(Color.black.opacity(0.62))
                         }
                     }.clipped().accessibilityHidden(true)
                 }
                 .environment(\.colorScheme, .dark)
+                .task(id: BackdropRequest(id: song.id, modified: song.modified)) {
+                    backdrop = nil
+                    let image = await Task.detached(priority: .utility) { song.loadArtworkBackdrop() }.value
+                    if !Task.isCancelled { backdrop = image }
+                }
             } else {
                 ContentUnavailableView("Nothing Playing", systemImage: "music.note")
             }
@@ -405,7 +429,7 @@ private struct MacNowPlaying: View {
                     Button("End of Track") { player.sleepAfterCurrentTrack() }
                 }
                 Menu("ReplayGain", systemImage: "waveform") {
-                    Picker("ReplayGain", selection: $player.replayGainMode) {
+                    Picker("ReplayGain", selection: Binding(get: { player.replayGainMode }, set: { player.replayGainMode = $0 })) {
                         ForEach(ReplayGainMode.allCases, id: \.self) { mode in Text(mode.rawValue.capitalized).tag(mode) }
                     }
                 }
@@ -424,11 +448,8 @@ private struct MacNowPlaying: View {
 }
 
 private struct MacPlayBar: View {
-    @EnvironmentObject private var player: FLACPlayer
+    @Environment(FLACPlayer.self) private var player
     @Environment(\.displayScale) private var displayScale
-    @State private var seekTime: TimeInterval = 0
-    @State private var seeking = false
-    @State private var hoveringScrubber = false
     let openPlayer: () -> Void
 
     var body: some View {
@@ -446,16 +467,7 @@ private struct MacPlayBar: View {
                     }
                     .disabled(player.currentSong == nil)
                     if let song = player.currentSong {
-                        HStack(spacing: 5) {
-                            Text(MusicFormatting.duration(seekTime))
-                            WaveformScrubber(duration: song.duration, amplitudes: player.currentAmplitude,
-                                            currentTime: $seekTime, seeking: $seeking, height: 28) { player.seek(to: $0) }
-                                .background(Color.white.opacity(seeking ? 0.14 : hoveringScrubber ? 0.08 : 0), in: RoundedRectangle(cornerRadius: 4))
-                                .onHover { hoveringScrubber = $0 }
-                            Text(MusicFormatting.duration(song.duration))
-                        }
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                        PlaybackScrubber(song: song, compact: true)
                     }
                 }
                 .frame(minWidth: 175, maxWidth: 340)
@@ -467,14 +479,13 @@ private struct MacPlayBar: View {
         }
         .background(Color(red: 28 / 255, green: 28 / 255, blue: 30 / 255))
         .environment(\.colorScheme, .dark)
-        .onChange(of: player.currentTime, initial: true) { _, time in if !seeking { seekTime = time } }
     }
 
     @ViewBuilder private var nowPlaying: some View {
         if let song = player.currentSong {
             Button(action: openPlayer) {
                 HStack(spacing: 8) {
-                    ArtworkView(artwork: player.currentArtwork, size: 42)
+                    ThumbnailArtworkView(song: song, size: 42)
                     VStack(alignment: .leading, spacing: 3) {
                         Text(song.title).font(.subheadline.weight(.semibold)).lineLimit(1)
                         Text(song.artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)

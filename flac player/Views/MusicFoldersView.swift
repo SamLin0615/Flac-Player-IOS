@@ -7,7 +7,7 @@ import AppKit
 /// Link folders to play from in place (e.g. On My iPhone › VOX), so music
 /// isn't copied into this app a second time.
 struct MusicFoldersView: View {
-    @EnvironmentObject var library: MusicLibrary
+    @Environment(MusicLibrary.self) var library
     @Environment(\.dismiss) private var dismiss
     @State private var showPicker = false
     @State private var errorMessage: String?

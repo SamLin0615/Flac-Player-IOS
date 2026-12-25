@@ -1,6 +1,7 @@
 import Foundation
 import CoreFoundation
 import CoreGraphics
+import CoreImage
 import ImageIO
 import AudioToolbox
 
@@ -40,17 +41,46 @@ struct Song: Identifiable, Hashable, Codable {
     var formatName: String { url.pathExtension.uppercased() }
     private let artworkData: Data?
     var hasArtwork: Bool { artworkData != nil }
-    private static let artworkCache = NSCache<NSData, CGImage>()
-    var cachedArtwork: CGImage? { artworkData.flatMap { Self.artworkCache.object(forKey: $0 as NSData) } }
-    var artwork: CGImage? {
+    private static let artworkCache: NSCache<NSArray, CGImage> = {
+        let cache = NSCache<NSArray, CGImage>()
+        cache.totalCostLimit = 64 * 1024 * 1024
+        return cache
+    }()
+
+    func cachedArtwork(maxPixels: Int? = nil) -> CGImage? {
+        artworkData.flatMap { Self.artworkCache.object(forKey: [$0, maxPixels ?? 0] as NSArray) }
+    }
+
+    func loadArtwork(maxPixels: Int? = nil) -> CGImage? {
         guard let artworkData else { return nil }
-        let key = artworkData as NSData
+        let key = [artworkData, maxPixels ?? 0] as NSArray
         if let image = Self.artworkCache.object(forKey: key) { return image }
-        guard let source = CGImageSourceCreateWithData(artworkData as CFData, nil),
-              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
-        Self.artworkCache.setObject(image, forKey: key)
+        guard let source = CGImageSourceCreateWithData(artworkData as CFData, nil) else { return nil }
+        let image: CGImage?
+        if let maxPixels {
+            image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixels
+            ] as CFDictionary)
+        } else {
+            image = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
+        }
+        guard let image else { return nil }
+        Self.artworkCache.setObject(image, forKey: key, cost: image.bytesPerRow * image.height)
         return image
     }
+
+    #if os(macOS)
+    private static let backdrops = CIContext()
+
+    func loadArtworkBackdrop() -> CGImage? {
+        guard let thumbnail = loadArtwork(maxPixels: 64) else { return nil }
+        let image = CIImage(cgImage: thumbnail)
+        return Self.backdrops.createCGImage(image.clampedToExtent().applyingGaussianBlur(sigma: 5), from: image.extent)
+    }
+    #endif
     let lyrics: String?
     var amplitudeData: [Float] = []
 

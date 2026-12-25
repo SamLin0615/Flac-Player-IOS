@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct PlaylistsListView: View {
-    @EnvironmentObject private var library: MusicLibrary
+    @Environment(MusicLibrary.self) private var library
     @State private var creatingPlaylist = false
     @State private var renamingPlaylist: Playlist?
     @State private var showingRename = false
@@ -46,8 +46,8 @@ struct PlaylistsListView: View {
 }
 
 private struct PlaylistLibraryRow: View {
-    @EnvironmentObject private var library: MusicLibrary
-    @EnvironmentObject private var player: FLACPlayer
+    @Environment(MusicLibrary.self) private var library
+    @Environment(FLACPlayer.self) private var player
     let playlist: Playlist
     let rename: () -> Void
     @State private var addingToPlaylist = false

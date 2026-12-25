@@ -1,8 +1,8 @@
 import SwiftUI
 
 struct ArtistDetailView: View {
-    @EnvironmentObject private var library: MusicLibrary
-    @EnvironmentObject private var player: FLACPlayer
+    @Environment(MusicLibrary.self) private var library
+    @Environment(FLACPlayer.self) private var player
     let artist: String
 
     private var albums: [Album] { library.albums.filter { $0.artist == artist } }

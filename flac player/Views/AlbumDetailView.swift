@@ -1,8 +1,8 @@
 import SwiftUI
 
 struct AlbumDetailView: View {
-    @EnvironmentObject private var library: MusicLibrary
-    @EnvironmentObject private var player: FLACPlayer
+    @Environment(MusicLibrary.self) private var library
+    @Environment(FLACPlayer.self) private var player
     let album: Album
 
     private var currentAlbum: Album { library.albums.first { $0.id == album.id } ?? album }
@@ -11,7 +11,7 @@ struct AlbumDetailView: View {
     var body: some View {
         List {
             VStack(spacing: 8) {
-                ArtworkView(artwork: currentAlbum.artwork, size: 240)
+                ThumbnailArtworkView(song: currentAlbum.artworkSong, size: 240)
                     .shadow(color: .black.opacity(0.18), radius: 16, y: 8)
                     .padding(.bottom, 8)
                 Text(currentAlbum.title).font(.title2.weight(.semibold)).multilineTextAlignment(.center)

@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct AddToPlaylistView: View {
-    @EnvironmentObject private var library: MusicLibrary
+    @Environment(MusicLibrary.self) private var library
     @Environment(\.dismiss) private var dismiss
     let songs: [Song]
     @State private var creatingPlaylist = false

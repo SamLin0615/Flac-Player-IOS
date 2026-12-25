@@ -1,8 +1,8 @@
 import SwiftUI
 
 struct SearchView: View {
-    @EnvironmentObject private var library: MusicLibrary
-    @EnvironmentObject private var player: FLACPlayer
+    @Environment(MusicLibrary.self) private var library
+    @Environment(FLACPlayer.self) private var player
     @State private var query = ""
 
     private var term: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -27,7 +27,7 @@ struct SearchView: View {
                     Section("Albums") {
                         ForEach(albums) { album in
                             NavigationLink { AlbumDetailView(album: album) } label: {
-                                HStack { ArtworkView(artwork: album.artwork); VStack(alignment: .leading) { Text(album.title); Text(album.artist).font(.caption).foregroundStyle(.secondary) } }
+                                HStack { ThumbnailArtworkView(song: album.artworkSong); VStack(alignment: .leading) { Text(album.title); Text(album.artist).font(.caption).foregroundStyle(.secondary) } }
                             }.collectionActions(album.songs)
                         }
                     }

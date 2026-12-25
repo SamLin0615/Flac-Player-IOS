@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct QueueView: View {
-    @EnvironmentObject private var player: FLACPlayer
+    @Environment(FLACPlayer.self) private var player
     @Environment(\.dismiss) private var dismiss
     #if os(macOS)
     @State private var selection: Set<UUID> = []

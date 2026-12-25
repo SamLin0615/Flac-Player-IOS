@@ -1,14 +1,20 @@
 import Foundation
-import Combine
+import Observation
 
-class MusicLibrary: ObservableObject {
-    @Published var songs: [Song] = [] { didSet { rebuildGroups() } }
-    @Published var playlists: [Playlist] = []
-    @Published var newTracksAdded = 0
-    @Published private(set) var playStats: [String: PlayStats] = [:]
-    @Published private(set) var folders: [MusicFolder] = []
-    @Published private(set) var folderSongCounts: [UUID: Int] = [:]
-    @Published private(set) var isScanning = false
+@Observable
+class MusicLibrary {
+    var songs: [Song] {
+        get { _ = songsRevision; return indexedSongs }
+        set { indexedSongs = newValue; rebuildGroups(); songsRevision &+= 1 }
+    }
+    @ObservationIgnored private var indexedSongs: [Song] = []
+    private(set) var songsRevision = 0
+    var playlists: [Playlist] = []
+    var newTracksAdded = 0
+    private(set) var playStats: [String: PlayStats] = [:]
+    private(set) var folders: [MusicFolder] = []
+    private(set) var folderSongCounts: [UUID: Int] = [:]
+    private(set) var isScanning = false
     var onScanFinished: (() -> Void)?
     private let folderStore = MusicFolderStore()
     private let scanQueue = DispatchQueue(label: "library.scan", qos: .userInitiated)
@@ -171,7 +177,7 @@ class MusicLibrary: ObservableObject {
                 }
                 return Album(id: key, title: key.title, artist: key.artist,
                              year: sorted.compactMap { $0.year }.first,
-                             artwork: sorted.compactMap { $0.artwork }.first, songs: sorted)
+                             artworkSong: sorted.first { $0.hasArtwork }, songs: sorted)
             }.sorted {
                 let left = $0.songs.first, right = $1.songs.first
                 let a = left?.albumArtistSort ?? $0.artist, b = right?.albumArtistSort ?? $1.artist

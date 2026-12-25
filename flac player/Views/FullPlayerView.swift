@@ -2,10 +2,8 @@ import SwiftUI
 
 #if os(iOS)
 struct FullPlayerView: View {
-    @EnvironmentObject private var player: FLACPlayer
+    @Environment(FLACPlayer.self) private var player
     @Environment(\.dismiss) private var dismiss
-    @State private var seekTime: TimeInterval = 0
-    @State private var seeking = false
     @State private var showingQueue = false
     @State private var showingEQ = false
     @State private var showingLyrics = false
@@ -29,9 +27,6 @@ struct FullPlayerView: View {
     var body: some View {
         playerContent
             .playbackErrorBanner(player.playbackError)
-            .onAppear { seekTime = player.currentTime }
-            .onChange(of: player.currentTime) { _, time in if !seeking { seekTime = time } }
-            .onChange(of: player.currentSong?.id) { _, _ in seeking = false; seekTime = player.currentTime }
             .sheet(isPresented: $showingQueue) { QueueView().playerSheetIndicator() }
             .popover(isPresented: $showingEQ) { EQPresetBrowser().playerSheetIndicator() }
             .sheet(isPresented: $showingLyrics) { if let song = player.currentSong { LyricsView(song: song).playerSheetIndicator() } }
@@ -76,17 +71,7 @@ struct FullPlayerView: View {
                         }
                         .contentShape(Rectangle())
                         .gesture(playerDrag(.upperPlayer))
-                        VStack(spacing: 0) {
-                            WaveformScrubber(duration: song.duration, amplitudes: player.currentAmplitude,
-                                            currentTime: $seekTime, seeking: $seeking, height: 16,
-                                            playedColor: .white, unplayedColor: .white.opacity(0.28),
-                                            minimumHitHeight: 44) { player.seek(to: $0) }
-                            HStack {
-                                Text(MusicFormatting.duration(seekTime))
-                                Spacer()
-                                Text("−" + MusicFormatting.duration(max(0, song.duration - seekTime)))
-                            }.font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
-                        }
+                        PlaybackScrubber(song: song, compact: false)
                         transport
                         volumeAndOutput
                         HStack(spacing: 8) {
@@ -190,9 +175,9 @@ struct FullPlayerView: View {
         @State private var artwork: CGImage?
 
         var body: some View {
-            content(artwork ?? song.cachedArtwork).task {
-                guard song.hasArtwork, song.cachedArtwork == nil else { return }
-                let image = await Task.detached(priority: .userInitiated) { [song] in song.artwork }.value
+            content(artwork ?? song.cachedArtwork()).task {
+                guard song.hasArtwork, song.cachedArtwork() == nil else { return }
+                let image = await Task.detached(priority: .userInitiated) { [song] in song.loadArtwork() }.value
                 if !Task.isCancelled { artwork = image }
             }
         }
@@ -260,7 +245,7 @@ struct FullPlayerView: View {
                 Button("End of Track") { player.sleepAfterCurrentTrack() }
             }
             Menu("ReplayGain", systemImage: "waveform") {
-                Picker("ReplayGain", selection: $player.replayGainMode) {
+                Picker("ReplayGain", selection: Binding(get: { player.replayGainMode }, set: { player.replayGainMode = $0 })) {
                     ForEach(ReplayGainMode.allCases, id: \.self) { mode in Text(mode.rawValue.capitalized).tag(mode) }
                 }
             }
@@ -275,6 +260,51 @@ struct FullPlayerView: View {
     }
 }
 #endif
+
+struct PlaybackScrubber: View {
+    @Environment(FLACPlayer.self) private var player
+    @State private var seekTime: TimeInterval = 0
+    @State private var seeking = false
+    @State private var hovering = false
+    let song: Song
+    let compact: Bool
+
+    var body: some View {
+        #if DEBUG
+        let _ = PlaybackUITrace.signposter.emitEvent("PlaybackScrubber body")
+        #endif
+        Group {
+            if compact {
+                HStack(spacing: 5) {
+                    Text(MusicFormatting.duration(seekTime))
+                    waveform
+                        .background(Color.white.opacity(seeking ? 0.14 : hovering ? 0.08 : 0), in: RoundedRectangle(cornerRadius: 4))
+                        .onHover { hovering = $0 }
+                    Text(MusicFormatting.duration(song.duration))
+                }.font(.caption.monospacedDigit())
+            } else {
+                VStack(spacing: 0) {
+                    waveform
+                    HStack {
+                        Text(MusicFormatting.duration(seekTime))
+                        Spacer()
+                        Text("−" + MusicFormatting.duration(max(0, song.duration - seekTime)))
+                    }.font(.caption2.monospacedDigit())
+                }
+            }
+        }
+        .foregroundStyle(.secondary)
+        .onChange(of: player.currentTime, initial: true) { _, time in if !seeking { seekTime = time } }
+        .onChange(of: song.id) { _, _ in seeking = false; seekTime = player.currentTime }
+    }
+
+    private var waveform: some View {
+        WaveformScrubber(duration: song.duration, amplitudes: player.currentAmplitude,
+                         currentTime: $seekTime, seeking: $seeking, height: compact ? 28 : 16,
+                         playedColor: .white, unplayedColor: .white.opacity(0.28),
+                         minimumHitHeight: compact ? 28 : 44) { player.seek(to: $0) }
+    }
+}
 
 struct WaveformScrubber: View {
     let duration: TimeInterval

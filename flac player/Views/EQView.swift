@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct EQView: View {
-    @EnvironmentObject private var player: FLACPlayer
+    @Environment(FLACPlayer.self) private var player
     @EnvironmentObject private var presets: EQPresetManager
     @Environment(\.dismiss) private var dismiss
     @State private var selectedBand = 0
@@ -32,14 +32,14 @@ struct EQView: View {
                     Divider()
                     VStack(alignment: .leading, spacing: 12) {
                         Text("ReplayGain").font(.headline)
-                        Picker("ReplayGain Mode", selection: $player.replayGainMode) {
+                        Picker("ReplayGain Mode", selection: Binding(get: { player.replayGainMode }, set: { player.replayGainMode = $0 })) {
                             ForEach(ReplayGainMode.allCases, id: \.self) { Text($0.rawValue.capitalized).tag($0) }
                         }.pickerStyle(.segmented)
                         HStack {
                             Text("ReplayGain Preamp"); Spacer()
                             Text(String(format: "%+.1f dB", player.replayGainPreampDB)).monospacedDigit()
                         }
-                        Slider(value: $player.replayGainPreampDB, in: -12...6, step: 0.5).accessibilityLabel("ReplayGain preamp")
+                        Slider(value: Binding(get: { player.replayGainPreampDB }, set: { player.replayGainPreampDB = $0 }), in: -12...6, step: 0.5).accessibilityLabel("ReplayGain preamp")
                         Text("Tagged tracks only. Peak tags limit gain to prevent clipping.").font(.caption).foregroundStyle(.secondary)
                     }
                 }.padding()
@@ -126,7 +126,7 @@ struct EQView: View {
 }
 
 private struct EQBandCard: View {
-    @EnvironmentObject private var player: FLACPlayer
+    @Environment(FLACPlayer.self) private var player
     let index: Int
     let selected: Bool
     let select: () -> Void
@@ -157,7 +157,7 @@ private struct EQBandCard: View {
 }
 
 private struct EQResponseGraph: View {
-    @EnvironmentObject private var player: FLACPlayer
+    @Environment(FLACPlayer.self) private var player
     @Binding var selectedBand: Int
 
     private var coefficients: [BiquadCoefficients] {

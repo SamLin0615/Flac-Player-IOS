@@ -3,7 +3,7 @@ import SwiftUI
 import AppKit
 
 struct MacOutputControls: View {
-    @EnvironmentObject private var player: FLACPlayer
+    @Environment(FLACPlayer.self) private var player
     @State private var draggingVolume = false
     @State private var hoveringVolume = false
     @State private var hoveringPicker = false
@@ -121,7 +121,7 @@ struct MacOutputControls: View {
 }
 
 struct HeadphoneQuickPicker: View {
-    @EnvironmentObject private var player: FLACPlayer
+    @Environment(FLACPlayer.self) private var player
     @State private var hovered = false
 
     var body: some View {

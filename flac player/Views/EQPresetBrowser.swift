@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct EQPresetBrowser: View {
-    @EnvironmentObject private var player: FLACPlayer
+    @Environment(FLACPlayer.self) private var player
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
     @State private var showingAdvanced = false

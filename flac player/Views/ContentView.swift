@@ -2,8 +2,8 @@
 import SwiftUI
 
 struct ContentView: View {
-    @EnvironmentObject private var library: MusicLibrary
-    @EnvironmentObject private var player: FLACPlayer
+    @Environment(MusicLibrary.self) private var library
+    @Environment(FLACPlayer.self) private var player
     @State private var showingPlayer = false
     @State private var tab: Page = .library
     @State private var libraryPath: [Destination] = []

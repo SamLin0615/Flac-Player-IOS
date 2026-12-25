@@ -1,5 +1,4 @@
 import Foundation
-import CoreGraphics
 
 struct Album: Identifiable {
     struct ID: Hashable {
@@ -11,6 +10,6 @@ struct Album: Identifiable {
     let title: String
     let artist: String
     let year: Int?
-    let artwork: CGImage?
+    let artworkSong: Song?
     let songs: [Song]
 }

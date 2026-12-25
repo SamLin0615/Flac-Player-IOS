@@ -39,7 +39,7 @@ struct ArtworkView: View {
 }
 
 struct SongRow: View {
-    @EnvironmentObject private var player: FLACPlayer
+    @Environment(FLACPlayer.self) private var player
     let song: Song
     var showTrackNumber = false
 
@@ -51,7 +51,7 @@ struct SongRow: View {
                 Text(song.trackNumber.map(String.init) ?? "–")
                     .font(.caption.monospacedDigit()).foregroundStyle(.secondary).frame(width: 24)
             }
-            SongRowArtwork(song: song).id(song.id)
+            ThumbnailArtworkView(song: song, size: 48).id(song.id)
             VStack(alignment: .leading, spacing: 4) {
                 Text(song.title).font(.body.weight(.medium))
                     .foregroundStyle(isCurrent ? Color.accentColor : Color.primary).lineLimit(1)
@@ -71,23 +71,31 @@ struct SongRow: View {
     }
 }
 
-private struct SongRowArtwork: View {
-    let song: Song
-    @State private var artwork: CGImage?
+struct ThumbnailArtworkView: View {
+    let song: Song?
+    var size: CGFloat = 56
+    @Environment(\.displayScale) private var displayScale
+    @State private var loaded: (Request, CGImage)?
+
+    private struct Request: Equatable {
+        let id: String?
+        let modified: Date?
+        let pixels: Int
+    }
 
     var body: some View {
-        ArtworkView(artwork: artwork ?? song.cachedArtwork, size: 48)
-            .task(id: song.modified) {
-                artwork = nil
-                guard song.hasArtwork, song.cachedArtwork == nil else { return }
-                let image = await Task.detached(priority: .utility) { [song] in song.artwork }.value
-                if !Task.isCancelled { artwork = image }
+        let request = Request(id: song?.id, modified: song?.modified, pixels: max(1, Int((size * displayScale).rounded(.up))))
+        ArtworkView(artwork: loaded?.0 == request ? loaded?.1 : song?.cachedArtwork(maxPixels: request.pixels), size: size)
+            .task(id: request) {
+                guard let song, song.hasArtwork else { return }
+                let image = await Task.detached(priority: .utility) { song.loadArtwork(maxPixels: request.pixels) }.value
+                if !Task.isCancelled, let image { loaded = (request, image) }
             }
     }
 }
 
 struct CollectionPlaybackHeader: View {
-    @EnvironmentObject private var player: FLACPlayer
+    @Environment(FLACPlayer.self) private var player
     let songs: [Song]
 
     var body: some View {
@@ -106,9 +114,12 @@ struct CollectionPlaybackHeader: View {
 struct AlbumCard: View {
     let album: Album
     var body: some View {
+        #if DEBUG
+        let _ = PlaybackUITrace.signposter.emitEvent("AlbumCard body")
+        #endif
         VStack(alignment: .leading, spacing: 4) {
             GeometryReader { geometry in
-                ArtworkView(artwork: album.artwork, size: geometry.size.width)
+                ThumbnailArtworkView(song: album.artworkSong, size: geometry.size.width)
             }.aspectRatio(1, contentMode: .fit)
             Text(album.title).font(.subheadline.weight(.semibold)).lineLimit(1)
             Text(album.artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
@@ -125,7 +136,7 @@ enum MusicFormatting {
 }
 
 private struct SongActions: ViewModifier {
-    @EnvironmentObject private var player: FLACPlayer
+    @Environment(FLACPlayer.self) private var player
     let song: Song
     let allowsQueueSwipes: Bool
     @State private var addingToPlaylist = false
@@ -154,7 +165,7 @@ private struct SongActions: ViewModifier {
 }
 
 private struct CollectionActions<Extra: View>: ViewModifier {
-    @EnvironmentObject private var player: FLACPlayer
+    @Environment(FLACPlayer.self) private var player
     let songs: [Song]
     @ViewBuilder let extra: () -> Extra
     @State private var addingToPlaylist = false
@@ -183,7 +194,7 @@ extension View {
 }
 
 struct SongListView: View {
-    @EnvironmentObject private var player: FLACPlayer
+    @Environment(FLACPlayer.self) private var player
     let title: String
     let songs: [Song]
 

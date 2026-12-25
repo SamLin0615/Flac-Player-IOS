@@ -7,21 +7,19 @@ import UIKit
 
 @main
 struct flac_playerApp: App {
-    @StateObject private var library = MusicLibrary()
-    @StateObject private var player = FLACPlayer()
+    @State private var library = MusicLibrary()
+    @State private var player = FLACPlayer()
     @StateObject private var presets = EQPresetManager()
     #if os(macOS)
     @FocusedValue(\.macLibraryActions) private var macLibraryActions
-    @AppStorage("MacLibraryWindowWidth") private var windowWidth = 1060.0
-    @AppStorage("MacLibraryWindowHeight") private var windowHeight = 720.0
     #endif
 
     var body: some Scene {
         WindowGroup {
             platformRoot
                 .playbackErrorBanner(player.playbackError)
-                .environmentObject(library)
-                .environmentObject(player)
+                .environment(library)
+                .environment(player)
                 .environmentObject(presets)
                 .onAppear {
                     let library = self.library
@@ -63,7 +61,7 @@ struct flac_playerApp: App {
                 #endif
         }
         #if os(macOS)
-        .defaultSize(width: windowWidth, height: windowHeight)
+        .defaultSize(width: 1060, height: 720)
         .commands {
             CommandMenu("Controls") {
                 Button(player.isPlaying ? "Pause" : "Play") { player.togglePlayPause() }

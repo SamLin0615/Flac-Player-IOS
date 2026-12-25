@@ -1,8 +1,8 @@
 import SwiftUI
 
 struct PlaylistDetailView: View {
-    @EnvironmentObject private var library: MusicLibrary
-    @EnvironmentObject private var player: FLACPlayer
+    @Environment(MusicLibrary.self) private var library
+    @Environment(FLACPlayer.self) private var player
     let playlist: Playlist
     @State private var addingSongs = false
 
@@ -41,7 +41,7 @@ struct PlaylistDetailView: View {
 }
 
 struct LibrarySongPicker: View {
-    @EnvironmentObject private var library: MusicLibrary
+    @Environment(MusicLibrary.self) private var library
     @Environment(\.dismiss) private var dismiss
     let playlist: Playlist
     @State private var search = ""

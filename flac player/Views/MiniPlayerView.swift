@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct MiniPlayerView: View {
-    @EnvironmentObject private var player: FLACPlayer
+    @Environment(FLACPlayer.self) private var player
     let openPlayer: () -> Void
     #if os(iOS)
     @GestureState private var drag = PlayerDragPolicy()
@@ -11,17 +11,12 @@ struct MiniPlayerView: View {
         if let song = player.currentSong {
             VStack(spacing: 0) {
                 #if os(iOS)
-                GeometryReader { geometry in
-                    Rectangle().fill(Color.accentColor)
-                        .frame(width: geometry.size.width * min(1, max(0, player.currentTime / max(song.duration, 1))))
-                }
-                .frame(height: 2)
-                .accessibilityHidden(true)
+                MiniPlayerProgress(duration: song.duration)
                 #endif
                 HStack(spacing: 8) {
                     Button(action: openPlayer) {
                         HStack(spacing: 10) {
-                            ArtworkView(artwork: player.currentArtwork, size: 40)
+                            ThumbnailArtworkView(song: song, size: 40)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(song.title).font(.subheadline.weight(.semibold)).lineLimit(1)
                                 Text(song.artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
@@ -41,8 +36,7 @@ struct MiniPlayerView: View {
                     #endif
                 }.padding(.horizontal).padding(.vertical, 6)
                 #if os(macOS)
-                ProgressView(value: min(1, max(0, player.currentTime / max(song.duration, 1))))
-                    .tint(.accentColor).frame(height: 2).accessibilityHidden(true)
+                MiniPlayerProgress(duration: song.duration)
                 #endif
             }
             #if os(iOS)
@@ -70,6 +64,22 @@ struct MiniPlayerView: View {
             .accessibilityAction(named: Text("Previous track")) { player.swipeTrack(forward: false) }
             #endif
         }
+    }
+}
+
+private struct MiniPlayerProgress: View {
+    @Environment(FLACPlayer.self) private var player
+    let duration: TimeInterval
+
+    var body: some View {
+        let fraction = min(1, max(0, player.currentTime / max(duration, 1)))
+        #if os(iOS)
+        GeometryReader { geometry in
+            Rectangle().fill(Color.accentColor).frame(width: geometry.size.width * fraction)
+        }.frame(height: 2).accessibilityHidden(true)
+        #else
+        ProgressView(value: fraction).tint(.accentColor).frame(height: 2).accessibilityHidden(true)
+        #endif
     }
 }
 

@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import Observation
 import CoreGraphics
 import AudioToolbox
 import MediaPlayer
@@ -131,7 +132,8 @@ private final class PlaybackContext: @unchecked Sendable {
 }
 
 @MainActor
-final class FLACPlayer: ObservableObject {
+@Observable
+final class FLACPlayer {
     private final class RenderBinding {
         private let context = Atomic<UnsafeRawPointer?>(nil)
         private let activeCallbacks = Atomic<Int>(0)
@@ -158,31 +160,35 @@ final class FLACPlayer: ObservableObject {
         }
     }
 
-    @Published private(set) var playbackError: String?
-    @Published private(set) var signalPath: SignalPath?
-    @Published private(set) var isPlaying = false
-    @Published private(set) var currentSong: Song?
-    @Published private(set) var currentArtwork: CGImage?
-    @Published private(set) var currentIndex: Int?
-    @Published private(set) var queue: [Song] = []
-    @Published private(set) var currentTime: TimeInterval = 0
-    @Published private(set) var currentAmplitude: [Float] = []
-    @Published var shuffleEnabled = false {
+    private(set) var playbackError: String?
+    private(set) var signalPath: SignalPath?
+    private(set) var isPlaying = false
+    private(set) var currentSong: Song? {
+        get { access(keyPath: \.currentSong); return selectedSong }
+        set { withMutation(keyPath: \.currentSong) { selectedSong = newValue } }
+    }
+    @ObservationIgnored private var selectedSong: Song?
+    private(set) var currentArtwork: CGImage?
+    private(set) var currentIndex: Int?
+    private(set) var queue: [Song] = []
+    private(set) var currentTime: TimeInterval = 0
+    private(set) var currentAmplitude: [Float] = []
+    var shuffleEnabled = false {
         didSet {
             requireMain()
             if oldValue != shuffleEnabled && !changingQueue { reorderForShuffle(); persistSession() }
         }
     }
-    @Published var repeatMode: RepeatMode = .off { didSet { requireMain(); persistSession() } }
-    @Published var replayGainMode: ReplayGainMode {
+    var repeatMode: RepeatMode = .off { didSet { requireMain(); persistSession() } }
+    var replayGainMode: ReplayGainMode {
         didSet { requireMain(); UserDefaults.standard.set(replayGainMode.rawValue, forKey: "ReplayGainMode"); publishReplayGain() }
     }
-    @Published var replayGainPreampDB: Double {
+    var replayGainPreampDB: Double {
         didSet { requireMain(); UserDefaults.standard.set(replayGainPreampDB, forKey: "ReplayGainPreampDB"); publishReplayGain() }
     }
-    @Published private(set) var currentEQPresetID: UUID?
-    @Published private(set) var sleepTimerEndDate: Date?
-    @Published private(set) var sleepAtEndOfTrack = false
+    private(set) var currentEQPresetID: UUID?
+    private(set) var sleepTimerEndDate: Date?
+    private(set) var sleepAtEndOfTrack = false
     private let logger = Logger(subsystem: "sam.flac-player", category: "Playback")
     private(set) var originalQueue: [Song] = []
     var onTrackPlayed: ((Song) -> Void)? { didSet { requireMain() } }
@@ -197,9 +203,9 @@ final class FLACPlayer: ObservableObject {
     private let renderBinding = RenderBinding()
     private var rateConverter: AudioComponentInstance?
     private var unitRenderRate: Double?
-    @Published private(set) var headphoneEQSelection: HeadphoneEQ.Selection?
-    @Published private(set) var headphoneEQError: String?
-    @Published private(set) var headphoneEQGroups: [HeadphoneEQ.Group] = []
+    private(set) var headphoneEQSelection: HeadphoneEQ.Selection?
+    private(set) var headphoneEQError: String?
+    private(set) var headphoneEQGroups: [HeadphoneEQ.Group] = []
     private var headphoneEQ: HeadphoneEQ?
     private let presetWatcher = PresetFolderWatcher()
     private var presetLoad: Task<Void, Never>?
@@ -209,11 +215,11 @@ final class FLACPlayer: ObservableObject {
             try? JSONDecoder().decode([String: HeadphoneEQ.Choice].self, from: $0)
         } ?? [:]
     #if os(macOS)
-    @Published private(set) var isSwitchingOutput = false
-    @Published private(set) var outputNotice: String?
-    @Published private(set) var retryingOutputName: String?
-    @Published private(set) var onlyEQIsRunning = false
-    @Published private var onlyEQExcludesPlayer = false
+    private(set) var isSwitchingOutput = false
+    private(set) var outputNotice: String?
+    private(set) var retryingOutputName: String?
+    private(set) var onlyEQIsRunning = false
+    private var onlyEQExcludesPlayer = false
     private var failedOutputName: String?
     private var probeSchedule = OutputPolicy.ProbeSchedule()
     private var probeTask: Task<Void, Never>?
@@ -244,7 +250,7 @@ final class FLACPlayer: ObservableObject {
     private var seekTask: Task<Void, Never>?
     private var pauseTask: Task<Void, Never>?
     private var rampDownTask: Task<Void, Never>?
-    private weak var rampDownContext: PlaybackContext?
+    @ObservationIgnored private weak var rampDownContext: PlaybackContext?
     private struct WaveformRequest: Hashable {
         let id: String
         let url: URL
@@ -273,15 +279,16 @@ final class FLACPlayer: ObservableObject {
     private var endOfTrackWork: DispatchWorkItem?
     private var lastPersist = Date.distantPast
 
-    var eqFrequencies: [Double] { eqEngine.bandFreqs }
-    var eqGains: [Double] { eqEngine.bandGains }
-    var eqQs: [Double] { eqEngine.bandQs }
+    private var eqRevision = 0
+    var eqFrequencies: [Double] { _ = eqRevision; return eqEngine.bandFreqs }
+    var eqGains: [Double] { _ = eqRevision; return eqEngine.bandGains }
+    var eqQs: [Double] { _ = eqRevision; return eqEngine.bandQs }
     var eqBandsCount: Int { eqEngine.bandCount }
-    var isEQBypassed: Bool { eqEngine.bypassed }
-    var preampGainDB: Double { eqEngine.preampGainDB }
-    var effectivePreampDB: Double { eqEngine.effectivePreampDB }
-    var autoPreamp: Bool { eqEngine.autoPreamp }
-    var eqSampleRate: Double { eqEngine.sampleRate }
+    var isEQBypassed: Bool { _ = eqRevision; return eqEngine.bypassed }
+    var preampGainDB: Double { _ = eqRevision; return eqEngine.preampGainDB }
+    var effectivePreampDB: Double { _ = eqRevision; return eqEngine.effectivePreampDB }
+    var autoPreamp: Bool { _ = eqRevision; return eqEngine.autoPreamp }
+    var eqSampleRate: Double { _ = eqRevision; return eqEngine.sampleRate }
     var eqBandTypes: [EQFilterType] { eqEngine.bandTypes }
     var upcomingSongs: [Song] {
         guard let index = currentIndex else { return [] }
@@ -409,18 +416,19 @@ final class FLACPlayer: ObservableObject {
     }
 
     #if os(macOS)
-    var outputDevices: [MacOutputDevice] { output.devices }
-    var manualOutputUID: String? { output.manualUID }
-    var selectedOutputName: String? { output.device?.name }
+    private var outputRevision = 0
+    var outputDevices: [MacOutputDevice] { _ = outputRevision; return output.devices }
+    var manualOutputUID: String? { _ = outputRevision; return output.manualUID }
+    var selectedOutputName: String? { _ = outputRevision; return output.device?.name }
     var savedOutputName: String? {
         guard let uid = manualOutputUID else { return nil }
         return UserDefaults.standard.string(forKey: "MacOutputName.\(uid)")
     }
-    var exclusiveOutputEnabled: Bool { output.exclusiveEnabled }
-    var releasePausedOutput: Bool { output.releaseWhenPaused }
-    var muteOtherOutputs: Bool { output.muteOtherOutputs }
-    var hardwareVolume: Double? { output.hardwareVolume }
-    var hardwareMute: Bool? { output.hardwareMute }
+    var exclusiveOutputEnabled: Bool { _ = outputRevision; return output.exclusiveEnabled }
+    var releasePausedOutput: Bool { _ = outputRevision; return output.releaseWhenPaused }
+    var muteOtherOutputs: Bool { _ = outputRevision; return output.muteOtherOutputs }
+    var hardwareVolume: Double? { _ = outputRevision; return output.hardwareVolume }
+    var hardwareMute: Bool? { _ = outputRevision; return output.hardwareMute }
 
     func selectOutput(_ uid: String?) {
         if let uid, let device = output.devices.first(where: { $0.uid == uid }) {
@@ -447,7 +455,7 @@ final class FLACPlayer: ObservableObject {
     }
     func setMuteOtherOutputs(_ enabled: Bool) {
         output.setMuteOtherOutputs(enabled)
-        objectWillChange.send()
+        outputRevision &+= 1
     }
     func restoreAllOutputs() {
         pause(releaseOutput: false)
@@ -496,7 +504,7 @@ final class FLACPlayer: ObservableObject {
            savedOutputName != name {
             UserDefaults.standard.set(name, forKey: "MacOutputName.\(uid)")
         }
-        objectWillChange.send()
+        outputRevision &+= 1
         refreshHeadphoneEQSelection()
         if changed, let index = currentIndex, queue.indices.contains(index), isAvailable(queue[index]), output.device != nil {
             prepare(index: index, position: currentTime, autoplay: resume, continuingPlay: true, forceOutputRebuild: true)
@@ -667,6 +675,7 @@ final class FLACPlayer: ObservableObject {
         if selection != headphoneEQSelection {
             headphoneEQSelection = selection
             eqEngine.setImportedEQ(bands: selection?.bands, preampDB: selection?.preampDB ?? 0)
+            eqRevision &+= 1
         }
         publishSignalPath()
     }
@@ -688,6 +697,8 @@ final class FLACPlayer: ObservableObject {
     }
 
     var headphoneEQWarning: String? {
+        _ = outputRevision
+        _ = eqRevision
         guard let device = output.device else { return nil }
         let appliesEQ = !eqEngine.bypassed && (headphoneEQSelection?.altersSignal ??
             (eqEngine.effectivePreampDB != 0 || eqEngine.bandGains.contains { $0 != 0 }))
@@ -1348,6 +1359,7 @@ final class FLACPlayer: ObservableObject {
         self.context = context
         contextQueueID = queueID
         eqEngine.setSampleRate(song.sampleRate)
+        eqRevision &+= 1
         eqEngine.reset()
         publishReplayGain()
         if unitRenderRate == nil {
@@ -1688,6 +1700,10 @@ final class FLACPlayer: ObservableObject {
         }
     }
     private func refreshPlaybackUI() {
+        #if DEBUG
+        let interval = PlaybackUITrace.signposter.beginInterval("Playback UI tick")
+        defer { PlaybackUITrace.signposter.endInterval("Playback UI tick", interval) }
+        #endif
         if hasSelectedContext, let context {
             currentTime = Double(context.transport.position) / context.sampleRate
             logRenderDiagnostics(context)
@@ -1734,10 +1750,10 @@ final class FLACPlayer: ObservableObject {
 
     private func requestArtwork(for song: Song) {
         artworkTask?.cancel()
-        currentArtwork = song.cachedArtwork
+        currentArtwork = song.cachedArtwork()
         guard song.hasArtwork, currentArtwork == nil else { return }
         artworkTask = Task { [weak self] in
-            let artwork = await Task.detached(priority: .userInitiated) { song.artwork }.value
+            let artwork = await Task.detached(priority: .userInitiated) { song.loadArtwork() }.value
             guard !Task.isCancelled, let self, self.currentSong?.id == song.id else { return }
             self.currentArtwork = artwork
             if let artwork { NowPlayingManager.shared.setArtwork(artwork) }
@@ -1856,20 +1872,23 @@ final class FLACPlayer: ObservableObject {
 
     func setEQBand(index: Int, frequency: Double? = nil, gainDB: Double? = nil, q: Double? = nil) {
         requireMain(); eqEngine.updateBand(index: index, frequency: frequency, gainDB: gainDB, q: q); currentEQPresetID = nil
+        eqRevision &+= 1
         publishSignalPath()
     }
     func updateEQBand(index: Int, frequency: Double, gainDB: Double, q: Double) { setEQBand(index: index, frequency: frequency, gainDB: gainDB, q: q) }
-    func setEQBypass(_ bypass: Bool) { requireMain(); objectWillChange.send(); eqEngine.setBypass(bypass); publishSignalPath() }
-    func setPreampGain(_ gain: Double) { requireMain(); objectWillChange.send(); eqEngine.preampGainDB = gain; publishSignalPath() }
-    func setAutoPreamp(_ enabled: Bool) { requireMain(); objectWillChange.send(); eqEngine.autoPreamp = enabled; publishSignalPath() }
+    func setEQBypass(_ bypass: Bool) { requireMain(); eqEngine.setBypass(bypass); eqRevision &+= 1; publishSignalPath() }
+    func setPreampGain(_ gain: Double) { requireMain(); eqEngine.preampGainDB = gain; eqRevision &+= 1; publishSignalPath() }
+    func setAutoPreamp(_ enabled: Bool) { requireMain(); eqEngine.autoPreamp = enabled; eqRevision &+= 1; publishSignalPath() }
     func loadEQPreset(preamp: Double, frequencies: [Double], gains: [Double], qs: [Double]) {
         requireMain(); eqEngine.loadPreset(preamp: preamp, frequencies: frequencies, gains: gains, qs: qs); currentEQPresetID = nil
+        eqRevision &+= 1
         publishSignalPath()
     }
     func apply(preset: EQPreset) {
         if headphoneEQSelection != nil { usePlayerEQForOutput() }
         requireMain(); eqEngine.loadPreset(preamp: preset.preampGainDB, frequencies: preset.frequencies, gains: preset.gains, qs: preset.qs)
         eqEngine.selectedPresetID = preset.id; currentEQPresetID = preset.id
+        eqRevision &+= 1
         publishSignalPath()
     }
 
@@ -1986,3 +2005,9 @@ final class FLACPlayer: ObservableObject {
         prepare(index: index, position: selected == queueTokens[index] && session.position.isFinite ? session.position : 0, autoplay: false)
     }
 }
+
+#if DEBUG
+enum PlaybackUITrace {
+    static let signposter = OSSignposter(subsystem: "sam.flac-player", category: "Playback UI")
+}
+#endif
