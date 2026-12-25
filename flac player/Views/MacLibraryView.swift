@@ -149,7 +149,6 @@ struct MacLibraryView: View {
             }
         }
         .listStyle(.sidebar)
-        .listRowSpacing(2)
     }
 
     private var term: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
