@@ -1,6 +1,7 @@
 #if os(macOS)
 import SwiftUI
 import AppKit
+import os
 
 struct MacLibraryActions {
     let search: () -> Void
@@ -386,7 +387,7 @@ private struct MacSongTable: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
                 .draggable(MacLibraryDrag.encode(selection.contains(row.id) ? rows.filter { selection.contains($0.id) }.map(\.song) : [row.song]))
-                .dropDestination(for: String.self) { values, _ in
+                .dropDestination(for: String.self) { values, _ -> Bool in
                     onReorder?(values.flatMap { MacLibraryDrag.songIDs(from: $0) }, row.id) ?? false
                 }
                 .opacity(row.song.isAvailable ? 1 : 0.5)

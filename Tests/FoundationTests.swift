@@ -927,6 +927,16 @@ final class FoundationTests: XCTestCase {
         }
     }
 
+    func testDownwardDeclickRequestDiscardsStaleCompletion() {
+        let ramp = DeclickRamp()
+        ramp.downwardCompletion.signal()
+
+        ramp.requestDown(frames: 16)
+
+        XCTAssertFalse(ramp.isSilent)
+        XCTAssertEqual(ramp.downwardCompletion.wait(timeout: .now()), .timedOut)
+    }
+
     private func flacMetadata() -> Data {
         let packed = (UInt64(48_000) << 44) | (UInt64(1) << 41) | (UInt64(23) << 36) | UInt64(96_000)
         let stream = [UInt8](repeating: 0, count: 10) +

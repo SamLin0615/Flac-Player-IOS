@@ -1,5 +1,6 @@
 import SwiftUI
 import CoreGraphics
+import os
 
 extension View {
     @ViewBuilder func inlineNavigationTitle() -> some View {

@@ -906,8 +906,7 @@ final class FLACPlayer {
             return
         }
         rampDownContext = context
-        _ = context.declick.downwardCompletion.wait(timeout: .now())
-        context.declick.request(up: false, frames: declickFrames(context))
+        context.declick.requestDown(frames: declickFrames(context))
         let task = Task.detached(priority: .userInitiated) {
             let deadline = DispatchTime.now() + .milliseconds(35)
             while !context.declick.isSilent && context.declick.downwardCompletion.wait(timeout: deadline) == .success {}
@@ -1128,9 +1127,7 @@ final class FLACPlayer {
     }
 
     func clearUpNext() { requireMain(); removeUpcoming(at: IndexSet(integersIn: 0..<upcomingSongs.count)) }
-    #if os(macOS)
     var upcomingQueueIDs: [UUID] { Array(queueTokens.dropFirst((currentIndex ?? queueTokens.count) + 1)) }
-    #endif
     func toggleShuffle() { requireMain(); shuffleEnabled.toggle() }
     func cycleRepeatMode() { requireMain(); repeatMode = repeatMode.next }
     private func reorderForShuffle() {

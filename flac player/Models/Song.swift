@@ -258,10 +258,12 @@ struct Song: Identifiable, Hashable, Codable {
     }
 
     private static func audioFileArtwork(_ file: AudioFileID) -> CGImage? {
-        var data: CFData?
-        var size = UInt32(MemoryLayout<CFData?>.size)
-        guard AudioFileGetProperty(file, kAudioFilePropertyAlbumArtwork, &size, &data) == noErr,
-              let data = data as Data? else { return nil }
-        return FLACMetadataReader.thumbnail(from: data)
+        var data: Unmanaged<CFData>?
+        var size = UInt32(MemoryLayout.size(ofValue: data))
+        let status = withUnsafeMutablePointer(to: &data) {
+            AudioFileGetProperty(file, kAudioFilePropertyAlbumArtwork, &size, UnsafeMutableRawPointer($0))
+        }
+        guard status == noErr, let data else { return nil }
+        return FLACMetadataReader.thumbnail(from: data.takeRetainedValue() as Data)
     }
 }

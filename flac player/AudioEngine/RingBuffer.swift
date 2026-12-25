@@ -113,6 +113,11 @@ final class DeclickRamp: @unchecked Sendable {
         command.publish(Int64(up ? frames : -frames))
     }
 
+    func requestDown(frames: Int) {
+        _ = downwardCompletion.wait(timeout: .now())
+        request(up: false, frames: frames)
+    }
+
     var isSilent: Bool {
         guard let next = command.load(), next.frames < 0 else { return false }
         return completed.load(ordering: .acquiring) == next.generation
