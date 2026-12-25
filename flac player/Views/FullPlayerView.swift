@@ -51,7 +51,7 @@ struct FullPlayerView: View {
                     .gesture(playerDrag(.grabber))
                     if let song = player.currentSong {
                         VStack(spacing: 16) {
-                            playerArtwork(song, width: width)
+                            playerArtwork(width: width)
                             VStack(alignment: .leading, spacing: 8) {
                                 HStack(spacing: 8) {
                                     VStack(alignment: .leading, spacing: 4) {
@@ -127,7 +127,7 @@ struct FullPlayerView: View {
             .background {
                 ZStack {
                     Color.black
-                    if let art = player.currentSong?.artwork {
+                    if let art = player.currentArtwork {
                         Image(decorative: art, scale: 1).resizable().scaledToFill()
                             .frame(width: geometry.size.width, height: geometry.size.height)
                             .clipped().blur(radius: 64).overlay(Color.black.opacity(0.62))
@@ -152,24 +152,24 @@ struct FullPlayerView: View {
         }
     }
 
-    private func playerArtwork(_ song: Song, width: CGFloat) -> some View {
+    private func playerArtwork(width: CGFloat) -> some View {
         let artworkSize = max(0, width - (player.isPlaying ? 32 : 90))
         let offset = drag.horizontal
         let step = artworkSize + 16
         return ZStack {
             if offset != 0, let preview = player.swipePreview(forward: offset < 0) {
-                albumImage(preview, size: artworkSize)
-                    .offset(x: offset + (offset < 0 ? step : -step))
+                PreviewAlbumArt(song: preview) { artwork in albumImage(artwork, size: artworkSize) }
+                    .id(preview.id).offset(x: offset + (offset < 0 ? step : -step))
             }
-            albumImage(song, size: artworkSize).offset(x: offset)
+            albumImage(player.currentArtwork, size: artworkSize).offset(x: offset)
         }
         .frame(maxWidth: .infinity)
         .accessibilityHidden(true)
     }
 
-    private func albumImage(_ song: Song, size: CGFloat) -> some View {
-        return ZStack {
-            if let art = song.artwork {
+    private func albumImage(_ artwork: CGImage?, size: CGFloat) -> some View {
+        ZStack {
+            if let art = artwork {
                 Image(decorative: art, scale: 1).resizable().scaledToFill()
             } else {
                 Color.white.opacity(0.10).overlay { Image(systemName: "music.note").font(.largeTitle) }
@@ -179,6 +179,20 @@ struct FullPlayerView: View {
         .clipShape(RoundedRectangle(cornerRadius: player.isPlaying ? 14 : 22))
         .shadow(color: .black.opacity(0.35), radius: 20, y: 8)
         .animation(.spring(response: 0.38, dampingFraction: 0.8), value: player.isPlaying)
+    }
+
+    private struct PreviewAlbumArt<Content: View>: View {
+        let song: Song
+        @ViewBuilder let content: (CGImage?) -> Content
+        @State private var artwork: CGImage?
+
+        var body: some View {
+            content(artwork ?? song.cachedArtwork).task {
+                guard song.hasArtwork, song.cachedArtwork == nil else { return }
+                let image = await Task.detached(priority: .userInitiated) { [song] in song.artwork }.value
+                if !Task.isCancelled { artwork = image }
+            }
+        }
     }
 
     private func playerDrag(_ surface: PlayerDragPolicy.Surface) -> some Gesture {

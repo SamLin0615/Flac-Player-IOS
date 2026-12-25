@@ -1,3 +1,4 @@
+import Dispatch
 import Synchronization
 
 final class RingBuffer: @unchecked Sendable {
@@ -101,6 +102,7 @@ final class FrameCommand: Sendable {
 final class DeclickRamp: @unchecked Sendable {
     private let command = FrameCommand(0)
     private let completed = Atomic<Int64>(0)
+    let downwardCompletion = DispatchSemaphore(value: 0)
     private var applied: Int64 = 0
     private var gain: Float = 1
     private var step: Float = 0
@@ -140,7 +142,9 @@ final class DeclickRamp: @unchecked Sendable {
         }
         if remaining == 0 && gain == 0 {
             for channel in 0..<channels { (output[channel] + moving).update(repeating: 0, count: frames - moving) }
-            completed.store(applied, ordering: .releasing)
+            if completed.exchange(applied, ordering: .releasing) != applied {
+                downwardCompletion.signal()
+            }
         }
     }
 }

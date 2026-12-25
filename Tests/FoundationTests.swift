@@ -5,6 +5,21 @@ import Synchronization
 import XCTest
 
 final class FoundationTests: XCTestCase {
+    func testSkipGateWaitsForLastInputAndRejectsStalePreparations() {
+        var gate = PlaybackPrepareGate()
+        gate.replace(now: .seconds(1), debounce: true)
+        let first = gate.generation
+        XCTAssertEqual(gate.remaining(for: first, now: .seconds(1)), .milliseconds(200))
+        gate.replace(now: .milliseconds(1_090), debounce: true)
+        let second = gate.generation
+        XCTAssertNil(gate.remaining(for: first, now: .milliseconds(1_200)))
+        XCTAssertEqual(gate.remaining(for: second, now: .milliseconds(1_200)), .milliseconds(90))
+        XCTAssertEqual(gate.remaining(for: second, now: .milliseconds(1_300)), .zero)
+        gate.replace()
+        XCTAssertNil(gate.remaining(for: second, now: .milliseconds(1_300)))
+        XCTAssertEqual(gate.remaining(for: gate.generation, now: .milliseconds(1_300)), .zero)
+    }
+
     func testPlayerDragLocksOnceWithTwoToOneDominance() {
         var drag = PlayerDragPolicy()
         drag.update(x: 9, y: 0)

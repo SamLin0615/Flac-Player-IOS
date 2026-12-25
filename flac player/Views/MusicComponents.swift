@@ -51,7 +51,7 @@ struct SongRow: View {
                 Text(song.trackNumber.map(String.init) ?? "–")
                     .font(.caption.monospacedDigit()).foregroundStyle(.secondary).frame(width: 24)
             }
-            ArtworkView(artwork: song.artwork, size: 48)
+            SongRowArtwork(song: song).id(song.id)
             VStack(alignment: .leading, spacing: 4) {
                 Text(song.title).font(.body.weight(.medium))
                     .foregroundStyle(isCurrent ? Color.accentColor : Color.primary).lineLimit(1)
@@ -68,6 +68,21 @@ struct SongRow: View {
         }
         .padding(.vertical, 4).frame(minHeight: 56).contentShape(Rectangle())
         .opacity(song.isAvailable ? 1 : 0.5)
+    }
+}
+
+private struct SongRowArtwork: View {
+    let song: Song
+    @State private var artwork: CGImage?
+
+    var body: some View {
+        ArtworkView(artwork: artwork ?? song.cachedArtwork, size: 48)
+            .task(id: song.modified) {
+                artwork = nil
+                guard song.hasArtwork, song.cachedArtwork == nil else { return }
+                let image = await Task.detached(priority: .utility) { [song] in song.artwork }.value
+                if !Task.isCancelled { artwork = image }
+            }
     }
 }
 

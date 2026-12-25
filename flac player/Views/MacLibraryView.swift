@@ -346,7 +346,7 @@ private struct MacNowPlaying: View {
             if let song = player.currentSong {
                 ScrollView {
                     VStack(spacing: 16) {
-                        ArtworkView(artwork: song.artwork, size: min(380, max(0, geometry.size.width - 56)))
+                        ArtworkView(artwork: player.currentArtwork, size: min(380, max(0, geometry.size.width - 56)))
                             .gesture(DragGesture(minimumDistance: 30).onEnded { value in
                                 guard abs(value.translation.width) > abs(value.translation.height) else { return }
                                 if value.translation.width < -50 { player.next() }
@@ -369,7 +369,7 @@ private struct MacNowPlaying: View {
                 .background {
                     ZStack {
                         Color.black
-                        if let art = song.artwork {
+                        if let art = player.currentArtwork {
                             Image(decorative: art, scale: 1).resizable().scaledToFill()
                                 .frame(width: geometry.size.width, height: geometry.size.height)
                                 .clipped().blur(radius: 55).overlay(Color.black.opacity(0.62))
@@ -475,7 +475,7 @@ private struct MacPlayBar: View {
         if let song = player.currentSong {
             Button(action: openPlayer) {
                 HStack(spacing: 8) {
-                    ArtworkView(artwork: song.artwork, size: 42)
+                    ArtworkView(artwork: player.currentArtwork, size: 42)
                     VStack(alignment: .leading, spacing: 3) {
                         Text(song.title).font(.subheadline.weight(.semibold)).lineLimit(1)
                         Text(song.artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)

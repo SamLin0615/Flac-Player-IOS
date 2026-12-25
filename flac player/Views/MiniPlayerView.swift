@@ -21,7 +21,7 @@ struct MiniPlayerView: View {
                 HStack(spacing: 8) {
                     Button(action: openPlayer) {
                         HStack(spacing: 10) {
-                            ArtworkView(artwork: song.artwork, size: 40)
+                            ArtworkView(artwork: player.currentArtwork, size: 40)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(song.title).font(.subheadline.weight(.semibold)).lineLimit(1)
                                 Text(song.artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)

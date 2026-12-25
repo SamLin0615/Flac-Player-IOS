@@ -16,7 +16,7 @@ struct IOSOutputBackend: OutputBackend {
         try await AudioSessionManager.shared.configure(for: sampleRate, activate: activate)
     }
     func activate(for sampleRate: Double) async throws { try await AudioSessionManager.shared.configure(for: sampleRate, activate: true) }
-    func pause() {}
+    func pause() { AudioSessionManager.shared.pause() }
     func deactivate() { AudioSessionManager.shared.deactivate() }
     func makeUnit() throws -> AudioComponentInstance { try makeOutputUnit(subtype: kAudioUnitSubType_RemoteIO) }
     func renderRate(for fileRate: Double, unit: AudioComponentInstance) throws -> Double { fileRate }

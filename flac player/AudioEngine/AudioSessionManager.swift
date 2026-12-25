@@ -9,11 +9,16 @@ final class AudioSessionManager {
     private let work = DispatchQueue(label: "flac.audio-session", qos: .userInitiated)
     private var revision = 0
     private(set) var actualSampleRate: Double?
+    private var requestedRate: Double?
 
     func configure(for sampleRate: Double, activate: Bool) async throws {
         try Task.checkCancellation()
         revision += 1
         let request = revision
+        if requestedRate == sampleRate, actualSampleRate != nil {
+            return
+        }
+        requestedRate = nil
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             work.async {
                 do {
@@ -22,8 +27,10 @@ final class AudioSessionManager {
                         do { try session.setCategory(.playback, mode: .default, options: []) }
                         catch { throw PlaybackFailure("Could not configure the audio session.", underlying: error) }
                     }
-                    do { try session.setPreferredSampleRate(sampleRate) }
-                    catch { Self.logFailure("Could not request the file sample rate", error: error) }
+                    if session.preferredSampleRate != sampleRate {
+                        do { try session.setPreferredSampleRate(sampleRate) }
+                        catch { Self.logFailure("Could not request the file sample rate", error: error) }
+                    }
                     continuation.resume()
                 } catch {
                     continuation.resume(throwing: error)
@@ -41,6 +48,7 @@ final class AudioSessionManager {
                 try Task.checkCancellation()
                 guard request == revision else { throw CancellationError() }
                 actualSampleRate = rate
+                requestedRate = sampleRate
                 return
             } catch is CancellationError {
                 throw CancellationError()
@@ -100,6 +108,7 @@ final class AudioSessionManager {
     func deactivate() {
         revision += 1
         actualSampleRate = nil
+        requestedRate = nil
         work.async {
             do { try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation) }
             catch {
@@ -109,9 +118,15 @@ final class AudioSessionManager {
         }
     }
 
+    func pause() {
+        revision += 1
+        requestedRate = nil
+    }
+
     func mediaServicesReset() {
         revision += 1
         actualSampleRate = nil
+        requestedRate = nil
     }
 
     var output: (name: String, route: String, rate: Double?, bluetooth: Bool, airPlay: Bool, volumeAltered: Bool) {

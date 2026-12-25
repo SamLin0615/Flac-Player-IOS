@@ -1,3 +1,4 @@
+import CoreGraphics
 import MediaPlayer
 #if os(macOS)
 import AppKit
@@ -16,7 +17,7 @@ final class NowPlayingManager {
     }
 
     func setNowPlaying(song: Song, elapsed: TimeInterval, isPlaying: Bool, queueIndex: Int, queueCount: Int) {
-        var info: [String: Any] = [
+        let info: [String: Any] = [
             MPMediaItemPropertyTitle: song.title,
             MPMediaItemPropertyArtist: song.artist,
             MPMediaItemPropertyAlbumTitle: song.album,
@@ -26,19 +27,22 @@ final class NowPlayingManager {
             MPNowPlayingInfoPropertyPlaybackQueueIndex: queueIndex,
             MPNowPlayingInfoPropertyPlaybackQueueCount: queueCount
         ]
-        if let art = song.artwork {
-            let size = CGSize(width: art.width, height: art.height)
-            #if os(macOS)
-            let image = NSImage(cgImage: art, size: size)
-            #else
-            let image = UIImage(cgImage: art)
-            #endif
-            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: size) { _ in image }
-        }
         infoCenter.nowPlayingInfo = info
         #if os(macOS)
         infoCenter.playbackState = isPlaying ? .playing : .paused
         #endif
+    }
+
+    func setArtwork(_ artwork: CGImage) {
+        guard var info = infoCenter.nowPlayingInfo else { return }
+        let size = CGSize(width: artwork.width, height: artwork.height)
+        #if os(macOS)
+        let image = NSImage(cgImage: artwork, size: size)
+        #else
+        let image = UIImage(cgImage: artwork)
+        #endif
+        info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: size) { _ in image }
+        infoCenter.nowPlayingInfo = info
     }
 
     func update(elapsed: TimeInterval, isPlaying: Bool) {

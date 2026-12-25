@@ -41,6 +41,7 @@ struct Song: Identifiable, Hashable, Codable {
     private let artworkData: Data?
     var hasArtwork: Bool { artworkData != nil }
     private static let artworkCache = NSCache<NSData, CGImage>()
+    var cachedArtwork: CGImage? { artworkData.flatMap { Self.artworkCache.object(forKey: $0 as NSData) } }
     var artwork: CGImage? {
         guard let artworkData else { return nil }
         let key = artworkData as NSData
