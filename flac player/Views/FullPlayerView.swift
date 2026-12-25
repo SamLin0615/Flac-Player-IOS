@@ -4,6 +4,7 @@ import SwiftUI
 struct FullPlayerView: View {
     @Environment(FLACPlayer.self) private var player
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var typeSize
     @State private var showingQueue = false
     @State private var showingEQ = false
     @State private var showingLyrics = false
@@ -34,7 +35,7 @@ struct FullPlayerView: View {
     private var playerContent: some View {
         GeometryReader { geometry in
             let width = min(geometry.size.width, 600)
-            let tight = geometry.size.height < 650
+            let tight = geometry.size.height < 650 || typeSize.isAccessibilitySize
             let showingPanel = showingQueue || showingLyrics
             VStack(spacing: tight ? 5 : 12) {
                     Button { dismiss() } label: {
@@ -46,7 +47,7 @@ struct FullPlayerView: View {
                     if let song = player.currentSong {
                         VStack(spacing: tight ? 5 : 12) {
                             if !showingPanel {
-                                playerArtwork(width: width, availableHeight: max(0, geometry.size.height - (tight ? 380 : 405)))
+                                playerArtwork(width: width, availableHeight: max(0, geometry.size.height - (typeSize.isAccessibilitySize ? 520 : tight ? 410 : 435)))
                             }
                             VStack(alignment: .leading, spacing: 8) {
                                 HStack(spacing: 8) {
@@ -56,6 +57,8 @@ struct FullPlayerView: View {
                                             .accessibilityAddTraits(.isHeader)
                                         Button { goToArtist(song) } label: {
                                             Text(song.artist).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                                                .frame(minHeight: 44, alignment: .leading)
+                                                .contentShape(Rectangle())
                                         }.buttonStyle(.plain)
                                     }.frame(maxWidth: .infinity, alignment: .leading)
                                     moreMenu
@@ -64,9 +67,14 @@ struct FullPlayerView: View {
                                     HStack {
                                         Button { goToAlbum(song) } label: {
                                             Text(song.album).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                                                .frame(minHeight: 44, alignment: .leading)
+                                                .contentShape(Rectangle())
                                         }.buttonStyle(.plain)
                                         Spacer(minLength: 4)
-                                        if let path = player.signalPath { SignalPathBadge(path: path) }
+                                        if let path = player.signalPath {
+                                            SignalPathBadge(path: path, minimumHeight: 44, plain: true)
+                                                .frame(maxWidth: width * 0.42)
+                                        }
                                     }
                                 }
                             }.frame(maxWidth: .infinity, alignment: .leading)

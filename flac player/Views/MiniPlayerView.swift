@@ -27,7 +27,7 @@ struct MiniPlayerView: View {
                                 Text(song.title).font(.subheadline.weight(.semibold)).lineLimit(1)
                                 if !inline { Text(song.artist).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
                             }.frame(maxWidth: .infinity, alignment: .leading)
-                        }.contentShape(Rectangle())
+                        }.frame(minHeight: 44).contentShape(Rectangle())
                     }.buttonStyle(.plain).accessibilityLabel("Open player: \(song.title), \(song.artist)")
                     #if os(macOS)
                     if let path = player.signalPath { SignalPathBadge(path: path).frame(maxWidth: 260) }
@@ -68,21 +68,17 @@ struct MiniPlayerView: View {
     }
 }
 
+#if os(macOS)
 private struct MiniPlayerProgress: View {
     @Environment(FLACPlayer.self) private var player
     let duration: TimeInterval
 
     var body: some View {
         let fraction = min(1, max(0, player.currentTime / max(duration, 1)))
-        #if os(iOS)
-        GeometryReader { geometry in
-            Rectangle().fill(Color.accentColor).frame(width: geometry.size.width * fraction)
-        }.frame(height: 2).accessibilityHidden(true)
-        #else
         ProgressView(value: fraction).tint(.accentColor).frame(height: 2).accessibilityHidden(true)
-        #endif
     }
 }
+#endif
 
 extension View {
     func playbackErrorBanner(_ message: String?) -> some View {
