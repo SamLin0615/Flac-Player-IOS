@@ -14,7 +14,7 @@ final class AudioSessionManager {
         try Task.checkCancellation()
         revision += 1
         let request = revision
-        let rate: Double? = try await withCheckedThrowingContinuation { continuation in
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             work.async {
                 do {
                     let session = AVAudioSession.sharedInstance()
@@ -24,18 +24,77 @@ final class AudioSessionManager {
                     }
                     do { try session.setPreferredSampleRate(sampleRate) }
                     catch { Self.logFailure("Could not request the file sample rate", error: error) }
-                    if activate {
-                        do { try session.setActive(true) }
-                        catch { throw PlaybackFailure("Could not activate the audio session.", underlying: error) }
-                    }
-                    continuation.resume(returning: activate ? session.sampleRate : nil)
+                    continuation.resume()
                 } catch {
                     continuation.resume(throwing: error)
                 }
             }
         }
         try Task.checkCancellation()
-        if request == revision, let rate { actualSampleRate = rate }
+        guard request == revision else { throw CancellationError() }
+        guard activate else { return }
+        var attempt = 0
+        let delays = [300, 1_000, 2_000]
+        while true {
+            do {
+                let rate = try await activateSession()
+                try Task.checkCancellation()
+                guard request == revision else { throw CancellationError() }
+                actualSampleRate = rate
+                return
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                try Task.checkCancellation()
+                guard request == revision else { throw CancellationError() }
+                guard attempt < delays.count, Self.isTransientActivationError(error) else {
+                    throw PlaybackFailure("Could not activate the audio session.", underlying: error)
+                }
+                try await Task.sleep(for: .milliseconds(delays[attempt]))
+                attempt += 1
+                guard request == revision else { throw CancellationError() }
+            }
+        }
+    }
+
+    private func activateSession() async throws -> Double {
+        try Task.checkCancellation()
+        return try await withCheckedThrowingContinuation { continuation in
+            work.async {
+                let session = AVAudioSession.sharedInstance()
+                do {
+                    try session.setActive(true)
+                    continuation.resume(returning: session.sampleRate)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    private nonisolated static func isTransientActivationError(_ error: Error) -> Bool {
+        let cause = error as NSError
+        guard cause.domain == NSOSStatusErrorDomain else { return false }
+        switch cause.code {
+        case AVAudioSession.ErrorCode.cannotStartPlaying.rawValue,
+             AVAudioSession.ErrorCode.cannotInterruptOthers.rawValue,
+             AVAudioSession.ErrorCode.isBusy.rawValue,
+             AVAudioSession.ErrorCode.cannotStartRecording.rawValue,
+             AVAudioSession.ErrorCode.insufficientPriority.rawValue,
+             AVAudioSession.ErrorCode.siriIsRecording.rawValue,
+             AVAudioSession.ErrorCode.resourceNotAvailable.rawValue:
+            return true
+        default:
+            return false
+        }
+    }
+
+    func outputRouteChanged(from previous: AVAudioSessionRouteDescription?) -> Bool {
+        guard let previous else { return false }
+        func outputs(_ route: AVAudioSessionRouteDescription) -> [String] {
+            route.outputs.map { "\($0.portType.rawValue):\($0.uid)" }.sorted()
+        }
+        return outputs(previous) != outputs(AVAudioSession.sharedInstance().currentRoute)
     }
 
     func deactivate() {

@@ -276,10 +276,12 @@ final class FLACPlayer: ObservableObject {
         }
         observeNotification(AVAudioSession.routeChangeNotification) { player, notification in
             let raw = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+            let previous = notification.userInfo?[AVAudioSessionRouteChangePreviousRouteKey] as? AVAudioSessionRouteDescription
+            let changed = AudioSessionManager.shared.outputRouteChanged(from: previous)
             #if DEBUG
-            print("iOS audio route changed: reason \(raw.map(String.init) ?? "unknown")")
+            print("iOS audio route notification: reason \(raw.map(String.init) ?? "unknown"), output changed: \(changed)")
             #endif
-            if let raw,
+            if changed, let raw,
                AVAudioSession.RouteChangeReason(rawValue: raw) == .oldDeviceUnavailable {
                 player.interruptionWasPlaying = false
                 player.pause()
