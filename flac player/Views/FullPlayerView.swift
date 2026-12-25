@@ -272,6 +272,7 @@ struct FullPlayerView: View {
             }
             #endif
         } label: { Image(systemName: "ellipsis").frame(minWidth: 44, minHeight: 44) }
+            .tint(.primary)
             .accessibilityLabel("More playback options")
     }
 }
@@ -292,7 +293,7 @@ struct PlaybackScrubber: View {
                 HStack(spacing: 5) {
                     Text(MusicFormatting.duration(displayTime))
                     waveform
-                    Text(MusicFormatting.duration(song.duration))
+                    Text(MusicFormatting.duration(range.duration))
                 }.font(.caption.monospacedDigit())
             } else {
                 VStack(spacing: 0) {
@@ -300,7 +301,7 @@ struct PlaybackScrubber: View {
                     HStack {
                         Text(MusicFormatting.duration(displayTime))
                         Spacer()
-                        Text("−" + MusicFormatting.duration(max(0, song.duration - displayTime)))
+                        Text("−" + MusicFormatting.duration(range.duration - displayTime))
                     }.font(.caption2.monospacedDigit())
                 }
             }
@@ -309,7 +310,8 @@ struct PlaybackScrubber: View {
         .onChange(of: song.id) { _, _ in seekTime = nil }
     }
 
-    private var displayTime: TimeInterval { seekTime ?? player.playbackClock.time }
+    private var range: PlaybackSeekRange { PlaybackSeekRange(duration: song.duration) }
+    private var displayTime: TimeInterval { range.clamp(seekTime ?? player.playbackClock.time) }
 
     private var waveform: some View {
         WaveformScrubber(duration: song.duration, amplitudes: player.currentAmplitude,
@@ -330,6 +332,7 @@ struct WaveformScrubber: View {
     var unplayedColor: Color = .secondary.opacity(0.25)
     var minimumHitHeight: CGFloat = 0
     let onSeek: (TimeInterval) -> Void
+    private var range: PlaybackSeekRange { PlaybackSeekRange(duration: duration) }
 
     private var bars: [Float] {
         guard !amplitudes.isEmpty else { return Array(repeating: 0.08, count: 50) }
@@ -345,10 +348,11 @@ struct WaveformScrubber: View {
     var body: some View {
         GeometryReader { geometry in
             let values = bars
+            let progress = range.fraction(at: currentTime)
             HStack(alignment: .center, spacing: 2) {
                 ForEach(values.indices, id: \.self) { index in
                     RoundedRectangle(cornerRadius: 2)
-                        .fill(Double(index) / Double(values.count) <= currentTime / max(duration, 1) ? playedColor : unplayedColor)
+                        .fill(Double(index) / Double(values.count) <= progress ? playedColor : unplayedColor)
                         .frame(maxWidth: .infinity)
                     .frame(height: max(4, CGFloat(values[index]) * (height - 4)))
                 }
@@ -362,19 +366,17 @@ struct WaveformScrubber: View {
                 })
         }
         .frame(height: max(height, minimumHitHeight))
-        .accessibilityElement()
-        .accessibilityLabel("Playback position")
-        .accessibilityValue(MusicFormatting.duration(currentTime))
-        .accessibilityAdjustableAction { direction in
-            switch direction {
-            case .increment: onSeek(min(duration, currentTime + 10))
-            case .decrement: onSeek(max(0, currentTime - 10))
-            @unknown default: return
+        .accessibilityRepresentation {
+            Slider(value: Binding(get: { range.clamp(currentTime) }, set: { onSeek(range.clamp($0)) }),
+                   in: 0...(range.duration > 0 ? range.duration : 1)) {
+                Text("Playback position")
             }
+            .disabled(range.duration == 0)
+            .accessibilityValue("\(MusicFormatting.duration(range.clamp(currentTime))) of \(MusicFormatting.duration(range.duration))")
         }
     }
 
     private func position(_ x: CGFloat, width: CGFloat) -> TimeInterval {
-        min(duration, max(0, Double(x / max(1, width)) * duration))
+        range.clamp(Double(x / max(1, width)) * range.duration)
     }
 }

@@ -1,5 +1,21 @@
 import Foundation
 
+struct PlaybackSeekRange {
+    let duration: TimeInterval
+
+    init(duration: TimeInterval) {
+        self.duration = duration.isFinite ? min(Double(Int.max).nextDown, max(0, duration)) : 0
+    }
+
+    func clamp(_ time: TimeInterval) -> TimeInterval {
+        time.isFinite ? min(duration, max(0, time)) : 0
+    }
+
+    func fraction(at time: TimeInterval) -> Double {
+        duration > 0 ? clamp(time) / duration : 0
+    }
+}
+
 struct PlaybackPrepareGate {
     static let skipDelay: Duration = .milliseconds(200)
     private(set) var generation = UUID()

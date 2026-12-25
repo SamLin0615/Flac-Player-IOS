@@ -100,13 +100,19 @@ struct ThumbnailArtworkView: View {
 
 struct CollectionPlaybackHeader: View {
     @Environment(FLACPlayer.self) private var player
+    @Environment(\.dynamicTypeSize) private var typeSize
     let songs: [Song]
 
     var body: some View {
         VStack(spacing: 8) {
-            HStack(spacing: 8) {
-                Button { player.play(songs: songs) } label: { Label("Play", systemImage: "play.fill").frame(maxWidth: .infinity, minHeight: 44) }
-                Button { player.play(songs: songs, shuffle: true) } label: { Label("Shuffle", systemImage: "shuffle").frame(maxWidth: .infinity, minHeight: 44) }
+            let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 8))
+            layout {
+                Button { player.play(songs: songs) } label: {
+                    Label("Play", systemImage: "play.fill").lineLimit(1).frame(maxWidth: .infinity, minHeight: 44)
+                }
+                Button { player.play(songs: songs, shuffle: true) } label: {
+                    Label("Shuffle", systemImage: "shuffle").lineLimit(1).frame(maxWidth: .infinity, minHeight: 44)
+                }
             }
             .buttonStyle(.borderedProminent).buttonBorderShape(.capsule).disabled(songs.isEmpty)
             Text("\(songs.count) songs · \(MusicFormatting.duration(songs.reduce(0) { $0 + $1.duration }))")

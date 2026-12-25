@@ -3,6 +3,20 @@ import Foundation
 enum SongIdentity {
     static let documents = "documents"
 
+    struct ResolvedFiles {
+        private var owners: [String: String] = [:]
+        private(set) var aliases: [String: String] = [:]
+
+        mutating func record(_ url: URL, id: String) {
+            let path = url.resolvingSymlinksInPath().standardizedFileURL.path
+            if let owner = owners[path], owner != id {
+                aliases[id] = owner
+            } else {
+                owners[path] = id
+            }
+        }
+    }
+
     static func relativePath(of file: URL, in root: URL) -> String? {
         let prefix = root.resolvingSymlinksInPath().standardizedFileURL.path + "/"
         let path = file.resolvingSymlinksInPath().standardizedFileURL.path

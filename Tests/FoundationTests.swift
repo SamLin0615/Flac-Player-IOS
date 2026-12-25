@@ -189,6 +189,33 @@ final class FoundationTests: XCTestCase {
                           SongIdentity.id(source: UUID().uuidString, relativePath: relative!))
     }
 
+    func testOverlappingRootsUseOneResolvedSongFile() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let track = folder.appendingPathComponent("track.flac")
+        let alias = folder.appendingPathComponent("alias.flac")
+        let other = folder.appendingPathComponent("other.flac")
+        try Data().write(to: track)
+        try Data().write(to: other)
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: track)
+        var files = SongIdentity.ResolvedFiles()
+        files.record(track, id: "documents/track.flac")
+        files.record(alias, id: "linked/alias.flac")
+        files.record(other, id: "linked/other.flac")
+        XCTAssertEqual(files.aliases, ["linked/alias.flac": "documents/track.flac"])
+    }
+
+    func testPlaybackSeekRangeHasFiniteAccessibleValues() {
+        XCTAssertEqual(PlaybackSeekRange(duration: .nan).fraction(at: 10), 0)
+        XCTAssertEqual(PlaybackSeekRange(duration: 0).fraction(at: 10), 0)
+        let range = PlaybackSeekRange(duration: 60)
+        XCTAssertEqual(range.fraction(at: .nan), 0)
+        XCTAssertEqual(range.fraction(at: 30), 0.5)
+        XCTAssertEqual(range.fraction(at: 90), 1)
+        XCTAssertEqual(range.clamp(-1), 0)
+    }
+
     func testMigrationKeepsLegacyReferenceUntilFolderIsScanned() {
         let path = "Disc 1/test.flac"
         let legacy = UUID(stableKey: "folder:SSD/Disc 1/test.flac").uuidString

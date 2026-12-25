@@ -24,6 +24,7 @@ struct QueueView: View {
                 List { sections }.listStyle(.plain).scrollContentBackground(.hidden)
             }.confirmationDialog("Clear Up Next?", isPresented: $confirmingClear, titleVisibility: .visible) {
                 Button("Clear", role: .destructive) { player.clearUpNext() }
+                Button("Cancel", role: .cancel) {}
             }
         } else {
             window
@@ -64,6 +65,7 @@ struct QueueView: View {
         }
         .confirmationDialog("Clear Up Next?", isPresented: $confirmingClear, titleVisibility: .visible) {
             Button("Clear", role: .destructive) { player.clearUpNext() }
+            Button("Cancel", role: .cancel) {}
         }
         #if os(macOS)
         .frame(minWidth: closeInspector == nil ? 480 : nil, minHeight: closeInspector == nil ? 480 : nil)

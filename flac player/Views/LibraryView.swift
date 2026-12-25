@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 struct LibraryView: View {
     @Environment(MusicLibrary.self) private var library
     @Environment(FLACPlayer.self) private var player
+    @Environment(\.dynamicTypeSize) private var typeSize
     @AppStorage("LibrarySongSort") private var sortOrder = "Title"
     @AppStorage("LibraryAlbumSort") private var albumOrder = "Title"
     @State private var importing = false
@@ -106,7 +107,13 @@ struct LibraryView: View {
     }
 
     private func category(_ title: String, icon: String) -> some View {
-        Label(title, systemImage: icon).frame(minHeight: 44)
+        Group {
+            if typeSize.isAccessibilitySize { Text(title) }
+            else { Label(title, systemImage: icon) }
+        }
+        .lineLimit(1)
+        .minimumScaleFactor(0.75)
+        .frame(minHeight: 44, alignment: .leading)
     }
 
     private var artistsPage: some View {

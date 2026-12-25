@@ -4,6 +4,7 @@ import SwiftUI
 struct ContentView: View {
     @Environment(MusicLibrary.self) private var library
     @Environment(FLACPlayer.self) private var player
+    @ScaledMetric(relativeTo: .subheadline) private var accessoryClearance: CGFloat = 56
     @State private var showingPlayer = false
     @State private var tab: Page = .home
     @State private var libraryPath: [Destination] = []
@@ -12,9 +13,12 @@ struct ContentView: View {
     private enum Destination: Hashable { case album(Album.ID), artist(String) }
 
     var body: some View {
+        let hasAccessory = player.currentSong != nil
+        let clearance = hasAccessory ? min(104, accessoryClearance) : 0
         TabView(selection: $tab) {
             Tab("Home", systemImage: "house", value: .home) {
                 NavigationStack { MusicHomeView() }
+                    .safeAreaPadding(.bottom, clearance)
             }
             Tab("Library", systemImage: "music.note.list", value: .library) {
                 NavigationStack(path: $libraryPath) {
@@ -29,15 +33,15 @@ struct ContentView: View {
                             }
                         }
                 }
+                .safeAreaPadding(.bottom, clearance)
             }
             Tab(value: .search, role: .search) {
                 NavigationStack { SearchView() }
+                    .safeAreaPadding(.bottom, clearance)
             }
         }
-        .tabViewBottomAccessory {
-            if player.currentSong != nil {
-                MiniPlayerView { showingPlayer = true }
-            }
+        .tabViewBottomAccessory(isEnabled: hasAccessory) {
+            MiniPlayerView { showingPlayer = true }
         }
         .tabBarMinimizeBehavior(.onScrollDown)
         .fullScreenCover(isPresented: $showingPlayer) {

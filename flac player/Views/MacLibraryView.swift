@@ -64,7 +64,7 @@ struct MacLibraryView: View {
                 .toolbar {
                     ToolbarItemGroup {
                         Button(showingPlayer ? "Back to Library" : "Now Playing", systemImage: showingPlayer ? "square.stack" : "music.note") {
-                            if showingPlayer { showingPlayer = false } else { showNowPlaying() }
+                            toggleNowPlaying()
                         }
                         Button(showingQueue ? "Hide Queue" : "Show Queue", systemImage: "list.bullet") { showingQueue.toggle() }
                     }
@@ -98,7 +98,8 @@ struct MacLibraryView: View {
             Color.clear.frame(height: 80).allowsHitTesting(false)
         }
         .overlay(alignment: .bottom) {
-            MacPlayBar(openPlayer: toggleNowPlaying, toggleQueue: { showingQueue.toggle() }, toggleEqualizer: toggleEqualizer)
+            MacPlayBar(showingPlayer: showingPlayer, togglePlayer: toggleNowPlaying,
+                       toggleQueue: { showingQueue.toggle() }, toggleEqualizer: toggleEqualizer)
                 .padding([.horizontal, .bottom], 12)
         }
         .background(MacLibraryKeys(onSpace: {
@@ -107,7 +108,7 @@ struct MacLibraryView: View {
             return true
         }, onEscape: {
             guard showingPlayer, !editingPlaylist else { return false }
-            showingPlayer = false
+            closeNowPlaying()
             return true
         }))
         .sheet(isPresented: $showingFolders) { MusicFoldersView() }
@@ -275,7 +276,12 @@ struct MacLibraryView: View {
     }
 
     private func toggleNowPlaying() {
-        if showingPlayer { showingPlayer = false } else { showNowPlaying() }
+        if showingPlayer { closeNowPlaying() } else { showNowPlaying() }
+    }
+
+    private func closeNowPlaying() {
+        showingPlayer = false
+        detailReset = UUID()
     }
 
     private func goToCurrentSong() {
@@ -701,7 +707,8 @@ private struct MacNowPlaying: View {
 private struct MacPlayBar: View {
     @Environment(FLACPlayer.self) private var player
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    let openPlayer: () -> Void
+    let showingPlayer: Bool
+    let togglePlayer: () -> Void
     let toggleQueue: () -> Void
     let toggleEqualizer: () -> Void
 
@@ -746,7 +753,7 @@ private struct MacPlayBar: View {
 
     @ViewBuilder private var nowPlaying: some View {
         if let song = player.currentSong {
-            Button(action: openPlayer) {
+            Button(action: togglePlayer) {
                 HStack(spacing: 8) {
                     ThumbnailArtworkView(song: song, size: 44, cornerRadius: 6)
                     VStack(alignment: .leading, spacing: 3) {
@@ -755,9 +762,10 @@ private struct MacPlayBar: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .contentShape(Rectangle())
             }
             .buttonStyle(MacPlayBarButtonStyle())
-            .accessibilityLabel("Open player: \(song.title), \(song.artist)")
+            .accessibilityLabel(showingPlayer ? "Close Now Playing" : "Open Now Playing: \(song.title), \(song.artist)")
         } else {
             Text("Nothing playing").foregroundStyle(.secondary).font(.subheadline)
         }
