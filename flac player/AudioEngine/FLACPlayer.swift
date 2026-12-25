@@ -350,6 +350,10 @@ final class FLACPlayer: ObservableObject {
     var outputDevices: [MacOutputDevice] { output.devices }
     var manualOutputUID: String? { output.manualUID }
     var selectedOutputName: String? { output.device?.name }
+    var savedOutputName: String? {
+        guard let uid = manualOutputUID else { return nil }
+        return UserDefaults.standard.string(forKey: "MacOutputName.\(uid)")
+    }
     var exclusiveOutputEnabled: Bool { output.exclusiveEnabled }
     var releasePausedOutput: Bool { output.releaseWhenPaused }
     var muteOtherOutputs: Bool { output.muteOtherOutputs }
@@ -357,6 +361,9 @@ final class FLACPlayer: ObservableObject {
     var hardwareMute: Bool? { output.hardwareMute }
 
     func selectOutput(_ uid: String?) {
+        if let uid, let device = output.devices.first(where: { $0.uid == uid }) {
+            UserDefaults.standard.set(device.name, forKey: "MacOutputName.\(uid)")
+        }
         cancelOutputProbe()
         outputNotice = nil
         failedOutputName = nil
@@ -423,6 +430,10 @@ final class FLACPlayer: ObservableObject {
     }
 
     private func outputChanged(changed: Bool, resume: Bool) {
+        if let uid = manualOutputUID, let name = output.devices.first(where: { $0.uid == uid })?.name,
+           savedOutputName != name {
+            UserDefaults.standard.set(name, forKey: "MacOutputName.\(uid)")
+        }
         objectWillChange.send()
         refreshHeadphoneEQSelection(reloadOnDeviceChange: true)
         if changed, let index = currentIndex, queue.indices.contains(index), isAvailable(queue[index]), output.device != nil {

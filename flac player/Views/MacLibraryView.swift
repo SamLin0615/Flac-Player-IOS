@@ -149,6 +149,7 @@ struct MacLibraryView: View {
             }
         }
         .listStyle(.sidebar)
+        .listRowSpacing(2)
     }
 
     private var term: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -200,9 +201,9 @@ struct MacLibraryView: View {
 
     private func albumGrid(_ albums: [Album]) -> some View {
         ScrollView {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 145), spacing: 16)], spacing: 24) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 20)], spacing: 24) {
                 ForEach(albums) { album in albumLink(album) }
-            }.padding(16)
+            }.padding(24)
         }.overlay {
             if albums.isEmpty {
                 ContentUnavailableView {
@@ -288,7 +289,7 @@ private struct MacSongTable: View {
                         Image(systemName: player.isPlaying ? "speaker.wave.2.fill" : "pause.fill")
                             .accessibilityLabel(player.isPlaying ? "Now playing" : "Playback paused")
                     }
-                    Text(row.song.title).lineLimit(1)
+                    Text(row.song.title).fontWeight(.medium).lineLimit(1)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
@@ -304,6 +305,7 @@ private struct MacSongTable: View {
             TableColumn("Plays", sortUsing: KeyPathComparator(\Row.plays)) { Text(String($0.plays)).monospacedDigit() }
                 .width(min: 44, ideal: 54, max: 70)
         }
+        .tableStyle(.inset(alternatesRowBackgrounds: false))
         .contextMenu(forSelectionType: String.self) { ids in
             let selected = rows.filter { ids.contains($0.id) }.map(\.song)
             if !selected.isEmpty {

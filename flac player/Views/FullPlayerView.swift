@@ -52,9 +52,14 @@ struct FullPlayerView: View {
                     if let song = player.currentSong {
                         VStack(spacing: 16) {
                             playerArtwork(song, width: width)
-                            VStack(alignment: .leading, spacing: 5) {
-                                Text(song.title).font(.title2.bold()).accessibilityAddTraits(.isHeader)
-                                Text(song.artist).font(.title3)
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(spacing: 8) {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(song.title).font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
+                                        Text(song.artist).font(.title3).foregroundStyle(.secondary)
+                                    }.frame(maxWidth: .infinity, alignment: .leading)
+                                    moreMenu
+                                }
                                 Text(song.album).font(.subheadline).foregroundStyle(.secondary)
                                 HStack {
                                     Text("\(song.formatName) · \(song.bitDepth)-bit / \(SignalPath.rateLabel(song.sampleRate)) kHz")
@@ -71,16 +76,16 @@ struct FullPlayerView: View {
                         }
                         .contentShape(Rectangle())
                         .gesture(playerDrag(.upperPlayer))
-                        VStack(spacing: 6) {
+                        VStack(spacing: 0) {
                             WaveformScrubber(duration: song.duration, amplitudes: player.currentAmplitude,
-                                            currentTime: $seekTime, seeking: $seeking,
+                                            currentTime: $seekTime, seeking: $seeking, height: 16,
                                             playedColor: .white, unplayedColor: .white.opacity(0.28),
                                             minimumHitHeight: 44) { player.seek(to: $0) }
                             HStack {
                                 Text(MusicFormatting.duration(seekTime))
                                 Spacer()
                                 Text("−" + MusicFormatting.duration(max(0, song.duration - seekTime)))
-                            }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                            }.font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
                         }
                         transport
                         volumeAndOutput
@@ -90,14 +95,17 @@ struct FullPlayerView: View {
                             }
                             .accessibilityLabel("Lyrics")
                             .disabled(song.lyrics?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false)
+                            Group {
+                                if showSystemControls {
+                                    AirPlayButton().frame(width: 44, height: 44).accessibilityLabel("Choose audio output")
+                                } else {
+                                    Color.clear.frame(width: 44, height: 44).accessibilityHidden(true)
+                                }
+                            }.frame(maxWidth: .infinity)
                             Button { showingQueue = true } label: {
                                 Image(systemName: "list.bullet").frame(maxWidth: .infinity, minHeight: 44)
                             }.accessibilityLabel("Queue")
-                            Button { showingEQ = true } label: {
-                                Image(systemName: "slider.horizontal.3").frame(maxWidth: .infinity, minHeight: 44)
-                            }.accessibilityLabel("Equalizer")
-                            moreMenu.frame(maxWidth: .infinity)
-                        }.font(.title3).buttonStyle(.bordered)
+                        }.font(.title3).buttonStyle(.plain)
                         if let next = player.upcomingSongs.first {
                             Text("Next: \(next.title)").lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
                         }
@@ -168,9 +176,8 @@ struct FullPlayerView: View {
             }
         }
         .frame(width: size, height: size)
-        .clipShape(RoundedRectangle(cornerRadius: player.isPlaying ? 6 : 22))
-        .shadow(color: .black.opacity(player.isPlaying ? 0.65 : 0.25),
-                radius: player.isPlaying ? 22 : 9, y: player.isPlaying ? 12 : 5)
+        .clipShape(RoundedRectangle(cornerRadius: player.isPlaying ? 14 : 22))
+        .shadow(color: .black.opacity(0.35), radius: 20, y: 8)
         .animation(.spring(response: 0.38, dampingFraction: 0.8), value: player.isPlaying)
     }
 
@@ -197,27 +204,27 @@ struct FullPlayerView: View {
     }
 
     private var volumeAndOutput: some View {
-        HStack {
+        HStack(spacing: 8) {
             if showSystemControls {
-                Image(systemName: "speaker.fill").accessibilityHidden(true)
+                Image(systemName: "speaker.fill").font(.caption).accessibilityHidden(true)
                 VolumeSlider().frame(minHeight: 44).accessibilityLabel("Playback volume")
-                AirPlayButton().frame(width: 44, height: 44).accessibilityLabel("Choose audio output")
+                Image(systemName: "speaker.wave.3.fill").font(.caption).accessibilityHidden(true)
             }
-        }.frame(height: 44)
+        }.foregroundStyle(.secondary).frame(height: 44)
     }
 
     private var transport: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 8) {
             Button { player.toggleShuffle() } label: { Image(systemName: "shuffle").frame(width: 44, height: 44) }
                 .foregroundStyle(player.shuffleEnabled ? Color.accentColor : Color.secondary)
                 .accessibilityLabel(player.shuffleEnabled ? "Turn shuffle off" : "Turn shuffle on")
-            Button { player.previous() } label: { Image(systemName: "backward.end.fill").font(.title).frame(minWidth: 44, minHeight: 44) }.accessibilityLabel("Previous track")
+            Button { player.previous() } label: { Image(systemName: "backward.fill").font(.system(size: 32)).frame(minWidth: 44, minHeight: 44) }.accessibilityLabel("Previous track")
             Spacer(minLength: 0)
             Button { player.togglePlayPause() } label: {
-                Image(systemName: player.isPlaying ? "pause.circle.fill" : "play.circle.fill").font(.system(size: 64)).frame(width: 72, height: 72)
+                Image(systemName: player.isPlaying ? "pause.fill" : "play.fill").font(.system(size: 48)).frame(width: 72, height: 72)
             }.accessibilityLabel(player.isPlaying ? "Pause" : "Play")
             Spacer(minLength: 0)
-            Button { player.next() } label: { Image(systemName: "forward.end.fill").font(.title).frame(minWidth: 44, minHeight: 44) }.accessibilityLabel("Next track")
+            Button { player.next() } label: { Image(systemName: "forward.fill").font(.system(size: 32)).frame(minWidth: 44, minHeight: 44) }.accessibilityLabel("Next track")
             Button { player.cycleRepeatMode() } label: { Image(systemName: player.repeatMode == .one ? "repeat.1" : "repeat").frame(width: 44, height: 44) }
                 .foregroundStyle(player.repeatMode == .off ? Color.secondary : Color.accentColor)
                 .accessibilityLabel("Repeat: \(player.repeatMode.rawValue)")
@@ -226,6 +233,7 @@ struct FullPlayerView: View {
 
     private var moreMenu: some View {
         Menu {
+            Button("Equalizer", systemImage: "slider.horizontal.3") { showingEQ = true }
             Button("Add to Playlist…", systemImage: "music.note.list") { addingToPlaylist = true }
             Menu("Sleep Timer", systemImage: "moon") {
                 Button("Off") { player.cancelSleepTimer() }

@@ -10,13 +10,15 @@ struct AlbumDetailView: View {
 
     var body: some View {
         List {
-            VStack(spacing: 12) {
-                ArtworkView(artwork: currentAlbum.artwork, size: 220)
-                Text(currentAlbum.title).font(.title2.bold()).multilineTextAlignment(.center)
+            VStack(spacing: 8) {
+                ArtworkView(artwork: currentAlbum.artwork, size: 240)
+                    .shadow(color: .black.opacity(0.18), radius: 16, y: 8)
+                    .padding(.bottom, 8)
+                Text(currentAlbum.title).font(.title2.weight(.semibold)).multilineTextAlignment(.center)
                 Text(currentAlbum.artist).foregroundStyle(.secondary)
                 if let year = currentAlbum.year { Text(String(year)).font(.caption).foregroundStyle(.secondary) }
                 CollectionPlaybackHeader(songs: songs)
-            }.frame(maxWidth: .infinity).listRowSeparator(.hidden).collectionActions(songs)
+            }.frame(maxWidth: .infinity).padding(.vertical, 16).listRowSeparator(.hidden).collectionActions(songs)
             let discs = Dictionary(grouping: songs, by: { $0.discNumber ?? 1 })
             ForEach(discs.keys.sorted(), id: \.self) { disc in
                 Section {
@@ -25,6 +27,7 @@ struct AlbumDetailView: View {
                             SongRow(song: song, showTrackNumber: true)
                         }
                         .buttonStyle(.plain).disabled(!song.isAvailable).songActions(song)
+                        .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
                     }
                 } header: {
                     if discs.count > 1 { Text("Disc \(disc)") }

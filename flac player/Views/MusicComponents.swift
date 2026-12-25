@@ -46,7 +46,7 @@ struct SongRow: View {
     private var isCurrent: Bool { player.currentSong?.id == song.id }
 
     var body: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 8) {
             if showTrackNumber {
                 Text(song.trackNumber.map(String.init) ?? "–")
                     .font(.caption.monospacedDigit()).foregroundStyle(.secondary).frame(width: 24)
@@ -66,7 +66,7 @@ struct SongRow: View {
             }
             Text(song.durationFormatted).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
         }
-        .padding(.vertical, 4).frame(minHeight: 52).contentShape(Rectangle())
+        .padding(.vertical, 4).frame(minHeight: 56).contentShape(Rectangle())
         .opacity(song.isAvailable ? 1 : 0.5)
     }
 }
@@ -76,12 +76,12 @@ struct CollectionPlaybackHeader: View {
     let songs: [Song]
 
     var body: some View {
-        VStack(spacing: 12) {
-            HStack {
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
                 Button { player.play(songs: songs) } label: { Label("Play", systemImage: "play.fill").frame(maxWidth: .infinity, minHeight: 44) }
                 Button { player.play(songs: songs, shuffle: true) } label: { Label("Shuffle", systemImage: "shuffle").frame(maxWidth: .infinity, minHeight: 44) }
             }
-            .buttonStyle(.bordered).disabled(songs.isEmpty)
+            .buttonStyle(.borderedProminent).buttonBorderShape(.capsule).disabled(songs.isEmpty)
             Text("\(songs.count) songs · \(MusicFormatting.duration(songs.reduce(0) { $0 + $1.duration }))")
                 .font(.caption).foregroundStyle(.secondary)
         }.padding(.vertical, 8)
@@ -91,13 +91,12 @@ struct CollectionPlaybackHeader: View {
 struct AlbumCard: View {
     let album: Album
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 4) {
             GeometryReader { geometry in
                 ArtworkView(artwork: album.artwork, size: geometry.size.width)
             }.aspectRatio(1, contentMode: .fit)
-            Text(album.title).font(.headline).lineLimit(1)
+            Text(album.title).font(.subheadline.weight(.semibold)).lineLimit(1)
             Text(album.artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-            if let year = album.year { Text(String(year)).font(.caption2).foregroundStyle(.secondary) }
         }
     }
 }

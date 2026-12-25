@@ -33,16 +33,7 @@ struct MacOutputControls: View {
             }
             HStack(spacing: 6) {
                 Text("Output").font(.caption).foregroundStyle(.secondary)
-                Picker("Output", selection: Binding(get: { player.manualOutputUID }, set: { player.selectOutput($0) })) {
-                    Text("Automatic").tag(nil as String?)
-                    if let saved = player.manualOutputUID, !player.outputDevices.contains(where: { $0.uid == saved }) {
-                        Text("Saved Output (Unavailable)").tag(Optional(saved))
-                    }
-                    ForEach(player.outputDevices) { device in
-                        Text(device.name).tag(Optional(device.uid))
-                    }
-                }
-                .labelsHidden()
+                outputPicker
                 .lineLimit(1)
                 .frame(minHeight: 28)
                 .background(Color.white.opacity(hoveringPicker ? 0.08 : 0), in: RoundedRectangle(cornerRadius: 4))
@@ -70,6 +61,29 @@ struct MacOutputControls: View {
         }
         .controlSize(.large)
         .sheet(isPresented: $showingEQ) { EQView() }
+    }
+
+    @ViewBuilder private var outputPicker: some View {
+        if let saved = player.manualOutputUID, !player.outputDevices.contains(where: { $0.uid == saved }) {
+            let title = player.selectedOutputName.map { "Automatic — \($0)" } ?? "Automatic"
+            Menu {
+                Button("Automatic") { player.selectOutput(nil) }
+                Text("\(player.savedOutputName ?? saved) (Unavailable)")
+                Divider()
+                ForEach(player.outputDevices) { device in
+                    Button(device.name) { player.selectOutput(device.uid) }
+                }
+            } label: {
+                Text(title).lineLimit(1)
+            }
+            .accessibilityLabel("Output: \(title)")
+            .help(title)
+        } else {
+            Picker("Output", selection: Binding(get: { player.manualOutputUID }, set: { player.selectOutput($0) })) {
+                Text("Automatic").tag(nil as String?)
+                ForEach(player.outputDevices) { device in Text(device.name).tag(Optional(device.uid)) }
+            }.labelsHidden()
+        }
     }
 
     private var statusText: String? {
