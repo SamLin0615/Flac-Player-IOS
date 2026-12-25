@@ -433,6 +433,16 @@ final class FoundationTests: XCTestCase {
         }
     }
 
+    func testQueueEntriesRetainIdentityForDuplicateTracksAfterReordering() {
+        let first = UUID(), second = UUID(), third = UUID()
+        let original = QueueSelection.entries(ids: [first, second, third], items: ["A", "B", "A"])
+        let reordered = QueueSelection.entries(ids: [third, first, second], items: ["A", "A", "B"])
+        XCTAssertEqual(original.map(\.id), [first, second, third])
+        XCTAssertEqual(reordered.map(\.id), [third, first, second])
+        XCTAssertEqual(reordered.map(\.item), ["A", "A", "B"])
+        XCTAssertEqual(QueueSelection.offsets(ids: reordered.map(\.id), selection: [first, second]), IndexSet([1, 2]))
+    }
+
     func testQueueSelectionSkipsUnavailableTracksAndWrapsOnlyWhenRequested() {
         let available = Set([1, 4])
         XCTAssertEqual(QueueSelection.nextIndex(after: 1, count: 5, isAvailable: available.contains), 4)

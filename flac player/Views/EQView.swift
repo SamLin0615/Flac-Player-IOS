@@ -2,6 +2,7 @@ import SwiftUI
 
 struct EQView: View {
     @Environment(FLACPlayer.self) private var player
+    var utilityWindow = false
     @EnvironmentObject private var presets: EQPresetManager
     @Environment(\.dismiss) private var dismiss
     @State private var selectedBand = 0
@@ -46,7 +47,9 @@ struct EQView: View {
             }
             .navigationTitle("Equalizer").inlineNavigationTitle()
             .toolbar {
-                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+                if !utilityWindow {
+                    ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+                }
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Reset") { if let flat = presets.builtInPresets.first { player.apply(preset: flat) } }
                 }

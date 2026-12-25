@@ -4,8 +4,8 @@ import AppKit
 
 struct MacOutputControls: View {
     @Environment(FLACPlayer.self) private var player
-    @State private var showingEQ = false
     let toggleQueue: () -> Void
+    let toggleEqualizer: () -> Void
 
     var body: some View {
         VStack(spacing: 0) {
@@ -13,13 +13,12 @@ struct MacOutputControls: View {
                 outputPicker
                 Button(action: toggleQueue) { Image(systemName: "list.bullet") }
                     .buttonStyle(MacPlayBarButtonStyle()).accessibilityLabel("Toggle Queue")
-                Button { showingEQ = true } label: {
+                Button(action: toggleEqualizer) {
                     Image(systemName: "slider.horizontal.3")
                 }
                 .buttonStyle(MacPlayBarButtonStyle())
                 .accessibilityLabel("Equalizer")
                 .accessibilityValue(player.headphoneEQSelection?.label ?? "")
-                .popover(isPresented: $showingEQ) { EQPresetBrowser() }
                 if player.showsHeadphoneQuickPicker {
                     HeadphoneQuickPicker()
                 }

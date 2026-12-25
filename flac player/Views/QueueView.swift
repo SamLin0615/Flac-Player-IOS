@@ -18,6 +18,7 @@ struct QueueView: View {
                 HStack {
                     Text("Up Next").font(.headline)
                     Spacer()
+                    EditButton().disabled(player.upcomingQueueIDs.isEmpty).frame(minHeight: 44)
                     clearButton
                 }.padding(.horizontal)
                 List { sections }.listStyle(.plain).scrollContentBackground(.hidden)
@@ -36,10 +37,22 @@ struct QueueView: View {
         NavigationStack {
             #if os(macOS)
             List(selection: $selection) { sections }
+                .contextMenu(forSelectionType: UUID.self) { ids in
+                    if !ids.isEmpty {
+                        Button("Play") { playFirst(ids) }
+                        Button("Play Next") {
+                            player.moveUpcoming(from: offsets(ids), to: 0)
+                        }
+                        Button("Remove from Queue", role: .destructive) { remove(ids) }
+                    }
+                } primaryAction: { playFirst($0) }
+                .onKeyPress(.return) {
+                    guard !selection.isEmpty else { return .ignored }
+                    playFirst(selection)
+                    return .handled
+                }
                 .onDeleteCommand {
-                    let offsets = player.upcomingQueueIDs.enumerated().compactMap { selection.contains($0.element) ? $0.offset : nil }
-                    player.removeUpcoming(at: IndexSet(offsets))
-                    selection.removeAll()
+                    remove(selection)
                 }
                 .navigationTitle("Queue")
                 .toolbar { queueToolbar }
@@ -77,11 +90,22 @@ struct QueueView: View {
         Button("Clear") { confirmingClear = true }.disabled(player.upcomingQueueIDs.isEmpty)
     }
 
-    private struct QueueRow: Identifiable {
-        let id: UUID
-        let offset: Int
-        let song: Song
+    #if os(macOS)
+    private func offsets(_ ids: Set<UUID>) -> IndexSet {
+        QueueSelection.offsets(ids: player.upcomingQueueIDs, selection: ids)
     }
+
+    private func playFirst(_ ids: Set<UUID>) {
+        if let offset = offsets(ids).first {
+            player.jump(toQueueIndex: (player.currentIndex ?? -1) + 1 + offset)
+        }
+    }
+
+    private func remove(_ ids: Set<UUID>) {
+        player.removeUpcoming(at: offsets(ids))
+        selection.subtract(ids)
+    }
+    #endif
 
     @ViewBuilder private var sections: some View {
         Section("Now Playing") {
@@ -108,34 +132,13 @@ struct QueueView: View {
                         .foregroundStyle(player.repeatMode == .off ? Color.secondary : Color.accentColor)
                 }
             }.buttonStyle(.borderless)
-            #if os(macOS)
-            let ids = player.upcomingQueueIDs
-            let songs = player.upcomingSongs
-            ForEach(ids, id: \.self) { id in
-                if let offset = ids.firstIndex(of: id), songs.indices.contains(offset) {
-                    let song = songs[offset]
-                    SongRow(song: song)
-                        .contentShape(Rectangle())
-                        .tag(id)
-                        .onTapGesture(count: 2) { player.jump(toQueueIndex: (player.currentIndex ?? -1) + 1 + offset) }
-                        .contextMenu {
-                            Button("Play Next") { player.moveUpcoming(from: IndexSet(integer: offset), to: 0) }
-                                .disabled(offset == 0)
-                            Button("Remove from Queue", role: .destructive) {
-                                player.removeUpcoming(at: IndexSet(integer: offset))
-                                selection.remove(id)
-                            }
-                        }
-                }
-            }
-            .onMove { player.moveUpcoming(from: $0, to: $1) }
-            #else
-            let rows = zip(player.upcomingQueueIDs, player.upcomingSongs).enumerated().map {
-                QueueRow(id: $0.element.0, offset: $0.offset, song: $0.element.1)
-            }
+            let rows = QueueSelection.entries(ids: player.upcomingQueueIDs, items: player.upcomingSongs)
             ForEach(rows) { row in
+                #if os(macOS)
+                SongRow(song: row.item).contentShape(Rectangle()).tag(row.id)
+                #else
                 let offset = row.offset
-                let song = row.song
+                let song = row.item
                 Button { player.jump(toQueueIndex: (player.currentIndex ?? -1) + 1 + offset) } label: { SongRow(song: song) }
                     .buttonStyle(.plain).disabled(!song.isAvailable).songActions(song, allowsQueueSwipes: false)
                     .swipeActions {
@@ -143,8 +146,10 @@ struct QueueView: View {
                             player.removeUpcoming(at: IndexSet(integer: offset))
                         }
                     }
+                #endif
             }
             .onMove { player.moveUpcoming(from: $0, to: $1) }
+            #if os(iOS)
             .onDelete { player.removeUpcoming(at: $0) }
             #endif
             if player.upcomingSongs.isEmpty { Text("Nothing up next").foregroundStyle(.secondary) }

@@ -12,6 +12,10 @@ struct flac_playerApp: App {
     @StateObject private var presets = EQPresetManager()
     #if os(macOS)
     @FocusedValue(\.macLibraryActions) private var macLibraryActions
+    @Environment(\.openWindow) private var openWindow
+    @Environment(\.dismissWindow) private var dismissWindow
+    @State private var equalizerOpen = false
+    private let equalizerID = "equalizer"
     #endif
 
     var body: some Scene {
@@ -65,7 +69,7 @@ struct flac_playerApp: App {
         .commands {
             CommandMenu("Controls") {
                 Button(player.isPlaying ? "Pause" : "Play") { player.togglePlayPause() }
-                    .keyboardShortcut(.space, modifiers: []).disabled(player.currentSong == nil)
+                    .disabled(player.currentSong == nil)
                 Button("Previous Track") { player.previous() }
                     .keyboardShortcut(.leftArrow, modifiers: .command).disabled(player.currentSong == nil)
                 Button("Next Track") { player.next() }
@@ -73,8 +77,11 @@ struct flac_playerApp: App {
                 Divider()
                 Button("Search Library") { macLibraryActions?.search() }
                     .keyboardShortcut("f", modifiers: .command).disabled(macLibraryActions == nil)
-                Button("Equalizer") { macLibraryActions?.equalizer() }
-                    .keyboardShortcut("e", modifiers: [.command, .option]).disabled(macLibraryActions == nil)
+                Button("Equalizer") { toggleEqualizer() }
+                    .keyboardShortcut("e", modifiers: [.command, .option])
+                Button("Go to Current Song") { macLibraryActions?.currentSong() }
+                    .keyboardShortcut("l", modifiers: .command)
+                    .disabled(macLibraryActions == nil || player.currentSong == nil)
                 Button("Toggle Queue") { macLibraryActions?.queue() }.disabled(macLibraryActions == nil)
                 Divider()
                 Button("Volume Up") { player.handleVolumeKey(.adjust(OutputPolicy.hardwareVolumeStep())) }
@@ -88,17 +95,38 @@ struct flac_playerApp: App {
             }
         }
         #endif
+        #if os(macOS)
+        Window("Equalizer", id: equalizerID) {
+            TabView {
+                EQPresetBrowser(utilityWindow: true)
+                    .tabItem { Label("Presets", systemImage: "headphones") }
+                EQView(utilityWindow: true)
+                    .tabItem { Label("Advanced EQ", systemImage: "slider.horizontal.3") }
+            }
+            .frame(minWidth: 470, minHeight: 490)
+            .environment(player)
+            .environmentObject(presets)
+            .onAppear { equalizerOpen = true }
+            .onDisappear { equalizerOpen = false }
+        }
+        .defaultSize(width: 570, height: 560)
+        #endif
     }
 
     @ViewBuilder private var platformRoot: some View {
         #if os(macOS)
-        MacLibraryView()
+        MacLibraryView(toggleEqualizer: toggleEqualizer)
         #else
         ContentView()
         #endif
     }
 
     #if os(macOS)
+    private func toggleEqualizer() {
+        if equalizerOpen { dismissWindow(id: equalizerID) }
+        else { openWindow(id: equalizerID) }
+    }
+
     private func disconnectVolume(_ notification: Notification) {
         guard let volume = notification.userInfo?["NSWorkspaceVolumeURLKey"] as? URL else { return }
         library.disconnectVolume(volume) { player.sourceWillDisconnect($0) }

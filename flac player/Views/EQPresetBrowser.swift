@@ -5,11 +5,18 @@ struct EQPresetBrowser: View {
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
     @State private var showingAdvanced = false
+    @State private var browsingAllHeadphones = false
+    var utilityWindow = false
+
+    private var activeGroup: HeadphoneEQ.Group? {
+        player.headphoneEQGroups.first { $0.id == player.headphoneEQGroupID }
+    }
 
     private var filteredGroups: [HeadphoneEQ.Group] {
+        let groups = utilityWindow && !browsingAllHeadphones ? activeGroup.map { [$0] } ?? player.headphoneEQGroups : player.headphoneEQGroups
         let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !search.isEmpty else { return player.headphoneEQGroups }
-        return player.headphoneEQGroups.compactMap { group in
+        guard !search.isEmpty else { return groups }
+        return groups.compactMap { group in
             if group.name.localizedCaseInsensitiveContains(search) { return group }
             var result = group
             result.presets = group.presets.filter {
@@ -23,9 +30,16 @@ struct EQPresetBrowser: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Menu {
+                    if utilityWindow {
+                        Button("All Headphones") { browsingAllHeadphones = true }
+                        Divider()
+                    }
                     ForEach(player.headphoneEQGroups) { group in
-                        Button { player.selectHeadphoneEQGroup(group.id) } label: {
-                            if player.headphoneEQGroupID == group.id { Label(group.name, systemImage: "checkmark") }
+                        Button {
+                            player.selectHeadphoneEQGroup(group.id)
+                            browsingAllHeadphones = false
+                        } label: {
+                            if !browsingAllHeadphones && player.headphoneEQGroupID == group.id { Label(group.name, systemImage: "checkmark") }
                             else { Text(group.name) }
                         }
                     }
@@ -34,11 +48,11 @@ struct EQPresetBrowser: View {
                     Button("Follow OnlyEQ for This Output") { player.followHeadphoneEQForOutput() }
                     #endif
                 } label: {
-                    Label(player.headphoneEQGroups.first { $0.id == player.headphoneEQGroupID }?.name ?? "Choose Headphones",
+                    Label(browsingAllHeadphones ? "All Headphones" : activeGroup?.name ?? "Choose Headphones",
                           systemImage: "headphones").lineLimit(1)
                 }
                 Spacer()
-                Button("Done") { dismiss() }
+                if !utilityWindow { Button("Done") { dismiss() } }
             }
             TextField("Search Presets", text: $query).textFieldStyle(.roundedBorder)
                 .accessibilityLabel("Search presets")
@@ -75,7 +89,7 @@ struct EQPresetBrowser: View {
                                         Spacer()
                                         Text(item.source.rawValue).font(.caption).foregroundStyle(.secondary)
                                         if player.headphoneEQSelection?.presetID == item.preset.id {
-                                            Image(systemName: "checkmark").foregroundStyle(Color.accentColor)
+                                            Image(systemName: "checkmark").foregroundStyle(Color.primary)
                                                 .accessibilityLabel("Selected")
                                         }
                                     }
@@ -97,13 +111,10 @@ struct EQPresetBrowser: View {
                 }
                 #endif
                 Spacer()
-                Button("Advanced EQ…") { showingAdvanced = true }
+                if !utilityWindow { Button("Advanced EQ…") { showingAdvanced = true } }
             }
         }
         .padding()
-        #if os(macOS)
-        .frame(width: 460, height: 460)
-        #endif
         .sheet(isPresented: $showingAdvanced) { EQView().playerSheetIndicator() }
     }
 

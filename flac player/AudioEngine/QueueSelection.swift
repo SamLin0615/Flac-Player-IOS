@@ -17,6 +17,22 @@ struct PlaybackPrepareGate {
 }
 
 enum QueueSelection {
+    struct Entry<Item>: Identifiable {
+        let id: UUID
+        let offset: Int
+        let item: Item
+    }
+
+    static func entries<Item>(ids: [UUID], items: [Item]) -> [Entry<Item>] {
+        zip(ids, items).enumerated().map {
+            Entry(id: $0.element.0, offset: $0.offset, item: $0.element.1)
+        }
+    }
+
+    static func offsets(ids: [UUID], selection: Set<UUID>) -> IndexSet {
+        IndexSet(ids.indices.filter { selection.contains(ids[$0]) })
+    }
+
     static func nextIndex(after index: Int, count: Int, isAvailable: (Int) -> Bool) -> Int? {
         (0..<count).dropFirst(index + 1).first(where: isAvailable)
     }
