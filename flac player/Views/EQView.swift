@@ -16,20 +16,19 @@ struct EQView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 24) {
-                    #if os(macOS)
-                    headphoneEQControls
-                    if player.headphoneEQSelection == nil { presetControls }
-                    #else
                     presetControls
-                    #endif
                     Toggle("Equalizer On (A/B)", isOn: Binding(get: { !player.isEQBypassed }, set: { player.setEQBypass(!$0) }))
                     Text(player.isEQBypassed ? "Off — preamp and filters bypassed" : "On — preamp and filters active")
                         .font(.caption).foregroundStyle(.secondary)
-                    #if os(macOS)
-                    if player.headphoneEQSelection == nil { playerEQControls }
-                    #else
-                    playerEQControls
-                    #endif
+                    if let selection = player.headphoneEQSelection {
+                        Text(selection.label).font(.subheadline.weight(.semibold))
+                        Text(String(format: "Read-only · %d bands · trim %+.1f dB · effective preamp %+.1f dB",
+                                    selection.bands.count, selection.trimDB, selection.preampDB))
+                            .font(.caption).foregroundStyle(.secondary)
+                        Button("Use Player EQ on This Output") { player.usePlayerEQForOutput() }
+                    } else {
+                        playerEQControls
+                    }
                     Divider()
                     VStack(alignment: .leading, spacing: 12) {
                         Text("ReplayGain").font(.headline)
@@ -46,9 +45,6 @@ struct EQView: View {
                 }.padding()
             }
             .navigationTitle("Equalizer").inlineNavigationTitle()
-            #if os(macOS)
-            .onAppear { player.reloadHeadphoneEQ() }
-            #endif
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
                 ToolbarItem(placement: .cancellationAction) {
@@ -95,48 +91,6 @@ struct EQView: View {
             }.padding(.vertical, 4)
         }.scrollIndicators(.hidden)
     }
-
-    #if os(macOS)
-    private var headphoneEQControls: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("headphone-eq").font(.headline)
-            HStack {
-                Button("Choose Data Folder…") { player.chooseHeadphoneEQFolder() }
-                Button("Reload") { player.reloadHeadphoneEQ() }
-            }
-            Text(player.headphoneEQFolder.path).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-            if let error = player.headphoneEQError { Text(error).font(.caption).foregroundStyle(.secondary) }
-            if let warning = player.headphoneEQWarning {
-                Label(warning, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
-            }
-            if player.showsHeadphoneQuickPicker || !player.headphoneEQModels.isEmpty {
-                HStack {
-                    HeadphoneQuickPicker()
-                    if player.isUsingBuiltInJack {
-                        Text("The jack can’t identify the connected headphone. Pick the model here.")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-            }
-            if !player.headphoneEQPresets.isEmpty {
-                Menu("Choose Preset") {
-                    ForEach(player.headphoneEQPresets) { preset in
-                        Button(preset.name) { player.selectHeadphoneEQPreset(preset.id) }
-                    }
-                }
-            }
-            if let selection = player.headphoneEQSelection {
-                Text(selection.label).font(.subheadline.weight(.semibold))
-                Text(String(format: "Read-only · %d bands · headphone trim %+.1f dB · effective preamp %+.1f dB",
-                            selection.bands.count, selection.trimDB, selection.preampDB))
-                    .font(.caption).foregroundStyle(.secondary)
-                Button("Use Player EQ on This Output") { player.usePlayerEQForOutput() }
-            } else {
-                Button("Follow headphone-eq on This Output") { player.followHeadphoneEQForOutput() }
-            }
-        }
-    }
-    #endif
 
     private var presetControls: some View {
         VStack(alignment: .leading, spacing: 12) {

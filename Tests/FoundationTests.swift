@@ -88,6 +88,62 @@ final class FoundationTests: XCTestCase {
         XCTAssertNil(library.selection(uid: jack, name: "External Headphones", choice: choice, autoPreamp: false))
     }
 
+    func testEntireUpstreamAPOLibraryParses() throws {
+        let root = try headphoneEQFixtureDirectory().appendingPathComponent("Preset Library")
+        let folder = root.appendingPathComponent("CrinEar Nightfall")
+        let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "txt" }
+        XCTAssertEqual(files.count, 16)
+        let groups = try HeadphoneEQ.readTextGroups(at: root)
+        XCTAssertEqual(groups.map(\.name), ["CrinEar Nightfall"])
+        let catalog = groups.flatMap(\.presets)
+        XCTAssertEqual(Set(catalog.map { $0.preset.name }), Set(files.map { $0.deletingPathExtension().lastPathComponent }))
+        for file in files {
+            let text = try String(contentsOf: file, encoding: .utf8)
+            let preset = try XCTUnwrap(HeadphoneEQ.parseEqualizerAPO(text, name: file.lastPathComponent))
+            XCTAssertEqual(preset.bands?.count, text.split(whereSeparator: \.isNewline).filter { $0.hasPrefix("Filter") }.count, file.lastPathComponent)
+        }
+        let endgame = try XCTUnwrap(catalog.first { $0.preset.name == "Nightfall · Endgame IE" })
+        XCTAssertEqual(endgame.preset.renderedBands.count, 10)
+        XCTAssertTrue(endgame.preset.renderedBands.contains { $0.type == .lowShelf })
+        XCTAssertTrue(endgame.preset.renderedBands.contains { $0.type == .highShelf })
+        XCTAssertTrue(endgame.preset.renderedBands.contains { $0.type == .peaking })
+    }
+
+    func testPresetLibraryGroupingMergeAndRememberedChoice() throws {
+        let fm = FileManager.default
+        let folder = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let headphone = folder.appendingPathComponent("presets/CrinEar Nightfall · Narrow bore")
+        try fm.createDirectory(at: headphone, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: folder) }
+        let apo = "Preamp: -8 dB\nFilter 1: ON PK Fc 1000 Hz Gain -2 dB Q 1"
+        for name in ["Nightfall · Nightfall synthetic match", "Nightfall · Library only"] {
+            try apo.write(to: headphone.appendingPathComponent(name + ".txt"), atomically: true, encoding: .utf8)
+        }
+        try "notes".write(to: headphone.appendingPathComponent("notes.txt"), atomically: true, encoding: .utf8)
+        let groups = try HeadphoneEQ.readTextGroups(at: folder)
+        XCTAssertEqual(groups.map(\.name), ["CrinEar Nightfall"])
+        XCTAssertEqual(groups.first?.presets.count, 2)
+        XCTAssertEqual(try HeadphoneEQ.readTextGroups(at: folder).first?.presets.map { $0.preset.id }, groups.first?.presets.map { $0.preset.id })
+        let library = try HeadphoneEQ(directory: headphoneEQFixtureDirectory(), textGroups: groups)
+        let key = "BuiltInHeadphoneOutputDevice"
+        let group = try XCTUnwrap(library.catalog(for: key).first { $0.name == "CrinEar Nightfall" })
+        XCTAssertEqual(group.presets.count, 2)
+        let duplicate = try XCTUnwrap(group.presets.first { $0.source == .onlyEQ })
+        let direct = try XCTUnwrap(group.presets.first { $0.source == .library })
+        var choice = HeadphoneEQ.Choice()
+        choice.groupID = group.id
+        choice.catalogPresets = [group.id: duplicate.id]
+        let onlyEQ = try XCTUnwrap(library.selection(uid: key, name: "Jack", choice: choice, autoPreamp: false))
+        XCTAssertEqual(onlyEQ.trimDB, -13.96, accuracy: 0.01)
+        choice.catalogPresets = [group.id: direct.id]
+        let saved = try JSONDecoder().decode(HeadphoneEQ.Choice.self, from: JSONEncoder().encode(choice))
+        let libraryOnly = try XCTUnwrap(library.selection(uid: "usb:another-route", name: "USB", choice: saved, autoPreamp: true))
+        XCTAssertEqual(libraryOnly.trimDB, 0)
+        XCTAssertEqual(libraryOnly.preampDB, -8)
+        XCTAssertNil(library.selection(uid: "bluetooth:other-route", name: "AirPods", choice: nil, autoPreamp: true))
+    }
+
     func testImportedEQUsesTheEleventhBandAndPreampInRender() throws {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: "ImportedEQ.\(UUID().uuidString)"))
         let engine = EQEngine(defaults: defaults)

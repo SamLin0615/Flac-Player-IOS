@@ -81,7 +81,7 @@ struct MacLibraryView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             MacPlayBar(openPlayer: showNowPlaying)
         }
-        .sheet(isPresented: $showingEQ) { EQView() }
+        .sheet(isPresented: $showingEQ) { EQPresetBrowser() }
         .sheet(isPresented: $showingFolders) { MusicFoldersView() }
         .alert(renamingPlaylist == nil ? "New Playlist" : "Rename Playlist", isPresented: $editingPlaylist) {
             TextField("Playlist name", text: $playlistName)

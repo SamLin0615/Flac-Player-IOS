@@ -81,6 +81,8 @@ Sam's Mac output is mostly the built-in headphone jack, sometimes a USB DAC.
 **3.1** Keep the PR #1 EQ engine and UI on both platforms.
 
 **3.2 macOS: read Sam's headphone-eq presets.** Read OnlyEQ's `presets.json`, `headphones.json`, `profiles.json`, and `working-presets.json` from its data folder. Headphone folders and working EQs are keyed by device UID in those files. Never modify them.
+- The EQ popover also reads a **Preset Library Folder**, defaulting to `~/coding projects/headphone-eq/presets` on Mac. Use one headphone subfolder per model, with Equalizer APO `.txt` files inside. Presets are grouped by the headphone name before ` · `. When a preset exists in both sources, use OnlyEQ's version; Library-only presets use their written preamp without a loudness trim. Edits in either source reload automatically.
+- On iPhone, copy the headphone folders (or the enclosing `presets` folder) into the app's **EQ Presets** folder in Files or Finder. The EQ popover remembers the chosen preset per output port UID/type. A/B compares the selected EQ with bypass on both platforms.
 - Let Sam pick the data folder once (store the path; the Mac target isn't sandboxed), defaulting to `~/Library/Application Support/OnlyEQ/`.
 - Auto-switch: map the current output device (CoreAudio device UID, falling back to name) to its headphone-eq device folder, and select the headphone and EQ last used on that device. Switch automatically when the output device changes. A manual choice in the EQ panel is remembered per device.
 - Limitation to show in the UI: an analog headphone jack can't tell which headphone is plugged in. When a device folder has several headphones, use the last-used one and offer a quick picker in the play bar.

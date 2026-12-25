@@ -105,6 +105,15 @@ final class AudioSessionManager {
         return outputs(previous) != outputs(AVAudioSession.sharedInstance().currentRoute)
     }
 
+    var presetRoute: (uid: String, name: String)? {
+        let ports = AVAudioSession.sharedInstance().currentRoute.outputs.sorted {
+            ($0.portType.rawValue, $0.uid) < ($1.portType.rawValue, $1.uid)
+        }
+        guard !ports.isEmpty else { return nil }
+        return (ports.map { "\($0.portType.rawValue):\($0.uid)" }.joined(separator: "|"),
+                ports.map(\.portName).joined(separator: ", "))
+    }
+
     func deactivate() {
         revision += 1
         actualSampleRate = nil

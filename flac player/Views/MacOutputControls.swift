@@ -54,13 +54,13 @@ struct MacOutputControls: View {
                 .buttonStyle(MacPlayBarButtonStyle())
                 .accessibilityLabel("Equalizer")
                 .help(player.headphoneEQSelection?.label ?? "Equalizer")
+                .popover(isPresented: $showingEQ) { EQPresetBrowser() }
                 if player.showsHeadphoneQuickPicker {
                     HeadphoneQuickPicker()
                 }
             }
         }
         .controlSize(.large)
-        .sheet(isPresented: $showingEQ) { EQView() }
     }
 
     @ViewBuilder private var outputPicker: some View {
@@ -126,16 +126,16 @@ struct HeadphoneQuickPicker: View {
 
     var body: some View {
         Menu {
-            if player.headphoneEQModels.isEmpty {
+            if player.headphoneEQGroups.isEmpty {
                 Text("No headphone models in this folder")
-                Button("Choose headphone-eq Folder…") { player.chooseHeadphoneEQFolder() }
+                Button("Choose Preset Library Folder…") { player.choosePresetLibraryFolder() }
             }
-            ForEach(player.headphoneEQModels) { model in
-                Button { player.selectHeadphoneEQModel(model.id) } label: {
-                    if player.headphoneEQSelection?.modelID == model.id {
-                        Label(model.name, systemImage: "checkmark")
+            ForEach(player.headphoneEQGroups) { group in
+                Button { player.selectHeadphoneEQGroup(group.id) } label: {
+                    if player.headphoneEQGroupID == group.id {
+                        Label(group.name, systemImage: "checkmark")
                     } else {
-                        Text(model.name)
+                        Text(group.name)
                     }
                 }
             }

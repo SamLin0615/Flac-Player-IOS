@@ -33,7 +33,7 @@ struct FullPlayerView: View {
             .onChange(of: player.currentTime) { _, time in if !seeking { seekTime = time } }
             .onChange(of: player.currentSong?.id) { _, _ in seeking = false; seekTime = player.currentTime }
             .sheet(isPresented: $showingQueue) { QueueView().playerSheetIndicator() }
-            .sheet(isPresented: $showingEQ) { EQView().playerSheetIndicator() }
+            .popover(isPresented: $showingEQ) { EQPresetBrowser().playerSheetIndicator() }
             .sheet(isPresented: $showingLyrics) { if let song = player.currentSong { LyricsView(song: song).playerSheetIndicator() } }
             .sheet(isPresented: $addingToPlaylist) { if let song = player.currentSong { AddToPlaylistView(songs: [song]) } }
     }
@@ -105,6 +105,9 @@ struct FullPlayerView: View {
                             Button { showingQueue = true } label: {
                                 Image(systemName: "list.bullet").frame(maxWidth: .infinity, minHeight: 44)
                             }.accessibilityLabel("Queue")
+                            Button { showingEQ = true } label: {
+                                Image(systemName: "slider.horizontal.3").frame(maxWidth: .infinity, minHeight: 44)
+                            }.accessibilityLabel("Equalizer")
                         }.font(.title3).buttonStyle(.plain)
                         if let next = player.upcomingSongs.first {
                             Text("Next: \(next.title)").lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
