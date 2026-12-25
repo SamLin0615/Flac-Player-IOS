@@ -8,6 +8,11 @@ Interest instrument to see them.
 
 Record each of these for 30 seconds: idle playback on Songs, scrolling Songs,
 scrolling Albums, changing sidebar pages, and continuous window resize.
+Include Albums → Songs → Recently Played → Most Played → Artists → Albums
+in the sidebar run. Repeat from an open album to check that switching sections
+clears the detail path. On Songs, confirm sorting, multi-selection, and
+Command-L still work. Check the console for the NSTableView reentrancy warning
+at setup and during these switches.
 For each run, record:
 
 - SwiftUI body count for the song table, rows, album cards, Now Playing and

@@ -22,12 +22,10 @@ struct QueueView: View {
                     clearButton
                 }.padding(.horizontal)
                 List { sections }.listStyle(.plain).scrollContentBackground(.hidden)
-            }.confirmationDialog("Clear Up Next?", isPresented: $confirmingClear, titleVisibility: .visible) {
-                Button("Clear", role: .destructive) { player.clearUpNext() }
-                Button("Cancel", role: .cancel) {}
             }
+            .alert("Clear Up Next?", isPresented: $confirmingClear) { clearActions }
         } else {
-            window
+            window.alert("Clear Up Next?", isPresented: $confirmingClear) { clearActions }
         }
         #else
         window
@@ -63,13 +61,15 @@ struct QueueView: View {
                 .toolbar { queueToolbar }
             #endif
         }
-        .confirmationDialog("Clear Up Next?", isPresented: $confirmingClear, titleVisibility: .visible) {
-            Button("Clear", role: .destructive) { player.clearUpNext() }
-            Button("Cancel", role: .cancel) {}
-        }
         #if os(macOS)
+        .confirmationDialog("Clear Up Next?", isPresented: $confirmingClear, titleVisibility: .visible) { clearActions }
         .frame(minWidth: closeInspector == nil ? 480 : nil, minHeight: closeInspector == nil ? 480 : nil)
         #endif
+    }
+
+    @ViewBuilder private var clearActions: some View {
+        Button("Clear", role: .destructive) { player.clearUpNext() }
+        Button("Cancel", role: .cancel) {}
     }
 
     @ToolbarContentBuilder private var queueToolbar: some ToolbarContent {

@@ -15,6 +15,16 @@ extension FocusedValues {
     @Entry var macLibraryActions: MacLibraryActions?
 }
 
+private enum MacLibraryDestination: Hashable {
+    case album(Album.ID)
+    case artist(String)
+}
+
+private struct MacSongReveal: Equatable {
+    let songID: String
+    let requestID = UUID()
+}
+
 struct MacLibraryView: View {
     @Environment(MusicLibrary.self) private var library
     @Environment(FLACPlayer.self) private var player
@@ -28,8 +38,8 @@ struct MacLibraryView: View {
     @State private var editingPlaylist = false
     @State private var renamingPlaylist: Playlist?
     @State private var playlistName = ""
-    @State private var detailReset = UUID()
-    @State private var focusedSongID: String?
+    @State private var detailPath: [MacLibraryDestination] = []
+    @State private var focusedSong: MacSongReveal?
     @State private var actions = MacLibraryActions()
 
     private enum SectionID: String, CaseIterable {
@@ -55,11 +65,23 @@ struct MacLibraryView: View {
             sidebar
                 .navigationSplitViewColumnWidth(min: 170, ideal: 200, max: 260)
         } detail: {
-            NavigationStack {
+            NavigationStack(path: $detailPath) {
                 Group {
                     if !term.isEmpty { searchResults }
                     else if showingPlayer { MacNowPlaying() }
                     else { libraryContent }
+                }
+                .navigationDestination(for: MacLibraryDestination.self) { destination in
+                    switch destination {
+                    case .album(let id):
+                        if let album = library.albums.first(where: { $0.id == id }) {
+                            MacAlbumPage(album: album)
+                        } else {
+                            ContentUnavailableView("Album Unavailable", systemImage: "music.note")
+                        }
+                    case .artist(let artist):
+                        MacArtistTracks(artist: artist)
+                    }
                 }
                 .toolbar {
                     ToolbarItemGroup {
@@ -70,8 +92,6 @@ struct MacLibraryView: View {
                     }
                 }
             }
-            .id(selected)
-            .id(detailReset)
         }
         .searchable(text: $query, isPresented: $searchPresented, prompt: "Songs, albums, artists")
         .inspector(isPresented: $showingQueue) {
@@ -83,7 +103,7 @@ struct MacLibraryView: View {
         .focusedSceneValue(\.macLibraryActions, actions)
         .onAppear {
             actions.search = {
-                detailReset = UUID()
+                detailPath.removeAll()
                 searchPresented = true
             }
             actions.queue = { showingQueue.toggle() }
@@ -117,7 +137,7 @@ struct MacLibraryView: View {
             Button(renamingPlaylist == nil ? "Create" : "Save") {
                 let name = playlistName.trimmingCharacters(in: .whitespacesAndNewlines)
                 if let playlist = renamingPlaylist { library.renamePlaylist(playlist, name: name) }
-                else { selected = playlistKey(library.createPlaylist(name: name)); showingPlayer = false }
+                else { selectSection(playlistKey(library.createPlaylist(name: name))) }
             }.disabled(playlistName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             Button("Cancel", role: .cancel) {}
         }
@@ -129,11 +149,7 @@ struct MacLibraryView: View {
             guard let choice, choice != selected else { return }
             DispatchQueue.main.async {
                 guard choice != selected else { return }
-                selected = choice
-                focusedSongID = nil
-                showingPlayer = false
-                query = ""
-                searchPresented = false
+                selectSection(choice)
             }
         })) {
             Section("Library") {
@@ -154,7 +170,7 @@ struct MacLibraryView: View {
                         .collectionActions(library.songsForPlaylist(playlist), extra: {
                             Button("Rename", systemImage: "pencil") { editPlaylist(playlist) }
                             Button("Delete", systemImage: "trash", role: .destructive) {
-                                if selected == playlistKey(playlist) { selected = SectionID.albums.rawValue }
+                                if selected == playlistKey(playlist) { selectSection(SectionID.albums.rawValue) }
                                 library.deletePlaylist(playlist)
                             }
                         })
@@ -190,16 +206,16 @@ struct MacLibraryView: View {
             if !artists.isEmpty {
                 Text("Artists").font(.headline).padding(.horizontal, 12)
                 ScrollView(.horizontal) {
-                    HStack {
+                    LazyHStack {
                         ForEach(artists, id: \.self) { artist in
-                            NavigationLink(artist) { artistPage(artist) }
+                            NavigationLink(artist, value: MacLibraryDestination.artist(artist))
                         }
                     }.padding(.horizontal, 12)
                 }
             }
             if !albums.isEmpty {
                 ScrollView(.horizontal) {
-                    HStack(alignment: .top, spacing: 16) {
+                    LazyHStack(alignment: .top, spacing: 16) {
                         ForEach(albums) { album in albumLink(album).frame(width: 130) }
                     }.padding(12)
                 }.frame(height: 190)
@@ -216,24 +232,29 @@ struct MacLibraryView: View {
             songPage(folder.name, songs: library.songs.filter { $0.sourceID == folder.id.uuidString })
         } else {
             switch SectionID(rawValue: selected) ?? .albums {
-            case .albums:
-                albumGrid(library.albums).navigationTitle("Albums")
+            case .albums, .recentlyAdded:
+                let recent = selected == SectionID.recentlyAdded.rawValue
+                albumGrid(recent ? library.albums(containing: library.recentlyAdded) : library.albums)
+                    .navigationTitle(recent ? "Recently Added" : "Albums")
             case .artists:
                 MacArtistsPage()
-            case .songs: songPage("Songs", songs: library.songs)
-            case .recentlyAdded: albumGrid(library.albums(containing: library.recentlyAdded)).navigationTitle("Recently Added")
-            case .recentlyPlayed: songPage("Recently Played", songs: library.recentlyPlayed)
-            case .mostPlayed: songPage("Most Played", songs: library.mostPlayed)
+            case .songs, .recentlyPlayed, .mostPlayed:
+                let section = SectionID(rawValue: selected) ?? .songs
+                songPage(section.label.title, songs: rankedSongs(for: section))
             }
         }
     }
 
     private func songPage(_ title: String, songs: [Song]) -> some View {
-        MacSongTable(songs: songs, revealID: focusedSongID).navigationTitle(title)
+        MacSongTable(songs: songs, reveal: focusedSong, scope: selected).navigationTitle(title)
     }
 
-    private func artistPage(_ artist: String) -> some View {
-        MacArtistTracks(artist: artist)
+    private func rankedSongs(for section: SectionID) -> [Song] {
+        switch section {
+        case .recentlyPlayed: library.recentlyPlayed
+        case .mostPlayed: library.mostPlayed
+        default: library.songs
+        }
     }
 
     private func albumGrid(_ albums: [Album]) -> some View {
@@ -253,7 +274,7 @@ struct MacLibraryView: View {
     }
 
     private func albumLink(_ album: Album) -> some View {
-        NavigationLink { MacAlbumPage(album: album) } label: { AlbumCard(album: album) }
+        NavigationLink(value: MacLibraryDestination.album(album.id)) { AlbumCard(album: album) }
             .buttonStyle(.plain)
             .collectionActions(album.songs)
             .draggable(MacLibraryDrag.encode(album.songs))
@@ -271,7 +292,7 @@ struct MacLibraryView: View {
     private func showNowPlaying() {
         query = ""
         searchPresented = false
-        detailReset = UUID()
+        detailPath.removeAll()
         showingPlayer = true
     }
 
@@ -281,17 +302,22 @@ struct MacLibraryView: View {
 
     private func closeNowPlaying() {
         showingPlayer = false
-        detailReset = UUID()
+        detailPath.removeAll()
     }
 
     private func goToCurrentSong() {
         guard let song = player.currentSong else { return }
-        selected = SectionID.songs.rawValue
+        selectSection(SectionID.songs.rawValue)
+        focusedSong = MacSongReveal(songID: song.id)
+    }
+
+    private func selectSection(_ section: String) {
+        selected = section
         query = ""
         searchPresented = false
         showingPlayer = false
-        focusedSongID = song.id
-        detailReset = UUID()
+        focusedSong = nil
+        detailPath.removeAll()
     }
 }
 
@@ -348,11 +374,13 @@ private struct MacSongTable: View {
     @State private var selection = Set<String>()
     @State private var sortOrder: [KeyPathComparator<Row>] = []
     @State private var rows: [Row] = []
-    @State private var revealed = false
+    @State private var appliedScope: String?
+    @State private var appliedReveal: MacSongReveal?
     @State private var playlistSongs: [Song] = []
     @State private var addingToPlaylist = false
     let songs: [Song]
-    var revealID: String? = nil
+    var reveal: MacSongReveal? = nil
+    var scope: String? = nil
     var showDiscHeaders = false
     var onRemove: ((Set<String>) -> Void)? = nil
     var onReorder: (([String], String) -> Bool)? = nil
@@ -374,6 +402,7 @@ private struct MacSongTable: View {
         var revision: Int
         var playStats: [String: PlayStats]
         var sortOrder: [KeyPathComparator<Row>]
+        var scope: String?
     }
 
     var body: some View {
@@ -382,26 +411,41 @@ private struct MacSongTable: View {
         #endif
         ScrollViewReader { proxy in
             let inputs = RowInputs(songs: songs, revision: library.songsRevision,
-                                   playStats: library.playStats, sortOrder: sortOrder)
+                                   playStats: library.playStats, sortOrder: sortOrder, scope: scope)
+            let readyReveal = reveal.flatMap { request in
+                appliedScope == scope && rows.contains(where: { $0.id == request.songID }) ? request : nil
+            }
             table
                 .task(id: inputs) {
                     await Task.yield()
                     guard !Task.isCancelled else { return }
                     rebuildRows(inputs)
                 }
-                .task(id: rows.count) {
-                    guard !revealed, let revealID, rows.contains(where: { $0.id == revealID }) else { return }
+                .task(id: readyReveal) {
+                    guard let readyReveal, readyReveal != appliedReveal else { return }
                     await Task.yield()
                     guard !Task.isCancelled else { return }
-                    revealed = true
-                    selection = [revealID]
-                    proxy.scrollTo(revealID, anchor: .center)
+                    appliedReveal = readyReveal
+                    selection = [readyReveal.songID]
+                    proxy.scrollTo(readyReveal.songID, anchor: .center)
                 }
         }
     }
 
     private var table: some View {
-        Table(of: Row.self, selection: $selection, sortOrder: $sortOrder) {
+        let tableSelection = Binding(get: { selection }, set: { ids in
+            DispatchQueue.main.async {
+                guard appliedScope == scope, ids != selection else { return }
+                selection = Set(rows.lazy.map(\.id).filter { ids.contains($0) })
+            }
+        })
+        let tableSort = Binding(get: { sortOrder }, set: { order in
+            DispatchQueue.main.async {
+                guard appliedScope == scope, order != sortOrder else { return }
+                sortOrder = order
+            }
+        })
+        return Table(of: Row.self, selection: tableSelection, sortOrder: tableSort) {
             TableColumn("#", sortUsing: KeyPathComparator(\Row.track)) { row in
                 Text(row.song.trackNumber.map(String.init) ?? "–")
             }
@@ -483,6 +527,13 @@ private struct MacSongTable: View {
         #endif
         let updated = inputs.songs.map { Row(song: $0, plays: inputs.playStats[$0.id]?.playCount ?? 0) }
         let sorted = inputs.sortOrder.isEmpty ? updated : updated.sorted(using: inputs.sortOrder)
+        if appliedScope != inputs.scope {
+            appliedScope = inputs.scope
+            selection = []
+        } else if !selection.isEmpty {
+            let kept = Set(sorted.lazy.map(\.id).filter { selection.contains($0) })
+            if kept != selection { selection = kept }
+        }
         if showDiscHeaders {
             let discs = Dictionary(grouping: sorted) { $0.song.discNumber ?? 1 }
             rows = discs.keys.sorted().flatMap { discs[$0] ?? [] }
@@ -507,11 +558,15 @@ private struct MacArtistsPage: View {
 
     var body: some View {
         HSplitView {
-            List(library.artists, id: \.self, selection: $selection) { artist in
+            List(library.artists, id: \.self, selection: Binding(get: { selection }, set: { artist in
+                DispatchQueue.main.async {
+                    if artist != selection { selection = artist }
+                }
+            })) { artist in
                 Text(artist).tag(artist)
             }.frame(minWidth: 120, idealWidth: 185, maxWidth: 250)
             if let artist = selection ?? library.artists.first {
-                MacArtistTracks(artist: artist).id(artist)
+                MacArtistTracks(artist: artist)
             } else {
                 ContentUnavailableView("No Artists", systemImage: "music.mic")
             }
@@ -531,14 +586,14 @@ private struct MacArtistTracks: View {
                 ScrollView(.horizontal) {
                     LazyHStack(alignment: .top, spacing: 16) {
                         ForEach(albums) { album in
-                            NavigationLink { MacAlbumPage(album: album) } label: {
+                            NavigationLink(value: MacLibraryDestination.album(album.id)) {
                                 AlbumCard(album: album).frame(width: 128)
                             }.buttonStyle(.plain).collectionActions(album.songs)
                         }
                     }.padding(.horizontal)
                 }.frame(height: 178)
             }
-            MacSongTable(songs: library.songs.filter { $0.albumArtist == artist || $0.artist == artist })
+            MacSongTable(songs: library.songs.filter { $0.albumArtist == artist || $0.artist == artist }, scope: artist)
         }.navigationTitle(artist)
     }
 }
@@ -554,7 +609,7 @@ private struct MacAlbumPage: View {
                 ThumbnailArtworkView(song: current.artworkSong, size: 240)
                 VStack(alignment: .leading, spacing: 8) {
                     Text(current.title).font(.largeTitle.bold())
-                    NavigationLink(current.artist) { MacArtistTracks(artist: current.artist) }
+                    NavigationLink(current.artist, value: MacLibraryDestination.artist(current.artist))
                     if let year = current.year { Text(String(year)).foregroundStyle(.secondary) }
                     CollectionPlaybackHeader(songs: current.songs).frame(maxWidth: 300)
                 }
@@ -623,10 +678,10 @@ private struct MacNowPlaying: View {
                             .animation(.easeInOut(duration: 0.22), value: player.isPlaying)
                         Text(song.title).font(.title2.bold())
                         HStack(spacing: 5) {
-                            NavigationLink(song.artist) { MacArtistTracks(artist: song.artist) }
+                            NavigationLink(song.artist, value: MacLibraryDestination.artist(song.artist))
                             if let album = library.albums(containing: [song]).first {
                                 Text("·").accessibilityHidden(true)
-                                NavigationLink(song.album) { MacAlbumPage(album: album) }
+                                NavigationLink(song.album, value: MacLibraryDestination.album(album.id))
                             }
                         }.buttonStyle(.plain).foregroundStyle(.secondary)
                         Text("\(song.formatName) · \(song.bitDepth)-bit / \(String(format: "%g", song.sampleRate / 1000)) kHz")
