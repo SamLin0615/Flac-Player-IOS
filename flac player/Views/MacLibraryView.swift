@@ -1,5 +1,6 @@
 #if os(macOS)
 import SwiftUI
+import AppKit
 
 struct MacLibraryActions {
     let search: () -> Void
@@ -80,7 +81,11 @@ struct MacLibraryView: View {
             queue: { showingQueue.toggle() }
         ))
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            MacPlayBar(openPlayer: showNowPlaying)
+            Color.clear.frame(height: 80).allowsHitTesting(false)
+        }
+        .overlay(alignment: .bottom) {
+            MacPlayBar(openPlayer: showNowPlaying, toggleQueue: { showingQueue.toggle() })
+                .padding([.horizontal, .bottom], 12)
         }
         .sheet(isPresented: $showingEQ) { EQPresetBrowser() }
         .sheet(isPresented: $showingFolders) { MusicFoldersView() }
@@ -286,6 +291,7 @@ private struct MacSongTable: View {
                 HStack {
                     if player.currentSong?.id == row.id {
                         Image(systemName: player.isPlaying ? "speaker.wave.2.fill" : "pause.fill")
+                            .foregroundStyle(Color.accentColor)
                             .accessibilityLabel(player.isPlaying ? "Now playing" : "Playback paused")
                     }
                     Text(row.song.title).fontWeight(.medium).lineLimit(1)
@@ -294,7 +300,7 @@ private struct MacSongTable: View {
                 .contentShape(Rectangle())
                 .draggable(MacLibraryDrag.encode([row.song]))
                 .opacity(row.song.isAvailable ? 1 : 0.5)
-                .help(row.song.isAvailable ? row.song.title : "Source unavailable")
+                .accessibilityHint(row.song.isAvailable ? "" : "Source unavailable")
             }.width(min: 100, ideal: 175)
             TableColumn("Artist", value: \.artist) { Text($0.song.artist) }.width(min: 70, ideal: 120)
             TableColumn("Album", value: \.album) { Text($0.song.album) }.width(min: 70, ideal: 120)
@@ -364,13 +370,16 @@ private struct MacNowPlaying: View {
             if let song = player.currentSong {
                 ScrollView {
                     VStack(spacing: 16) {
-                        ArtworkView(artwork: player.currentArtwork, size: min(380, max(0, geometry.size.width - 56)))
+                        ArtworkView(artwork: player.currentArtwork,
+                                    size: min(player.isPlaying ? 380 : 308, max(0, geometry.size.width - 56)), cornerRadius: 12)
+                            .shadow(color: .black.opacity(0.32), radius: 18, y: 9)
+                            .animation(.easeInOut(duration: 0.22), value: player.isPlaying)
                             .gesture(DragGesture(minimumDistance: 30).onEnded { value in
                                 guard abs(value.translation.width) > abs(value.translation.height) else { return }
                                 if value.translation.width < -50 { player.next() }
                                 else if value.translation.width > 50 { player.previous() }
                             })
-                        Text(song.title).font(.largeTitle.bold())
+                        Text(song.title).font(.title2.bold())
                         Text("\(song.artist) · \(song.album)").foregroundStyle(.secondary)
                         Text("\(song.formatName) · \(song.bitDepth)-bit / \(String(format: "%g", song.sampleRate / 1000)) kHz")
                             .font(.caption).foregroundStyle(.secondary)
@@ -413,11 +422,11 @@ private struct MacNowPlaying: View {
         HStack {
             Button { player.toggleShuffle() } label: {
                 Label("Shuffle", systemImage: "shuffle")
-                    .foregroundStyle(player.shuffleEnabled ? Color.accentColor : Color.secondary)
+                    .foregroundStyle(player.shuffleEnabled ? Color.primary : Color.secondary)
             }
             Button { player.cycleRepeatMode() } label: {
                 Label(player.repeatMode == .one ? "Repeat One" : "Repeat", systemImage: player.repeatMode == .one ? "repeat.1" : "repeat")
-                    .foregroundStyle(player.repeatMode == .off ? Color.secondary : Color.accentColor)
+                    .foregroundStyle(player.repeatMode == .off ? Color.secondary : Color.primary)
             }
             Menu("Playback Options", systemImage: "ellipsis.circle") {
                 Button("Add to Playlist…") { addingToPlaylist = true }
@@ -443,49 +452,60 @@ private struct MacNowPlaying: View {
             } else if player.sleepAtEndOfTrack {
                 Text("Sleep at end of track").font(.caption).foregroundStyle(.secondary)
             }
-        }.labelStyle(.iconOnly)
+        }.labelStyle(.iconOnly).buttonStyle(MacPlayBarButtonStyle())
     }
 }
 
 private struct MacPlayBar: View {
     @Environment(FLACPlayer.self) private var player
-    @Environment(\.displayScale) private var displayScale
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     let openPlayer: () -> Void
+    let toggleQueue: () -> Void
+
+    private let shape = RoundedRectangle(cornerRadius: 16)
 
     var body: some View {
-        VStack(spacing: 0) {
-            Rectangle().fill(Color.white.opacity(0.18)).frame(height: 1 / displayScale)
-            HStack(spacing: 12) {
-                nowPlaying.frame(minWidth: 150, maxWidth: .infinity, alignment: .leading)
-                VStack(spacing: 3) {
-                    HStack(spacing: 8) {
-                        transportButton("Previous track", icon: "backward.end.fill") { player.previous() }
-                        transportButton(player.isPlaying ? "Pause" : "Play", icon: player.isPlaying ? "pause.fill" : "play.fill") {
-                            player.togglePlayPause()
-                        }
-                        transportButton("Next track", icon: "forward.end.fill") { player.next() }
-                    }
-                    .disabled(player.currentSong == nil)
-                    if let song = player.currentSong {
-                        PlaybackScrubber(song: song, compact: true)
-                    }
-                }
-                .frame(minWidth: 175, maxWidth: 340)
-                MacOutputControls()
-                    .frame(width: 244)
+        if reduceTransparency {
+            controls.background(Color(nsColor: .windowBackgroundColor), in: shape)
+        } else if #available(macOS 26.0, *) {
+            GlassEffectContainer {
+                controls.glassEffect(.regular, in: shape)
             }
-            .padding(.horizontal, 12)
-            .frame(height: 156)
+        } else {
+            controls.background(.regularMaterial, in: shape)
         }
-        .background(Color(red: 28 / 255, green: 28 / 255, blue: 30 / 255))
-        .environment(\.colorScheme, .dark)
+    }
+
+    private var controls: some View {
+        HStack(spacing: 10) {
+            nowPlaying.frame(minWidth: 124, maxWidth: .infinity, alignment: .leading)
+            VStack(spacing: 1) {
+                HStack(spacing: 6) {
+                    transportButton("Previous track", icon: "backward.end.fill", size: 17) { player.previous() }
+                    transportButton(player.isPlaying ? "Pause" : "Play", icon: player.isPlaying ? "pause.fill" : "play.fill", size: 24) {
+                        player.togglePlayPause()
+                    }
+                    transportButton("Next track", icon: "forward.end.fill", size: 17) { player.next() }
+                }
+                .disabled(player.currentSong == nil)
+                if let song = player.currentSong {
+                    PlaybackScrubber(song: song, compact: true)
+                }
+            }
+            .frame(minWidth: 160, maxWidth: 340)
+            MacOutputControls(toggleQueue: toggleQueue)
+                .frame(width: 260)
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 68)
+        .foregroundStyle(.primary)
     }
 
     @ViewBuilder private var nowPlaying: some View {
         if let song = player.currentSong {
             Button(action: openPlayer) {
                 HStack(spacing: 8) {
-                    ThumbnailArtworkView(song: song, size: 42)
+                    ThumbnailArtworkView(song: song, size: 44, cornerRadius: 6)
                     VStack(alignment: .leading, spacing: 3) {
                         Text(song.title).font(.subheadline.weight(.semibold)).lineLimit(1)
                         Text(song.artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
@@ -500,11 +520,10 @@ private struct MacPlayBar: View {
         }
     }
 
-    private func transportButton(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) { Image(systemName: icon).frame(width: 30, height: 28) }
+    private func transportButton(_ title: String, icon: String, size: CGFloat, action: @escaping () -> Void) -> some View {
+        Button(action: action) { Image(systemName: icon).font(.system(size: size)).frame(width: 30, height: 32) }
             .buttonStyle(MacPlayBarButtonStyle())
             .accessibilityLabel(title)
-            .help(title)
     }
 }
 
@@ -516,16 +535,12 @@ struct MacPlayBarButtonStyle: ButtonStyle {
     private struct Highlight: View {
         let configuration: Configuration
         @Environment(\.isEnabled) private var enabled
-        @State private var hovered = false
 
         var body: some View {
             configuration.label
                 .frame(minWidth: 28, minHeight: 28)
                 .contentShape(Rectangle())
-                .background(Color.white.opacity(configuration.isPressed ? 0.2 : hovered && enabled ? 0.1 : 0),
-                            in: RoundedRectangle(cornerRadius: 5))
-                .opacity(enabled ? 1 : 0.4)
-                .onHover { hovered = $0 }
+                .opacity(enabled ? (configuration.isPressed ? 0.72 : 1) : 0.4)
         }
     }
 }

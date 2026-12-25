@@ -3,18 +3,32 @@ import SwiftUI
 struct SignalPathBadge: View {
     let path: SignalPath
     var minimumHeight: CGFloat? = nil
+    var plain = false
     @State private var showingDetails = false
 
     var body: some View {
+        badge
+        .popover(isPresented: $showingDetails) {
+            details
+        }
+    }
+
+    @ViewBuilder private var badge: some View {
+        if plain { button.buttonStyle(.plain) }
+        else { button.buttonStyle(.bordered) }
+    }
+
+    private var button: some View {
         Button { showingDetails.toggle() } label: {
             Text(path.badge)
                 .font(.caption.weight(.semibold))
                 .lineLimit(1)
                 .frame(minHeight: minimumHeight)
         }
-        .buttonStyle(.bordered)
         .accessibilityHint("Show signal path")
-        .popover(isPresented: $showingDetails) {
+    }
+
+    private var details: some View {
             VStack(alignment: .leading, spacing: 10) {
                 Text("Signal Path").font(.headline)
                 Text("Source: \(path.codec), \(path.bitDepth)-bit, \(SignalPath.rateLabel(path.sourceRate)) kHz, \(path.channels) ch")
@@ -36,6 +50,5 @@ struct SignalPathBadge: View {
             #if os(macOS)
             .frame(minWidth: 320, maxWidth: 460)
             #endif
-        }
     }
 }

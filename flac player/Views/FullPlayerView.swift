@@ -265,7 +265,6 @@ struct PlaybackScrubber: View {
     @Environment(FLACPlayer.self) private var player
     @State private var seekTime: TimeInterval = 0
     @State private var seeking = false
-    @State private var hovering = false
     let song: Song
     let compact: Bool
 
@@ -278,8 +277,6 @@ struct PlaybackScrubber: View {
                 HStack(spacing: 5) {
                     Text(MusicFormatting.duration(seekTime))
                     waveform
-                        .background(Color.white.opacity(seeking ? 0.14 : hovering ? 0.08 : 0), in: RoundedRectangle(cornerRadius: 4))
-                        .onHover { hovering = $0 }
                     Text(MusicFormatting.duration(song.duration))
                 }.font(.caption.monospacedDigit())
             } else {
@@ -300,9 +297,10 @@ struct PlaybackScrubber: View {
 
     private var waveform: some View {
         WaveformScrubber(duration: song.duration, amplitudes: player.currentAmplitude,
-                         currentTime: $seekTime, seeking: $seeking, height: compact ? 28 : 16,
-                         playedColor: .white, unplayedColor: .white.opacity(0.28),
-                         minimumHitHeight: compact ? 28 : 44) { player.seek(to: $0) }
+                         currentTime: $seekTime, seeking: $seeking, height: compact ? 8 : 16,
+                         playedColor: compact ? .primary : .white,
+                         unplayedColor: compact ? .primary.opacity(0.3) : .white.opacity(0.28),
+                         minimumHitHeight: compact ? 24 : 44) { player.seek(to: $0) }
     }
 }
 

@@ -4,86 +4,64 @@ import AppKit
 
 struct MacOutputControls: View {
     @Environment(FLACPlayer.self) private var player
-    @State private var draggingVolume = false
-    @State private var hoveringVolume = false
-    @State private var hoveringPicker = false
-    @State private var hoveringSettings = false
     @State private var showingEQ = false
+    let toggleQueue: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 6) {
-                if let path = player.signalPath {
-                    SignalPathBadge(path: path, minimumHeight: 28)
-                }
-                Spacer(minLength: 0)
-                Menu {
-                    Toggle("Exclusive Mode", isOn: Binding(get: { player.exclusiveOutputEnabled }, set: { player.setExclusiveOutputEnabled($0) }))
-                    Toggle("Release device when paused", isOn: Binding(get: { player.releasePausedOutput }, set: { player.setReleasePausedOutput($0) }))
-                    Toggle("Mute other outputs while exclusive", isOn: Binding(get: { player.muteOtherOutputs }, set: { player.setMuteOtherOutputs($0) }))
-                    Button("Restore All Outputs") { player.restoreAllOutputs() }
-                } label: {
-                    Image(systemName: "gearshape").frame(minWidth: 28, minHeight: 28)
-                }
-                .fixedSize()
-                .background(Color.white.opacity(hoveringSettings ? 0.08 : 0), in: RoundedRectangle(cornerRadius: 4))
-                .onHover { hoveringSettings = $0 }
-                .accessibilityLabel("Output Settings")
-                .help("Output Settings")
-            }
-            HStack(spacing: 6) {
-                Text("Output").font(.caption).foregroundStyle(.secondary)
+        VStack(spacing: 0) {
+            HStack(spacing: 4) {
                 outputPicker
-                .lineLimit(1)
-                .frame(minHeight: 28)
-                .background(Color.white.opacity(hoveringPicker ? 0.08 : 0), in: RoundedRectangle(cornerRadius: 4))
-                .onHover { hoveringPicker = $0 }
-            }
-            if let name = player.selectedOutputName {
-                Text(name).font(.caption).foregroundStyle(.secondary).lineLimit(1).help(name)
-            }
-            if let statusText {
-                Text(statusText).font(.caption).foregroundStyle(.secondary).lineLimit(1).help(statusText)
-            }
-            volumeControls
-            HStack(spacing: 6) {
+                Button(action: toggleQueue) { Image(systemName: "list.bullet") }
+                    .buttonStyle(MacPlayBarButtonStyle()).accessibilityLabel("Toggle Queue")
                 Button { showingEQ = true } label: {
-                    Label(player.headphoneEQSelection?.label ?? "EQ", systemImage: "slider.horizontal.3")
-                        .lineLimit(1)
+                    Image(systemName: "slider.horizontal.3")
                 }
                 .buttonStyle(MacPlayBarButtonStyle())
                 .accessibilityLabel("Equalizer")
-                .help(player.headphoneEQSelection?.label ?? "Equalizer")
+                .accessibilityValue(player.headphoneEQSelection?.label ?? "")
                 .popover(isPresented: $showingEQ) { EQPresetBrowser() }
                 if player.showsHeadphoneQuickPicker {
                     HeadphoneQuickPicker()
                 }
             }
+            HStack(spacing: 4) {
+                if let statusText {
+                    Text(statusText).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                } else if let path = player.signalPath {
+                    SignalPathBadge(path: path, minimumHeight: 28, plain: true)
+                }
+                Spacer(minLength: 0)
+                volumeControls
+            }
         }
-        .controlSize(.large)
+        .controlSize(.small)
     }
 
-    @ViewBuilder private var outputPicker: some View {
-        if let saved = player.manualOutputUID, !player.outputDevices.contains(where: { $0.uid == saved }) {
-            let title = player.selectedOutputName.map { "Automatic — \($0)" } ?? "Automatic"
-            Menu {
-                Button("Automatic") { player.selectOutput(nil) }
+    private var outputPicker: some View {
+        let selected = player.outputDevices.first { $0.uid == player.manualOutputUID }
+        let title = selected?.name ?? (player.selectedOutputName.map { "Automatic — \($0)" } ?? "Automatic")
+        return Menu {
+            Button("Automatic") { player.selectOutput(nil) }
+            if let saved = player.manualOutputUID, selected == nil {
                 Text("\(player.savedOutputName ?? saved) (Unavailable)")
-                Divider()
-                ForEach(player.outputDevices) { device in
-                    Button(device.name) { player.selectOutput(device.uid) }
-                }
-            } label: {
-                Text(title).lineLimit(1)
             }
-            .accessibilityLabel("Output: \(title)")
-            .help(title)
-        } else {
-            Picker("Output", selection: Binding(get: { player.manualOutputUID }, set: { player.selectOutput($0) })) {
-                Text("Automatic").tag(nil as String?)
-                ForEach(player.outputDevices) { device in Text(device.name).tag(Optional(device.uid)) }
-            }.labelsHidden()
+            ForEach(player.outputDevices) { device in
+                Button { player.selectOutput(device.uid) } label: {
+                    if selected?.uid == device.uid { Label(device.name, systemImage: "checkmark") }
+                    else { Text(device.name) }
+                }
+            }
+            Divider()
+            Toggle("Exclusive Mode", isOn: Binding(get: { player.exclusiveOutputEnabled }, set: { player.setExclusiveOutputEnabled($0) }))
+            Toggle("Release device when paused", isOn: Binding(get: { player.releasePausedOutput }, set: { player.setReleasePausedOutput($0) }))
+            Toggle("Mute other outputs while exclusive", isOn: Binding(get: { player.muteOtherOutputs }, set: { player.setMuteOtherOutputs($0) }))
+            Button("Restore All Outputs") { player.restoreAllOutputs() }
+        } label: {
+            Label(title, systemImage: "hifispeaker")
+                .lineLimit(1).frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
         }
+        .menuStyle(.borderlessButton)
+        .accessibilityLabel("Output: \(title)")
     }
 
     private var statusText: String? {
@@ -102,19 +80,8 @@ struct MacOutputControls: View {
                 .accessibilityLabel(muted ? "Unmute" : "Mute")
             }
             if let volume = player.hardwareVolume {
-                HardwareVolumeSlider(value: volume, update: { player.setHardwareVolume($0) }, tracking: { draggingVolume = $0 })
-                    .frame(minWidth: 85, maxWidth: 145).frame(height: 28)
-                    .background(Color.white.opacity(draggingVolume ? 0.14 : hoveringVolume ? 0.08 : 0), in: RoundedRectangle(cornerRadius: 4))
-                    .onHover { hoveringVolume = $0 }
-                    .overlay(alignment: .trailing) {
-                        if draggingVolume {
-                            Text("\(Int((volume * 100).rounded()))%")
-                                .monospacedDigit()
-                                .padding(5)
-                                .background(Color.black, in: Capsule())
-                                .allowsHitTesting(false)
-                        }
-                    }
+                HardwareVolumeSlider(value: volume, update: { player.setHardwareVolume($0) })
+                    .frame(width: 64, height: 28)
             }
         }
     }
@@ -122,7 +89,6 @@ struct MacOutputControls: View {
 
 struct HeadphoneQuickPicker: View {
     @Environment(FLACPlayer.self) private var player
-    @State private var hovered = false
 
     var body: some View {
         Menu {
@@ -147,23 +113,23 @@ struct HeadphoneQuickPicker: View {
                 .frame(minWidth: 28, minHeight: 28)
         }
         .fixedSize()
-        .background(Color.white.opacity(hovered ? 0.08 : 0), in: RoundedRectangle(cornerRadius: 4))
-        .onHover { hovered = $0 }
-        .help("Choose the headphone connected to this output")
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .accessibilityLabel("Choose Headphones")
     }
 }
 
 private struct HardwareVolumeSlider: NSViewRepresentable {
     let value: Double
     let update: (Double) -> Void
-    let tracking: (Bool) -> Void
 
     func makeNSView(context: Context) -> SliderView {
         let slider = SliderView(frame: .zero)
         slider.minValue = 0
         slider.maxValue = 1
         slider.isContinuous = true
-        slider.controlSize = .large
+        slider.controlSize = .small
+        slider.trackFillColor = .secondaryLabelColor
         slider.target = slider
         slider.action = #selector(SliderView.changed)
         slider.setAccessibilityLabel("Hardware volume")
@@ -173,20 +139,12 @@ private struct HardwareVolumeSlider: NSViewRepresentable {
     func updateNSView(_ slider: SliderView, context: Context) {
         slider.doubleValue = value
         slider.update = update
-        slider.tracking = tracking
     }
 
     final class SliderView: NSSlider {
         var update: ((Double) -> Void)?
-        var tracking: ((Bool) -> Void)?
 
         @objc func changed() { update?(doubleValue) }
-
-        override func mouseDown(with event: NSEvent) {
-            tracking?(true)
-            defer { tracking?(false) }
-            super.mouseDown(with: event)
-        }
 
         override func scrollWheel(with event: NSEvent) {
             let delta = event.scrollingDeltaY == 0 ? event.scrollingDeltaX : event.scrollingDeltaY

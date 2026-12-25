@@ -22,6 +22,7 @@ extension View {
 struct ArtworkView: View {
     let artwork: CGImage?
     var size: CGFloat = 56
+    var cornerRadius: CGFloat = 8
 
     var body: some View {
         Group {
@@ -33,7 +34,7 @@ struct ArtworkView: View {
             }
         }
         .frame(width: size, height: size)
-        .clipShape(RoundedRectangle(cornerRadius: size > 100 ? 16 : 8))
+        .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
         .accessibilityHidden(true)
     }
 }
@@ -74,6 +75,7 @@ struct SongRow: View {
 struct ThumbnailArtworkView: View {
     let song: Song?
     var size: CGFloat = 56
+    var cornerRadius: CGFloat = 8
     @Environment(\.displayScale) private var displayScale
     @State private var loaded: (Request, CGImage)?
 
@@ -85,7 +87,8 @@ struct ThumbnailArtworkView: View {
 
     var body: some View {
         let request = Request(id: song?.id, modified: song?.modified, pixels: max(1, Int((size * displayScale).rounded(.up))))
-        ArtworkView(artwork: loaded?.0 == request ? loaded?.1 : song?.cachedArtwork(maxPixels: request.pixels), size: size)
+        ArtworkView(artwork: loaded?.0 == request ? loaded?.1 : song?.cachedArtwork(maxPixels: request.pixels),
+                    size: size, cornerRadius: cornerRadius)
             .task(id: request) {
                 guard let song, song.hasArtwork else { return }
                 let image = await Task.detached(priority: .utility) { song.loadArtwork(maxPixels: request.pixels) }.value
