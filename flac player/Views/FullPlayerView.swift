@@ -279,8 +279,7 @@ struct FullPlayerView: View {
 
 struct PlaybackScrubber: View {
     @Environment(FLACPlayer.self) private var player
-    @State private var seekTime: TimeInterval = 0
-    @State private var seeking = false
+    @State private var seekTime: TimeInterval?
     let song: Song
     let compact: Bool
 
@@ -291,7 +290,7 @@ struct PlaybackScrubber: View {
         Group {
             if compact {
                 HStack(spacing: 5) {
-                    Text(MusicFormatting.duration(seekTime))
+                    Text(MusicFormatting.duration(displayTime))
                     waveform
                     Text(MusicFormatting.duration(song.duration))
                 }.font(.caption.monospacedDigit())
@@ -299,21 +298,22 @@ struct PlaybackScrubber: View {
                 VStack(spacing: 0) {
                     waveform
                     HStack {
-                        Text(MusicFormatting.duration(seekTime))
+                        Text(MusicFormatting.duration(displayTime))
                         Spacer()
-                        Text("−" + MusicFormatting.duration(max(0, song.duration - seekTime)))
+                        Text("−" + MusicFormatting.duration(max(0, song.duration - displayTime)))
                     }.font(.caption2.monospacedDigit())
                 }
             }
         }
         .foregroundStyle(.secondary)
-        .onChange(of: player.currentTime, initial: true) { _, time in if !seeking { seekTime = time } }
-        .onChange(of: song.id) { _, _ in seeking = false; seekTime = player.currentTime }
+        .onChange(of: song.id) { _, _ in seekTime = nil }
     }
+
+    private var displayTime: TimeInterval { seekTime ?? player.playbackClock.time }
 
     private var waveform: some View {
         WaveformScrubber(duration: song.duration, amplitudes: player.currentAmplitude,
-                         currentTime: $seekTime, seeking: $seeking, height: compact ? 8 : 16,
+                         currentTime: displayTime, seekTime: $seekTime, height: compact ? 8 : 16,
                          playedColor: compact ? .primary : .white,
                          unplayedColor: compact ? .primary.opacity(0.3) : .white.opacity(0.28),
                          minimumHitHeight: compact ? 24 : 44) { player.seek(to: $0) }
@@ -323,8 +323,8 @@ struct PlaybackScrubber: View {
 struct WaveformScrubber: View {
     let duration: TimeInterval
     let amplitudes: [Float]
-    @Binding var currentTime: TimeInterval
-    @Binding var seeking: Bool
+    let currentTime: TimeInterval
+    @Binding var seekTime: TimeInterval?
     var height: CGFloat = 64
     var playedColor: Color = .accentColor
     var unplayedColor: Color = .secondary.opacity(0.25)
@@ -355,10 +355,10 @@ struct WaveformScrubber: View {
             }
             .frame(height: max(height, minimumHitHeight)).contentShape(Rectangle())
             .highPriorityGesture(DragGesture(minimumDistance: 0)
-                .onChanged { value in seeking = true; currentTime = position(value.location.x, width: geometry.size.width) }
+                .onChanged { value in seekTime = position(value.location.x, width: geometry.size.width) }
                 .onEnded { value in
-                    currentTime = position(value.location.x, width: geometry.size.width)
-                    onSeek(currentTime); seeking = false
+                    onSeek(position(value.location.x, width: geometry.size.width))
+                    seekTime = nil
                 })
         }
         .frame(height: max(height, minimumHitHeight))
@@ -367,11 +367,10 @@ struct WaveformScrubber: View {
         .accessibilityValue(MusicFormatting.duration(currentTime))
         .accessibilityAdjustableAction { direction in
             switch direction {
-            case .increment: currentTime = min(duration, currentTime + 10)
-            case .decrement: currentTime = max(0, currentTime - 10)
+            case .increment: onSeek(min(duration, currentTime + 10))
+            case .decrement: onSeek(max(0, currentTime - 10))
             @unknown default: return
             }
-            onSeek(currentTime)
         }
     }
 

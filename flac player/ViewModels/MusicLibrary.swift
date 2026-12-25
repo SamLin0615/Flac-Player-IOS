@@ -11,7 +11,9 @@ class MusicLibrary {
     private(set) var songsRevision = 0
     var playlists: [Playlist] = []
     var newTracksAdded = 0
-    private(set) var playStats: [String: PlayStats] = [:]
+    private(set) var playStats: [String: PlayStats] = [:] {
+        didSet { rebuildPlayRankings() }
+    }
     private(set) var folders: [MusicFolder] = []
     private(set) var folderSongCounts: [UUID: Int] = [:]
     private(set) var isScanning = false
@@ -51,17 +53,16 @@ class MusicLibrary {
             return seen.insert(id).inserted ? byID[id] : nil
         }
     }
-    var recentlyPlayed: [Song] {
-        Array(songs.filter { playStats[$0.id]?.lastPlayed != nil }.sorted {
-            (playStats[$0.id]?.lastPlayed ?? .distantPast) > (playStats[$1.id]?.lastPlayed ?? .distantPast)
-        }.prefix(50))
-    }
-    var mostPlayed: [Song] {
-        Array(songs.filter { (playStats[$0.id]?.playCount ?? 0) > 0 }.sorted {
-            let left = playStats[$0.id]?.playCount ?? 0
-            let right = playStats[$1.id]?.playCount ?? 0
-            return left == right ? $0.title < $1.title : left > right
-        }.prefix(50))
+    private(set) var recentlyPlayed: [Song] = []
+    private(set) var mostPlayed: [Song] = []
+
+    private func rebuildPlayRankings() {
+        let played = indexedSongs.compactMap { song in playStats[song.id].map { (song, $0) } }
+        recentlyPlayed = played.compactMap { song, stats in stats.lastPlayed.map { (song, $0) } }
+            .sorted { $0.1 > $1.1 }.prefix(50).map(\.0)
+        mostPlayed = played.filter { $0.1.playCount > 0 }.sorted {
+            $0.1.playCount == $1.1.playCount ? $0.0.title < $1.0.title : $0.1.playCount > $1.1.playCount
+        }.prefix(50).map(\.0)
     }
 
     init() {
@@ -171,6 +172,7 @@ class MusicLibrary {
     }
 
     private func rebuildGroups() {
+        rebuildPlayRankings()
         songsByID = Dictionary(songs.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let artistKeys = Dictionary(songs.map { ($0.albumArtist, $0.albumArtistSort) }, uniquingKeysWith: { first, _ in first })
         artists = artistKeys.keys.sorted {

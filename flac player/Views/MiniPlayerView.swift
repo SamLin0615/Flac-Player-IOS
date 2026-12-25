@@ -74,7 +74,7 @@ private struct MiniPlayerProgress: View {
     let duration: TimeInterval
 
     var body: some View {
-        let fraction = min(1, max(0, player.currentTime / max(duration, 1)))
+        let fraction = min(1, max(0, player.playbackClock.time / max(duration, 1)))
         ProgressView(value: fraction).tint(.accentColor).frame(height: 2).accessibilityHidden(true)
     }
 }

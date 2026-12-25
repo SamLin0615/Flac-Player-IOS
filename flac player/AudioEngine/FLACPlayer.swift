@@ -22,6 +22,11 @@ enum RepeatMode: String, Codable {
 
 enum ReplayGainMode: String, CaseIterable { case off, track, album }
 
+@Observable
+final class PlaybackClock {
+    fileprivate(set) var time: TimeInterval = 0
+}
+
 private final class AudioFileSource: @unchecked Sendable {
     let file: ExtAudioFileRef
     let length: Int64
@@ -171,7 +176,11 @@ final class FLACPlayer {
     private(set) var currentArtwork: CGImage?
     private(set) var currentIndex: Int?
     private(set) var queue: [Song] = []
-    private(set) var currentTime: TimeInterval = 0
+    let playbackClock = PlaybackClock()
+    private var currentTime: TimeInterval {
+        get { playbackClock.time }
+        set { playbackClock.time = newValue }
+    }
     private(set) var currentAmplitude: [Float] = []
     var shuffleEnabled = false {
         didSet {
@@ -1706,7 +1715,9 @@ final class FLACPlayer {
             logRenderDiagnostics(context)
         }
         servicePlayback()
+        #if os(iOS)
         publishSignalPath()
+        #endif
     }
 
     private func servicePlayback() {

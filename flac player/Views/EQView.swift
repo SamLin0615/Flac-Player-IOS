@@ -71,7 +71,7 @@ struct EQView: View {
             }
         }
         #if os(macOS)
-        .frame(minWidth: 720, minHeight: 600)
+        .frame(minWidth: utilityWindow ? nil : 720, minHeight: utilityWindow ? nil : 600)
         #endif
     }
 

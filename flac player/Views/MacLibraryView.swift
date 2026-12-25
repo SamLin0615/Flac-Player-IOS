@@ -3,10 +3,12 @@ import SwiftUI
 import AppKit
 import os
 
-struct MacLibraryActions {
-    let search: () -> Void
-    let queue: () -> Void
-    let currentSong: () -> Void
+final class MacLibraryActions: Equatable {
+    var search: () -> Void = {}
+    var queue: () -> Void = {}
+    var currentSong: () -> Void = {}
+
+    static func == (lhs: MacLibraryActions, rhs: MacLibraryActions) -> Bool { lhs === rhs }
 }
 
 extension FocusedValues {
@@ -28,6 +30,7 @@ struct MacLibraryView: View {
     @State private var playlistName = ""
     @State private var detailReset = UUID()
     @State private var focusedSongID: String?
+    @State private var actions = MacLibraryActions()
 
     private enum SectionID: String, CaseIterable {
         case albums, artists, songs, recentlyAdded, recentlyPlayed, mostPlayed
@@ -72,17 +75,25 @@ struct MacLibraryView: View {
         }
         .searchable(text: $query, isPresented: $searchPresented, prompt: "Songs, albums, artists")
         .inspector(isPresented: $showingQueue) {
-            QueueView(closeInspector: { showingQueue = false })
-                .inspectorColumnWidth(min: 250, ideal: 300, max: 450)
+            if showingQueue {
+                QueueView(closeInspector: { showingQueue = false })
+                    .inspectorColumnWidth(min: 250, ideal: 300, max: 450)
+            }
         }
-        .focusedSceneValue(\.macLibraryActions, MacLibraryActions(
-            search: {
+        .focusedSceneValue(\.macLibraryActions, actions)
+        .onAppear {
+            actions.search = {
                 detailReset = UUID()
                 searchPresented = true
-            },
-            queue: { showingQueue.toggle() },
-            currentSong: goToCurrentSong
-        ))
+            }
+            actions.queue = { showingQueue.toggle() }
+            actions.currentSong = goToCurrentSong
+        }
+        .onDisappear {
+            actions.search = {}
+            actions.queue = {}
+            actions.currentSong = {}
+        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             Color.clear.frame(height: 80).allowsHitTesting(false)
         }
@@ -114,12 +125,15 @@ struct MacLibraryView: View {
 
     private var sidebar: some View {
         List(selection: Binding<String?>(get: { selected }, set: { choice in
-            guard let choice else { return }
-            selected = choice
-            focusedSongID = nil
-            showingPlayer = false
-            query = ""
-            searchPresented = false
+            guard let choice, choice != selected else { return }
+            DispatchQueue.main.async {
+                guard choice != selected else { return }
+                selected = choice
+                focusedSongID = nil
+                showingPlayer = false
+                query = ""
+                searchPresented = false
+            }
         })) {
             Section("Library") {
                 ForEach(SectionID.allCases, id: \.self) { section in
@@ -333,7 +347,7 @@ private struct MacSongTable: View {
     @State private var addingToPlaylist = false
     let songs: [Song]
     var revealID: String? = nil
-    var playbackSongs: [Song]? = nil
+    var showDiscHeaders = false
     var onRemove: ((Set<String>) -> Void)? = nil
     var onReorder: (([String], String) -> Bool)? = nil
 
@@ -361,16 +375,27 @@ private struct MacSongTable: View {
         let _ = PlaybackUITrace.signposter.emitEvent("MacSongTable body")
         #endif
         ScrollViewReader { proxy in
-            table.onChange(of: rows.count) { _, _ in
-                guard !revealed, let revealID, rows.contains(where: { $0.id == revealID }) else { return }
-                revealed = true
-                proxy.scrollTo(revealID, anchor: .center)
-            }
+            let inputs = RowInputs(songs: songs, revision: library.songsRevision,
+                                   playStats: library.playStats, sortOrder: sortOrder)
+            table
+                .task(id: inputs) {
+                    await Task.yield()
+                    guard !Task.isCancelled else { return }
+                    rebuildRows(inputs)
+                }
+                .task(id: rows.count) {
+                    guard !revealed, let revealID, rows.contains(where: { $0.id == revealID }) else { return }
+                    await Task.yield()
+                    guard !Task.isCancelled else { return }
+                    revealed = true
+                    selection = [revealID]
+                    proxy.scrollTo(revealID, anchor: .center)
+                }
         }
     }
 
     private var table: some View {
-        Table(rows, selection: $selection, sortOrder: $sortOrder) {
+        Table(of: Row.self, selection: $selection, sortOrder: $sortOrder) {
             TableColumn("#", sortUsing: KeyPathComparator(\Row.track)) { row in
                 Text(row.song.trackNumber.map(String.init) ?? "–")
             }
@@ -400,6 +425,21 @@ private struct MacSongTable: View {
             TableColumn("Format", value: \.format).width(min: 50, ideal: 62)
             TableColumn("Plays", sortUsing: KeyPathComparator(\Row.plays)) { Text(String($0.plays)).monospacedDigit() }
                 .width(min: 44, ideal: 54, max: 70)
+        } rows: {
+            if showDiscHeaders {
+                let discs = Dictionary(grouping: rows) { $0.song.discNumber ?? 1 }
+                if discs.count > 1 {
+                    ForEach(discs.keys.sorted(), id: \.self) { number in
+                        Section("Disc \(number)") {
+                            ForEach(discs[number] ?? []) { row in TableRow(row) }
+                        }
+                    }
+                } else {
+                    ForEach(rows) { row in TableRow(row) }
+                }
+            } else {
+                ForEach(rows) { row in TableRow(row) }
+            }
         }
         .tableStyle(.inset(alternatesRowBackgrounds: false))
         .contextMenu(forSelectionType: String.self) { ids in
@@ -415,11 +455,12 @@ private struct MacSongTable: View {
                 }
             }
         } primaryAction: { ids in
-            play(rows, ids: ids)
+            DispatchQueue.main.async { play(rows, ids: ids) }
         }
         .onKeyPress(.return) {
             guard !selection.isEmpty else { return .ignored }
-            play(rows, ids: selection)
+            let ids = selection
+            DispatchQueue.main.async { play(rows, ids: ids) }
             return .handled
         }
         .onDeleteCommand { if !selection.isEmpty { onRemove?(selection) } }
@@ -427,16 +468,20 @@ private struct MacSongTable: View {
             if rows.isEmpty { ContentUnavailableView("No Songs", systemImage: "music.note").allowsHitTesting(false) }
         }
         .sheet(isPresented: $addingToPlaylist) { AddToPlaylistView(songs: playlistSongs) }
-        .onChange(of: RowInputs(songs: songs, revision: library.songsRevision, playStats: library.playStats,
-                                 sortOrder: sortOrder), initial: true) { _, inputs in
-            #if DEBUG
-            let interval = PlaybackUITrace.signposter.beginInterval("MacSongTable build rows")
-            defer { PlaybackUITrace.signposter.endInterval("MacSongTable build rows", interval) }
-            #endif
-            let updated = inputs.songs.map { Row(song: $0, plays: inputs.playStats[$0.id]?.playCount ?? 0) }
-            rows = inputs.sortOrder.isEmpty ? updated : updated.sorted(using: inputs.sortOrder)
-            selection.formIntersection(Set(rows.map(\.id)))
-            if !revealed, let revealID, updated.contains(where: { $0.id == revealID }) { selection = [revealID] }
+    }
+
+    private func rebuildRows(_ inputs: RowInputs) {
+        #if DEBUG
+        let interval = PlaybackUITrace.signposter.beginInterval("MacSongTable build rows")
+        defer { PlaybackUITrace.signposter.endInterval("MacSongTable build rows", interval) }
+        #endif
+        let updated = inputs.songs.map { Row(song: $0, plays: inputs.playStats[$0.id]?.playCount ?? 0) }
+        let sorted = inputs.sortOrder.isEmpty ? updated : updated.sorted(using: inputs.sortOrder)
+        if showDiscHeaders {
+            let discs = Dictionary(grouping: sorted) { $0.song.discNumber ?? 1 }
+            rows = discs.keys.sorted().flatMap { discs[$0] ?? [] }
+        } else {
+            rows = sorted
         }
     }
 
@@ -444,7 +489,7 @@ private struct MacSongTable: View {
         let picked = rows.filter { ids.contains($0.id) && $0.song.isAvailable }
         if picked.count > 1 { player.play(songs: picked.map(\.song)) }
         else if let id = picked.first?.id {
-            let order = playbackSongs ?? rows.map(\.song)
+            let order = rows.map(\.song)
             if let index = order.firstIndex(where: { $0.id == id }) { player.play(songs: order, startAt: index) }
         }
     }
@@ -498,28 +543,18 @@ private struct MacAlbumPage: View {
 
     var body: some View {
         let current = library.albums.first { $0.id == album.id } ?? album
-        let discs = Dictionary(grouping: current.songs) { $0.discNumber ?? 1 }
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                HStack(spacing: 24) {
-                    ThumbnailArtworkView(song: current.artworkSong, size: 240)
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(current.title).font(.largeTitle.bold())
-                        NavigationLink(current.artist) { MacArtistTracks(artist: current.artist) }
-                        if let year = current.year { Text(String(year)).foregroundStyle(.secondary) }
-                        CollectionPlaybackHeader(songs: current.songs).frame(maxWidth: 300)
-                    }
-                    Spacer(minLength: 0)
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 24) {
+                ThumbnailArtworkView(song: current.artworkSong, size: 240)
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(current.title).font(.largeTitle.bold())
+                    NavigationLink(current.artist) { MacArtistTracks(artist: current.artist) }
+                    if let year = current.year { Text(String(year)).foregroundStyle(.secondary) }
+                    CollectionPlaybackHeader(songs: current.songs).frame(maxWidth: 300)
                 }
-                ForEach(discs.keys.sorted(), id: \.self) { number in
-                    let tracks = discs[number] ?? []
-                    if discs.count > 1 {
-                        Text("Disc \(number)").font(.headline).accessibilityAddTraits(.isHeader)
-                    }
-                    MacSongTable(songs: tracks, playbackSongs: current.songs)
-                        .frame(height: max(128, CGFloat(tracks.count) * 28 + 42))
-                }
+                Spacer(minLength: 0)
             }.padding(20)
+            MacSongTable(songs: current.songs, showDiscHeaders: true)
         }.navigationTitle(current.title)
     }
 }

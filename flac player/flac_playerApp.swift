@@ -11,10 +11,9 @@ struct flac_playerApp: App {
     @State private var player = FLACPlayer()
     @StateObject private var presets = EQPresetManager()
     #if os(macOS)
-    @FocusedValue(\.macLibraryActions) private var macLibraryActions
     @Environment(\.openWindow) private var openWindow
     @Environment(\.dismissWindow) private var dismissWindow
-    @State private var equalizerOpen = false
+    @State private var equalizer = EqualizerVisibility()
     private let equalizerID = "equalizer"
     #endif
 
@@ -66,34 +65,7 @@ struct flac_playerApp: App {
         }
         #if os(macOS)
         .defaultSize(width: 1060, height: 720)
-        .commands {
-            CommandMenu("Controls") {
-                Button(player.isPlaying ? "Pause" : "Play") { player.togglePlayPause() }
-                    .disabled(player.currentSong == nil)
-                Button("Previous Track") { player.previous() }
-                    .keyboardShortcut(.leftArrow, modifiers: .command).disabled(player.currentSong == nil)
-                Button("Next Track") { player.next() }
-                    .keyboardShortcut(.rightArrow, modifiers: .command).disabled(player.currentSong == nil)
-                Divider()
-                Button("Search Library") { macLibraryActions?.search() }
-                    .keyboardShortcut("f", modifiers: .command).disabled(macLibraryActions == nil)
-                Button("Equalizer") { toggleEqualizer() }
-                    .keyboardShortcut("e", modifiers: [.command, .option])
-                Button("Go to Current Song") { macLibraryActions?.currentSong() }
-                    .keyboardShortcut("l", modifiers: .command)
-                    .disabled(macLibraryActions == nil || player.currentSong == nil)
-                Button("Toggle Queue") { macLibraryActions?.queue() }.disabled(macLibraryActions == nil)
-                Divider()
-                Button("Volume Up") { player.handleVolumeKey(.adjust(OutputPolicy.hardwareVolumeStep())) }
-                    .keyboardShortcut(.upArrow, modifiers: .command)
-                Button("Volume Down") { player.handleVolumeKey(.adjust(-OutputPolicy.hardwareVolumeStep())) }
-                    .keyboardShortcut(.downArrow, modifiers: .command)
-                Button("Toggle Mute") { player.handleVolumeKey(.mute) }
-                    .keyboardShortcut("m", modifiers: [.command, .shift])
-                Divider()
-                Button("Restore All Outputs") { player.restoreAllOutputs() }
-            }
-        }
+        .commands { MacPlaybackCommands(player: player, toggleEqualizer: toggleEqualizer) }
         #endif
         #if os(macOS)
         Window("Equalizer", id: equalizerID) {
@@ -106,8 +78,8 @@ struct flac_playerApp: App {
             .frame(minWidth: 470, minHeight: 490)
             .environment(player)
             .environmentObject(presets)
-            .onAppear { equalizerOpen = true }
-            .onDisappear { equalizerOpen = false }
+            .onAppear { equalizer.isOpen = true }
+            .onDisappear { equalizer.isOpen = false }
         }
         .defaultSize(width: 570, height: 560)
         #endif
@@ -123,7 +95,7 @@ struct flac_playerApp: App {
 
     #if os(macOS)
     private func toggleEqualizer() {
-        if equalizerOpen { dismissWindow(id: equalizerID) }
+        if equalizer.isOpen { dismissWindow(id: equalizerID) }
         else { openWindow(id: equalizerID) }
     }
 
@@ -133,3 +105,44 @@ struct flac_playerApp: App {
     }
     #endif
 }
+
+#if os(macOS)
+private final class EqualizerVisibility {
+    var isOpen = false
+}
+
+private struct MacPlaybackCommands: Commands {
+    @FocusedValue(\.macLibraryActions) private var macLibraryActions
+    let player: FLACPlayer
+    let toggleEqualizer: () -> Void
+
+    var body: some Commands {
+        CommandMenu("Controls") {
+            Button(player.isPlaying ? "Pause" : "Play") { player.togglePlayPause() }
+                .disabled(player.currentSong == nil)
+            Button("Previous Track") { player.previous() }
+                .keyboardShortcut(.leftArrow, modifiers: .command).disabled(player.currentSong == nil)
+            Button("Next Track") { player.next() }
+                .keyboardShortcut(.rightArrow, modifiers: .command).disabled(player.currentSong == nil)
+            Divider()
+            Button("Search Library") { macLibraryActions?.search() }
+                .keyboardShortcut("f", modifiers: .command).disabled(macLibraryActions == nil)
+            Button("Equalizer", action: toggleEqualizer)
+                .keyboardShortcut("e", modifiers: [.command, .option])
+            Button("Go to Current Song") { macLibraryActions?.currentSong() }
+                .keyboardShortcut("l", modifiers: .command)
+                .disabled(macLibraryActions == nil || player.currentSong == nil)
+            Button("Toggle Queue") { macLibraryActions?.queue() }.disabled(macLibraryActions == nil)
+            Divider()
+            Button("Volume Up") { player.handleVolumeKey(.adjust(OutputPolicy.hardwareVolumeStep())) }
+                .keyboardShortcut(.upArrow, modifiers: .command)
+            Button("Volume Down") { player.handleVolumeKey(.adjust(-OutputPolicy.hardwareVolumeStep())) }
+                .keyboardShortcut(.downArrow, modifiers: .command)
+            Button("Toggle Mute") { player.handleVolumeKey(.mute) }
+                .keyboardShortcut("m", modifiers: [.command, .shift])
+            Divider()
+            Button("Restore All Outputs") { player.restoreAllOutputs() }
+        }
+    }
+}
+#endif

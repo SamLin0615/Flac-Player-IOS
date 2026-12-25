@@ -307,6 +307,12 @@ final class MacOutputBackend: OutputBackend {
                 deviceListeners.append(listener)
             }
         }
+        for stream in HAL.outputStreams(device.id) {
+            let address = HAL.address(kAudioStreamPropertyPhysicalFormat)
+            if let listener = HALListener(id: stream, address: address, changed: { [weak self] in self?.onChange?(false, false) }) {
+                deviceListeners.append(listener)
+            }
+        }
     }
 
     private func watchJacks() {
