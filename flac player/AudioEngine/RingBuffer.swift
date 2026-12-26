@@ -1,4 +1,3 @@
-import Dispatch
 import Synchronization
 
 final class RingBuffer: @unchecked Sendable {
@@ -58,9 +57,11 @@ final class RingBuffer: @unchecked Sendable {
     }
 
     var isEmpty: Bool { readIndex.load(ordering: .relaxed) == writeIndex.load(ordering: .acquiring) }
+    var consumerIndex: Int64 { readIndex.load(ordering: .relaxed) }
+    var readableFrames: Int { Int(writeIndex.load(ordering: .acquiring) - consumerIndex) }
 
     @discardableResult
-    func read(_ destination: UnsafePointer<UnsafeMutablePointer<Float>>, count: Int) -> Int {
+    func read(_ destination: UnsafePointer<UnsafeMutablePointer<Float>>, count: Int, destinationOffset: Int = 0) -> Int {
         let read = readIndex.load(ordering: .relaxed)
         let count = min(count, Int(writeIndex.load(ordering: .acquiring) - read))
         guard count > 0 else { return 0 }
@@ -68,8 +69,9 @@ final class RingBuffer: @unchecked Sendable {
         let first = min(capacity - offset, count)
         for channel in 0..<channels {
             let plane = samples + channel * capacity
-            destination[channel].update(from: plane + offset, count: first)
-            if first < count { (destination[channel] + first).update(from: plane, count: count - first) }
+            let output = destination[channel] + destinationOffset
+            output.update(from: plane + offset, count: first)
+            if first < count { (output + first).update(from: plane, count: count - first) }
         }
         readIndex.store(read + Int64(count), ordering: .releasing)
         return count
@@ -102,7 +104,6 @@ final class FrameCommand: Sendable {
 final class DeclickRamp: @unchecked Sendable {
     private let command = FrameCommand(0)
     private let completed = Atomic<Int64>(0)
-    let downwardCompletion = DispatchSemaphore(value: 0)
     private var applied: Int64 = 0
     private var gain: Float = 1
     private var step: Float = 0
@@ -111,11 +112,6 @@ final class DeclickRamp: @unchecked Sendable {
 
     func request(up: Bool, frames: Int) {
         command.publish(Int64(up ? frames : -frames))
-    }
-
-    func requestDown(frames: Int) {
-        _ = downwardCompletion.wait(timeout: .now())
-        request(up: false, frames: frames)
     }
 
     var isSilent: Bool {
@@ -147,9 +143,7 @@ final class DeclickRamp: @unchecked Sendable {
         }
         if remaining == 0 && gain == 0 {
             for channel in 0..<channels { (output[channel] + moving).update(repeating: 0, count: frames - moving) }
-            if completed.exchange(applied, ordering: .releasing) != applied {
-                downwardCompletion.signal()
-            }
+            completed.store(applied, ordering: .releasing)
         }
     }
 }
@@ -169,11 +163,19 @@ final class PCMTransport: @unchecked Sendable {
     private let elapsedFrames: Atomic<Int64>
     private let elapsedGeneration = Atomic<Int64>(0)
     private let finishedFadeGeneration = Atomic<Int64>(0)
+    private let boundaryState = Atomic<Int64>(0)
+    private let boundaryToken = Atomic<Int64>(0)
+    private let boundaryGeneration = Atomic<Int64>(0)
+    private let boundaryIndex = Atomic<Int64>(0)
+    private let boundaryGain = Atomic<UInt32>(0)
+    let crossedToken = Atomic<Int64>(0)
+    let previousPlayedFrames = Atomic<Int64>(0)
     // Consumer-owned.
     private var appliedSeek: Int64 = 0
     private var appliedFade: Int64 = 0
     private var fadeTotal: Int64 = 0
     private var fadeRemaining: Int64 = 0
+    private var appliedBoundary: Int64 = 0
 
     init(capacity: Int, channels: Int, position: Int64 = 0, played: Int64 = 0) {
         ring = RingBuffer(capacityInFrames: capacity, channels: channels)
@@ -208,8 +210,54 @@ final class PCMTransport: @unchecked Sendable {
         markReady(generation: generation)
     }
 
+    // Reserve before the reader opens the file. A cancellation and a render crossing
+    // compete on the same word; neither may overwrite the other's decision.
+    func reserveBoundary(_ token: Int64) {
+        boundaryState.store(token * 4, ordering: .releasing)
+    }
+
+    @discardableResult
+    func cancelBoundary(_ token: Int64) -> Bool {
+        boundaryState.compareExchange(expected: token * 4, desired: token * 4 + 1,
+                                      ordering: .acquiringAndReleasing).exchanged
+    }
+
+    func hasCrossedBoundary(_ token: Int64) -> Bool {
+        boundaryState.load(ordering: .acquiring) == token * 4 + 2 ||
+            crossedToken.load(ordering: .acquiring) == token
+    }
+
+    func isBoundaryPending(_ token: Int64) -> Bool {
+        boundaryState.load(ordering: .acquiring) == token * 4
+    }
+
+    func isBoundaryCancelled(_ token: Int64) -> Bool {
+        boundaryState.load(ordering: .acquiring) == token * 4 + 1
+    }
+
+    // Producer only, before publishing any PCM from the next track.
+    func stageBoundary(_ token: Int64, generation: Int64, gain: Float) {
+        boundaryIndex.store(ring.producerIndex, ordering: .relaxed)
+        boundaryGain.store(gain.bitPattern, ordering: .relaxed)
+        boundaryGeneration.store(generation, ordering: .relaxed)
+        boundaryToken.store(token, ordering: .releasing)
+        markReady(generation: generation)
+    }
+
+    func boundaryDrainDelay(_ token: Int64, pullRate: Double) -> Double? {
+        guard boundaryToken.load(ordering: .acquiring) == token else { return nil }
+        return Double(max(0, boundaryIndex.load(ordering: .relaxed) - ring.consumerIndex)) / pullRate
+    }
+
     func eofDrainDelay(generation: Int64, pullRate: Double) -> Double? {
-        guard seek.load()?.generation == generation, eofGeneration.load(ordering: .acquiring) == generation else { return nil }
+        guard seek.load()?.generation == generation else { return nil }
+        if endedGeneration.load(ordering: .acquiring) == generation { return 0 }
+        let token = boundaryToken.load(ordering: .acquiring)
+        if token > 0, boundaryGeneration.load(ordering: .relaxed) == generation,
+           boundaryState.load(ordering: .acquiring) == token * 4 + 1 {
+            return Double(max(0, boundaryIndex.load(ordering: .relaxed) - ring.consumerIndex)) / pullRate
+        }
+        guard eofGeneration.load(ordering: .acquiring) == generation else { return nil }
         let boundary = flushIndex.load(ordering: .sequentiallyConsistent)
         return Double(ring.bufferedFrames(from: boundary)) / pullRate
     }
@@ -238,34 +286,74 @@ final class PCMTransport: @unchecked Sendable {
             elapsedGeneration.store(generation, ordering: .releasing)
         }
         guard readyGeneration.load(ordering: .acquiring) == generation else { return 0 }
-        let count = ring.read(destination, count: frames)
-        if eofGeneration.load(ordering: .acquiring) == generation && ring.isEmpty {
-            endedGeneration.store(generation, ordering: .releasing)
-        } else if count < frames && seek.load()?.generation == generation {
-            _ = dropouts.wrappingAdd(1, ordering: .relaxed)
-        }
-        _ = elapsedFrames.wrappingAdd(Int64(count), ordering: .relaxed)
-        _ = playedFrames.wrappingAdd(Int64(count), ordering: .relaxed)
-
+        guard endedGeneration.load(ordering: .relaxed) != generation else { return 0 }
+        // Snapshot availability before the marker: any B frames in this snapshot
+        // must have been published after the corresponding marker.
+        let available = min(frames, ring.readableFrames)
+        guard seek.load()?.generation == generation else { return 0 }
         if let command = fade.load(), command.generation != appliedFade {
             appliedFade = command.generation
             fadeTotal = command.frames
             fadeRemaining = command.frames
         }
+        let token = boundaryToken.load(ordering: .acquiring)
+        var count = 0
+        if token > 0, token != appliedBoundary, boundaryGeneration.load(ordering: .relaxed) == generation {
+            let distance = Int(max(0, boundaryIndex.load(ordering: .relaxed) - ring.consumerIndex))
+            count = readSegment(destination, offset: 0, frames: min(distance, available))
+            if count == distance && count < frames {
+                let newGain = boundaryGain.load(ordering: .relaxed)
+                previousPlayedFrames.store(playedFrames.load(ordering: .relaxed), ordering: .relaxed)
+                if available > count,
+                   boundaryState.compareExchange(expected: token * 4, desired: token * 4 + 2,
+                                                 ordering: .acquiringAndReleasing).exchanged {
+                    gain.store(newGain, ordering: .relaxed)
+                    appliedBoundary = token
+                    elapsedFrames.store(0, ordering: .relaxed)
+                    playedFrames.store(0, ordering: .relaxed)
+                    count += readSegment(destination, offset: count, frames: available - count)
+                    crossedToken.store(token, ordering: .releasing)
+                } else if boundaryState.load(ordering: .relaxed) == token * 4 + 1 {
+                    endedGeneration.store(generation, ordering: .releasing)
+                    finishFade(frames: frames)
+                    return count
+                }
+            }
+        } else {
+            count = readSegment(destination, offset: 0, frames: available)
+        }
+        if eofGeneration.load(ordering: .acquiring) == generation && ring.isEmpty {
+            endedGeneration.store(generation, ordering: .releasing)
+        } else if count < frames && seek.load()?.generation == generation {
+            _ = dropouts.wrappingAdd(1, ordering: .relaxed)
+        }
+        finishFade(frames: frames)
+        return count
+    }
+
+    private func readSegment(_ destination: UnsafePointer<UnsafeMutablePointer<Float>>, offset: Int, frames: Int) -> Int {
+        guard frames > 0 else { return 0 }
+        let count = ring.read(destination, count: frames, destinationOffset: offset)
+        _ = elapsedFrames.wrappingAdd(Int64(count), ordering: .relaxed)
+        _ = playedFrames.wrappingAdd(Int64(count), ordering: .relaxed)
+
         let gain = Float(bitPattern: gain.load(ordering: .relaxed))
         if fadeTotal > 0 || gain != 1 {
             for channel in 0..<ring.channels {
-                let output = destination[channel]
+                let output = destination[channel] + offset
                 for frame in 0..<count {
-                    let fade: Float = fadeTotal > 0 ? Float(max(0, fadeRemaining - Int64(frame))) / Float(fadeTotal) : 1
+                    let fade: Float = fadeTotal > 0 ? Float(max(0, fadeRemaining - Int64(offset + frame))) / Float(fadeTotal) : 1
                     output[frame] *= gain * fade
                 }
             }
         }
+        return count
+    }
+
+    private func finishFade(frames: Int) {
         if fadeTotal > 0 {
             fadeRemaining = max(0, fadeRemaining - Int64(frames))
             if fadeRemaining == 0 { finishedFadeGeneration.store(appliedFade, ordering: .releasing) }
         }
-        return count
     }
 }

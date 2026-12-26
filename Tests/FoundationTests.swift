@@ -1,3 +1,4 @@
+import AudioToolbox
 import Foundation
 import CoreGraphics
 import ImageIO
@@ -582,6 +583,139 @@ final class FoundationTests: XCTestCase {
         }
     }
 
+    func testGaplessBoundarySplitsBufferAndChangesGainAtFirstNextFrame() throws {
+        let (transport, buffer, generation) = try gaplessTransport()
+        transport.gain.store(Float(0.5).bitPattern, ordering: .relaxed)
+        transport.reserveBoundary(1)
+        transport.stageBoundary(1, generation: generation, gain: 0.25)
+        writeGaplessSamples([8, 12, 16], into: transport, using: buffer)
+        XCTAssertEqual(transport.pull(buffer.pointers, frames: 5), 5)
+        XCTAssertEqual(gaplessSamples(buffer, count: 5), [1, 2, 3, 2, 3])
+        XCTAssertEqual(transport.crossedToken.load(ordering: .acquiring), 1)
+        XCTAssertEqual(transport.previousPlayedFrames.load(ordering: .relaxed), 3)
+        XCTAssertEqual(transport.playedFrames.load(ordering: .relaxed), 2)
+        XCTAssertEqual(transport.position, 2)
+        XCTAssertFalse(transport.cancelBoundary(1))
+        XCTAssertEqual(transport.pull(buffer.pointers, frames: 1), 1)
+        XCTAssertEqual(gaplessSamples(buffer, count: 1), [4])
+    }
+
+    func testGaplessCancellationWinsBeforeMarkerPublicationOrFirstNextFrame() throws {
+        for cancelDuringPrefetch in [true, false] {
+            let (transport, buffer, generation) = try gaplessTransport()
+            transport.reserveBoundary(1)
+            if cancelDuringPrefetch { XCTAssertTrue(transport.cancelBoundary(1)) }
+            transport.stageBoundary(1, generation: generation, gain: 1)
+            writeGaplessSamples([8, 12], into: transport, using: buffer)
+            XCTAssertEqual(transport.pull(buffer.pointers, frames: 3), 3)
+            XCTAssertEqual(transport.crossedToken.load(ordering: .acquiring), 0)
+            if !cancelDuringPrefetch { XCTAssertTrue(transport.cancelBoundary(1)) }
+            XCTAssertEqual(transport.pull(buffer.pointers, frames: 2), 0)
+            XCTAssertEqual(gaplessSamples(buffer, count: 2), [0, 0])
+            XCTAssertTrue(transport.ended)
+            XCTAssertEqual(transport.crossedToken.load(ordering: .acquiring), 0)
+        }
+    }
+
+    func testGaplessBoundaryWaitsForNextPCMBeforeCrossing() throws {
+        let (transport, buffer, generation) = try gaplessTransport()
+        transport.reserveBoundary(1)
+        transport.stageBoundary(1, generation: generation, gain: 1)
+        XCTAssertEqual(transport.pull(buffer.pointers, frames: 4), 3)
+        XCTAssertFalse(transport.ended)
+        XCTAssertEqual(transport.crossedToken.load(ordering: .acquiring), 0)
+        writeGaplessSamples([8], into: transport, using: buffer)
+        XCTAssertEqual(transport.pull(buffer.pointers, frames: 1), 1)
+        XCTAssertEqual(transport.position, 1)
+        XCTAssertEqual(transport.crossedToken.load(ordering: .acquiring), 1)
+    }
+
+    func testSeekNearEOFInvalidatesStagedGaplessBoundary() throws {
+        let (transport, buffer, generation) = try gaplessTransport()
+        transport.reserveBoundary(1)
+        transport.stageBoundary(1, generation: generation, gain: 0.5)
+        writeGaplessSamples([8, 12], into: transport, using: buffer)
+        transport.seek.publish(999)
+        let request = try XCTUnwrap(transport.seek.load())
+        transport.beginSeek(generation: request.generation)
+        writeGaplessSamples([10], into: transport, using: buffer)
+        transport.markEOF(generation: request.generation)
+        XCTAssertEqual(transport.pull(buffer.pointers, frames: 4), 1)
+        XCTAssertEqual(gaplessSamples(buffer, count: 4), [10, 0, 0, 0])
+        XCTAssertTrue(transport.ended)
+        XCTAssertEqual(transport.crossedToken.load(ordering: .acquiring), 0)
+        XCTAssertEqual(transport.position, 1000)
+    }
+
+    func testGaplessDecodedSweepMatchesUnsplitReference() throws {
+        let a = try decodeGaplessFixture("gapless-a")
+        let b = try decodeGaplessFixture("gapless-b")
+        let reference = try decodeGaplessFixture("gapless-reference")
+        XCTAssertEqual(a.count, 4631)
+        XCTAssertEqual(b.count, 4969)
+        let transport = PCMTransport(capacity: 16_384, channels: 1)
+        let buffer = PCMPlanes(channels: 1, frames: 16_384)
+        let generation = try XCTUnwrap(transport.seek.load()).generation
+        transport.beginSeek(generation: generation)
+        writeGaplessSamples(a, into: transport, using: buffer)
+        transport.reserveBoundary(1)
+        transport.stageBoundary(1, generation: generation, gain: 1)
+        writeGaplessSamples(b, into: transport, using: buffer)
+        transport.markEOF(generation: generation)
+        var output: [Float] = []
+        while output.count < reference.count {
+            let count = transport.pull(buffer.pointers, frames: 512)
+            guard count > 0 else { break }
+            output += gaplessSamples(buffer, count: count)
+        }
+        let maxError = zip(output, reference).map { abs($0 - $1) }.max()
+        XCTAssertEqual(output.count, 9600)
+        XCTAssertEqual(maxError, 0)
+        XCTAssertEqual(output.map(\.bitPattern), reference.map(\.bitPattern))
+        let boundaryStep = output[4631] - output[4630]
+        XCTAssertEqual(boundaryStep, reference[4631] - reference[4630])
+        XCTAssertEqual(transport.previousPlayedFrames.load(ordering: .relaxed), 4631)
+        XCTAssertEqual(transport.dropouts.load(ordering: .relaxed), 0)
+        print("Gapless decoded sweep: \(output.count) frames, max sample error \(maxError ?? .infinity), boundary step \(boundaryStep), 0 underruns")
+    }
+
+    private func gaplessTransport() throws -> (PCMTransport, PCMPlanes, Int64) {
+        let transport = PCMTransport(capacity: 8, channels: 1)
+        let buffer = PCMPlanes(channels: 1, frames: 8)
+        let generation = try XCTUnwrap(transport.seek.load()).generation
+        transport.beginSeek(generation: generation)
+        writeGaplessSamples([2, 4, 6], into: transport, using: buffer)
+        return (transport, buffer, generation)
+    }
+
+    private func writeGaplessSamples(_ samples: [Float], into transport: PCMTransport, using buffer: PCMPlanes) {
+        samples.withUnsafeBufferPointer { buffer.pointers[0].update(from: $0.baseAddress!, count: $0.count) }
+        XCTAssertEqual(transport.ring.write(buffer.pointers, count: samples.count), samples.count)
+    }
+
+    private func gaplessSamples(_ buffer: PCMPlanes, count: Int) -> [Float] {
+        Array(UnsafeBufferPointer(start: buffer.pointers[0], count: count))
+    }
+
+    private func decodeGaplessFixture(_ name: String) throws -> [Float] {
+        let url = try headphoneEQFixtureDirectory().appendingPathComponent(name + ".flac")
+        var reader: ExtAudioFileRef?
+        XCTAssertEqual(ExtAudioFileOpenURL(url as CFURL, &reader), noErr)
+        let file = try XCTUnwrap(reader)
+        defer { ExtAudioFileDispose(file) }
+        var format = AudioStreamBasicDescription(mSampleRate: 48_000, mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagsNativeFloatPacked | kAudioFormatFlagIsNonInterleaved,
+            mBytesPerPacket: 4, mFramesPerPacket: 1, mBytesPerFrame: 4, mChannelsPerFrame: 1, mBitsPerChannel: 32, mReserved: 0)
+        XCTAssertEqual(ExtAudioFileSetProperty(file, kExtAudioFileProperty_ClientDataFormat,
+                                             UInt32(MemoryLayout.size(ofValue: format)), &format), noErr)
+        var frames: UInt32 = 16_384
+        let buffer = PCMPlanes(channels: 1, frames: Int(frames))
+        var list = AudioBufferList(mNumberBuffers: 1, mBuffers: AudioBuffer(mNumberChannels: 1,
+            mDataByteSize: frames * 4, mData: buffer.pointers[0]))
+        XCTAssertEqual(ExtAudioFileRead(file, &frames, &list), noErr)
+        return gaplessSamples(buffer, count: Int(frames))
+    }
+
     func testQueueEntriesRetainIdentityForDuplicateTracksAfterReordering() {
         let first = UUID(), second = UUID(), third = UUID()
         let original = QueueSelection.entries(ids: [first, second, third], items: ["A", "B", "A"])
@@ -1078,12 +1212,14 @@ final class FoundationTests: XCTestCase {
 
     func testDownwardDeclickRequestDiscardsStaleCompletion() {
         let ramp = DeclickRamp()
-        ramp.downwardCompletion.signal()
+        let buffer = PCMPlanes(channels: 1, frames: 16)
+        buffer.pointers[0].update(repeating: 1, count: 16)
+        ramp.request(up: false, frames: 16)
+        ramp.process(buffer.pointers, channels: 1, frames: 16)
+        XCTAssertTrue(ramp.isSilent)
 
-        ramp.requestDown(frames: 16)
-
+        ramp.request(up: false, frames: 16)
         XCTAssertFalse(ramp.isSilent)
-        XCTAssertEqual(ramp.downwardCompletion.wait(timeout: .now()), .timedOut)
     }
 
     private func flacMetadata() -> Data {

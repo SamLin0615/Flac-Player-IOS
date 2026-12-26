@@ -9,3 +9,10 @@ these files are not Sam's personal presets or hardware identifiers.
 **Preset Library/** is the complete checked-in preset folder (16 APO text files and its
 README) from SamLin0615/headphone-eq at `35fc639`. The upstream folder contains no AR3000
 text file.
+
+**gapless-{a,b,reference}.flac** are synthetic mono, 48 kHz, 16-bit PCM sweeps.
+The two tracks split the same 9,600-sample signal at sample 4,631 (seven samples
+into a 512-frame buffer). The unsplit file is the sample-by-sample reference.
+The source is FFmpeg's `aevalsrc=0.7*sin(2*PI*(210*t+1800*t*t)):s=48000:d=0.2`,
+encoded with `-sample_fmt s16`; the split uses `atrim=end_sample=4631` and
+`atrim=start_sample=4631,asetpts=PTS-STARTPTS`.
