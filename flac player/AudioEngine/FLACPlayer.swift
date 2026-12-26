@@ -2204,6 +2204,7 @@ final class FLACPlayer {
             let id = library.migratedSongID(song.id)
             return id != song.id || library.isUnlinkedSongID(id)
         }) else { return }
+        invalidateGapless()
         let selected = currentIndex.flatMap { queueTokens.indices.contains($0) ? queueTokens[$0] : nil }
         func migrate(_ songs: [Song], tokens: [UUID]) -> [(Song, UUID)] {
             zip(songs, tokens).compactMap { song, token in
@@ -2221,6 +2222,7 @@ final class FLACPlayer {
         originalTokens = original.map(\.1)
         currentIndex = selected.flatMap { queueTokens.firstIndex(of: $0) }
         NowPlayingManager.shared.updateQueue(index: currentIndex ?? 0, count: queue.count)
+        offerGapless()
     }
 
     func migrateSavedSession(using library: MusicLibrary) {
