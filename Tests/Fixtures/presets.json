@@ -1,0 +1,35 @@
+[
+  {
+    "id": "10000000-0000-4000-8000-000000000001",
+    "name": "AR3000 synthetic",
+    "preampDB": -6,
+    "bands": []
+  },
+  {
+    "id": "10000000-0000-4000-8000-000000000002",
+    "name": "Nightfall synthetic match",
+    "preampDB": -3,
+    "bands": []
+  },
+  {
+    "id": "10000000-0000-4000-8000-000000000003",
+    "name": "Stargate test preset",
+    "preampDB": -4,
+    "bands": [
+      {"type":"peak","frequency":70,"gain":1,"q":1},
+      {"type":"lowShelf","frequency":110,"gain":1,"q":0.71},
+      {"type":"highShelf","frequency":1500,"gain":-1,"q":0.71},
+      {"type":"highPass","frequency":30,"q":0.71},
+      {"type":"lowPass","frequency":18000,"q":0.71},
+      {"type":"bandPass","frequency":500,"q":2,"isEnabled":false},
+      {"type":"notch","frequency":600,"q":3},
+      {"type":"peak","frequency":750,"gain":-1,"q":1},
+      {"type":"peak","frequency":950,"gain":1,"q":1},
+      {"type":"peak","frequency":2050,"gain":1,"q":1},
+      {"type":"peak","frequency":3500,"gain":1,"q":1},
+      {"type":"peak","frequency":7500,"gain":1,"q":1},
+      {"type":"bandPass","frequency":12000,"q":1}
+    ],
+    "adjustment": {"bassDB": 1, "tiltDB": 1, "strength": 0.5}
+  }
+]

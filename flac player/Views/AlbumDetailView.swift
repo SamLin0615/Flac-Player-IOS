@@ -1,57 +1,40 @@
 import SwiftUI
 
 struct AlbumDetailView: View {
-    let album: String
-    @ObservedObject var library: MusicLibrary
-    @ObservedObject var player: FLACPlayer
+    @Environment(MusicLibrary.self) private var library
+    @Environment(FLACPlayer.self) private var player
+    let album: Album
 
-    private var songs: [Song] {
-        library.songs.filter { $0.album == album }
-            .sorted { ($0.discNumber ?? 0, $0.trackNumber ?? 0) < ($1.discNumber ?? 0, $1.trackNumber ?? 0) }
-    }
+    private var currentAlbum: Album { library.albums.first { $0.id == album.id } ?? album }
+    private var songs: [Song] { currentAlbum.songs }
 
     var body: some View {
         List {
-            VStack(alignment: .leading, spacing: 0) {
-                HStack(alignment: .top, spacing: 20) {
-                    if let firstSong = songs.first, let art = firstSong.artwork {
-                        Image(uiImage: art).resizable().scaledToFill()
-                            .frame(width: 130, height: 130).cornerRadius(12).shadow(radius: 5).clipped()
-                    } else {
-                        Rectangle().fill(Color.gray.opacity(0.3)).frame(width: 130, height: 130).cornerRadius(12)
-                    }
-                    
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(album).font(.title2.bold()).lineLimit(3)
-                        Text(songs.first?.artist ?? "Unknown").font(.title3).foregroundColor(.secondary).lineLimit(2)
-                        
-                        HStack(spacing: 20) {
-                            Button(action: { player.playQueue(songs: songs) }) {
-                                Image(systemName: "play.circle.fill").resizable().frame(width: 44, height: 44).foregroundColor(.accentColor)
-                            }.buttonStyle(.plain)
-                            
-                            Button(action: { player.playQueue(songs: songs.shuffled()) }) {
-                                Image(systemName: "shuffle.circle").resizable().frame(width: 44, height: 44).foregroundColor(.secondary)
-                            }.buttonStyle(.plain)
+            VStack(spacing: 8) {
+                ThumbnailArtworkView(song: currentAlbum.artworkSong, size: 240)
+                    .shadow(color: .black.opacity(0.18), radius: 16, y: 8)
+                    .padding(.bottom, 8)
+                Text(currentAlbum.title).font(.title2.weight(.semibold)).multilineTextAlignment(.center)
+                NavigationLink { ArtistDetailView(artist: currentAlbum.artist) } label: {
+                    Text(currentAlbum.artist).foregroundStyle(.secondary).frame(minHeight: 44)
+                }.buttonStyle(.plain)
+                if let year = currentAlbum.year { Text(String(year)).font(.caption).foregroundStyle(.secondary) }
+                CollectionPlaybackHeader(songs: songs)
+            }.frame(maxWidth: .infinity).padding(.vertical, 16).listRowSeparator(.hidden).collectionActions(songs)
+            let discs = Dictionary(grouping: songs, by: { $0.discNumber ?? 1 })
+            ForEach(discs.keys.sorted(), id: \.self) { disc in
+                Section {
+                    ForEach(discs[disc] ?? []) { song in
+                        Button { player.play(songs: songs, startAt: songs.firstIndex(of: song)) } label: {
+                            SongRow(song: song, showTrackNumber: true)
                         }
-                        .padding(.top, 8)
+                        .buttonStyle(.plain).disabled(!song.isAvailable).songActions(song)
+                        .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
                     }
-                    Spacer()
+                } header: {
+                    if discs.count > 1 { Text("Disc \(disc)") }
                 }
-                .padding(.vertical, 24)
             }
-            .listRowSeparator(.hidden)
-            .listRowBackground(Color.clear)
-
-            ForEach(songs) { song in
-                Button(action: { player.playQueue(songs: songs, startIndex: songs.firstIndex(of: song) ?? 0) }) {
-                    SongRow(song: song)
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .listStyle(.plain)
-        .navigationTitle("")
-        .navigationBarTitleDisplayMode(.inline)
+        }.listStyle(.plain).navigationTitle(currentAlbum.title).inlineNavigationTitle()
     }
 }

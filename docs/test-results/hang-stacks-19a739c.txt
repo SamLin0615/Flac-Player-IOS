@@ -1,0 +1,170 @@
+Flac Player Mac 19a739c998d617e52e8398819333b34c2a17f08b
+Time Profiler + Hangs — all observed main-thread intervals over 100 ms
+Times relative to trace start. Source: xctrace potential-hangs, runloop-events and time-profile tables.
+Run-loop intervals are inferred from completed busy sections, not Instruments hang labels.
+Selection: exact PID/TID and sample timestamp in [hang start, hang end).
+Heaviest stack: aggregate by image + symbol (address fallback); from the root,
+follow the child with greatest inclusive sample weight. Show the leaf-most 40
+frames and any additional app callers. Sample weight is not wall-clock hang time.
+
+=== idle (idle.hangs.trace) ===
+Instruments intervals: 0; nonoverlapping inferred intervals: 0
+No interval over 100 ms to export. Instruments' labeling threshold is 250 ms.
+
+=== scroll_songs (scroll_songs.hangs.trace) ===
+Instruments intervals: 0; nonoverlapping inferred intervals: 0
+No interval over 100 ms to export. Instruments' labeling threshold is 250 ms.
+
+=== scroll_albums (scroll_albums.hangs.trace) ===
+Instruments intervals: 0; nonoverlapping inferred intervals: 0
+No interval over 100 ms to export. Instruments' labeling threshold is 250 ms.
+
+=== sidebar_clicks (sidebar_clicks.hangs.trace) ===
+Instruments intervals: 0; nonoverlapping inferred intervals: 3
+
+1. Inferred busy run-loop section (kCFRunLoopDefaultMode): +1.256463500s to +1.387344250s  |  130.880750 ms  |  Main Thread 0x3f240, PID 20659
+   Main-thread samples: 131; 131 with stacks (131.000 ms sampled weight), 131 with app frames, 131 with SwiftUI/SwiftUICore.
+   Heaviest path: showing 40 of 129 frames (leaf to callers; inclusive sample count / weight).
+    1     6 /    6.000 ms  Foundation: NSKeyValueShareableObservationInfoNSHTHash
+    2     8 /    8.000 ms  Foundation: _NSKeyValueObservationInfoCreateByRemoving
+    3     9 /    9.000 ms  Foundation: -[NSObject(NSKeyValueObserverRegistration) _removeObserver:forProperty:]
+    4     9 /    9.000 ms  Foundation: -[NSObject(NSKeyValueObserverRegistration) removeObserver:forKeyPath:]
+    5    11 /   11.000 ms  SwiftUI: NSHostingView.viewWillMove(toWindow:)
+    6    11 /   11.000 ms  SwiftUI: @objc NSHostingView.viewWillMove(toWindow:)
+    7    14 /   14.000 ms  AppKit: -[NSView _setWindow:]
+    8    14 /   14.000 ms  AppKit: __21-[NSView _setWindow:]_block_invoke.159
+    9    14 /   14.000 ms  CoreAutoLayout: -[NSISEngine withBehaviors:performModifications:]
+   10    14 /   14.000 ms  AppKit: -[NSView(NSConstraintBasedLayoutInternal) _withAutomaticEngineOptimizationDisabled:]
+   11    16 /   16.000 ms  AppKit: -[NSView _setWindow:]
+   12    16 /   16.000 ms  AppKit: __21-[NSView _setWindow:]_block_invoke.159
+   13    16 /   16.000 ms  CoreAutoLayout: -[NSISEngine withBehaviors:performModifications:]
+   14    16 /   16.000 ms  AppKit: -[NSView(NSConstraintBasedLayoutInternal) _withAutomaticEngineOptimizationDisabled:]
+   15    16 /   16.000 ms  AppKit: -[NSView _setWindow:]
+   16    16 /   16.000 ms  AppKit: __21-[NSView _setWindow:]_block_invoke.159
+   17    16 /   16.000 ms  CoreAutoLayout: -[NSISEngine withBehaviors:performModifications:]
+   18    16 /   16.000 ms  AppKit: -[NSView(NSConstraintBasedLayoutInternal) _withAutomaticEngineOptimizationDisabled:]
+   19    16 /   16.000 ms  AppKit: -[NSView _setWindow:]
+   20    16 /   16.000 ms  AppKit: -[NSControl _setWindow:]
+   21    16 /   16.000 ms  AppKit: -[NSTableView _setWindow:]
+   22    17 /   17.000 ms  AppKit: __21-[NSView _setWindow:]_block_invoke.159
+   23    17 /   17.000 ms  CoreAutoLayout: -[NSISEngine withBehaviors:performModifications:]
+   24    17 /   17.000 ms  AppKit: -[NSView(NSConstraintBasedLayoutInternal) _withAutomaticEngineOptimizationDisabled:]
+   25    18 /   18.000 ms  AppKit: -[NSView _setWindow:]
+   26    18 /   18.000 ms  AppKit: __21-[NSView _setWindow:]_block_invoke.159
+   27    18 /   18.000 ms  CoreAutoLayout: -[NSISEngine withBehaviors:performModifications:]
+   28    18 /   18.000 ms  AppKit: -[NSView(NSConstraintBasedLayoutInternal) _withAutomaticEngineOptimizationDisabled:]
+   29    18 /   18.000 ms  AppKit: -[NSView _setWindow:]
+   30    19 /   19.000 ms  AppKit: -[NSScrollView _setWindow:]
+   31    19 /   19.000 ms  AppKit: __21-[NSView _setWindow:]_block_invoke.159
+   32    19 /   19.000 ms  CoreAutoLayout: -[NSISEngine withBehaviors:performModifications:]
+   33    19 /   19.000 ms  AppKit: -[NSView(NSConstraintBasedLayoutInternal) _withAutomaticEngineOptimizationDisabled:]
+   34    19 /   19.000 ms  AppKit: -[NSView _setWindow:]
+   35    22 /   22.000 ms  AppKit: -[NSView removeFromSuperview]
+   36    22 /   22.000 ms  SwiftUI: AppKitPlatformViewHost.removeFromSuperview()
+   37    22 /   22.000 ms  SwiftUI: @objc AppKitPlatformViewHost.removeFromSuperview()
+   38    22 /   22.000 ms  SwiftUICore: DisplayList.ViewUpdater.Container.removeRemaining(viewCache:)
+   39    39 /   39.000 ms  SwiftUICore: DisplayList.ViewUpdater.render(rootView:from:time:version:maxVersion:environment:)
+   40    39 /   39.000 ms  SwiftUICore: closure #1 in renderOnMainThread #1 () in ViewGraph.renderDisplayList(_:asynchronously:time:nextTime:targetTimestamp:version:maxVersion:)
+   App caller at frame 127: Flac Player Mac.debug.dylib: static flac_playerApp.$main()
+   App caller at frame 128: Flac Player Mac.debug.dylib: __debug_main_executable_dylib_entry_point
+
+2. Inferred busy run-loop section (kCFRunLoopDefaultMode): +7.699100708s to +7.820609708s  |  121.509000 ms  |  Main Thread 0x3f240, PID 20659
+   Main-thread samples: 120; 120 with stacks (120.000 ms sampled weight), 120 with app frames, 120 with SwiftUI/SwiftUICore.
+   Heaviest path: showing 40 of 166 frames (leaf to callers; inclusive sample count / weight).
+    1     1 /    1.000 ms  SwiftUICore: type metadata accessor for EnvironmentPropertyKey<EnvironmentValues.__Key_glassEffectBackdropObserver>
+    2     1 /    1.000 ms  SwiftUICore: specialized find1<A>(_:key:filter:)
+    3     1 /    1.000 ms  SwiftUICore: specialized find1<A>(_:key:filter:)
+    4     2 /    2.000 ms  SwiftUICore: specialized PropertyList.Tracker.value<A>(_:for:)
+    5     2 /    2.000 ms  SwiftUICore: ParagraphStyleResolutionContext.init(_:)
+    6     2 /    2.000 ms  SwiftUICore: Text.ResolvedProperties.Paragraph.style(environment:alignment:writingDirection:lineHeight:)
+    7     2 /    2.000 ms  SwiftUICore: Text.Style.nsAttributes(content:environment:includeDefaultAttributes:with:properties:)
+    8     2 /    2.000 ms  SwiftUICore: specialized ResolvedTextContainer.append<A>(_:in:with:)
+    9     2 /    2.000 ms  SwiftUICore: specialized Text.resolve<A>(into:in:with:)
+   10     2 /    2.000 ms  SwiftUICore: Text.resolveAttributedStringAndProperties(in:includeDefaultAttributes:options:idiom:)
+   11     3 /    3.000 ms  SwiftUICore: ResolvedTextHelper.resolve(_:with:sizeFitting:)
+   12     4 /    4.000 ms  SwiftUICore: ResolvedTextFilter.updateValue()
+   13     4 /    4.000 ms  SwiftUICore: specialized implicit closure #1 in closure #1 in closure #1 in Attribute.init<A>(_:)
+   14     4 /    4.000 ms  AttributeGraph: AG::Graph::UpdateStack::update()
+   15     4 /    4.000 ms  AttributeGraph: AG::Graph::update_attribute(AG::data::ptr<AG::Node>, unsigned int)
+   16     4 /    4.000 ms  AttributeGraph: AG::Graph::input_value_ref_slow(AG::data::ptr<AG::Node>, AG::AttributeID, unsigned int, unsigned int, AGSwiftMetadata const*, unsigned char&, long)
+   17     4 /    4.000 ms  AttributeGraph: AGGraphGetValue
+   18     5 /    5.000 ms  SwiftUICore: TextChildQuery.value.getter
+   19     5 /    5.000 ms  SwiftUICore: implicit closure #1 in closure #1 in closure #1 in Attribute.init<A>(_:)
+   20     5 /    5.000 ms  AttributeGraph: AG::Graph::UpdateStack::update()
+   21     5 /    5.000 ms  AttributeGraph: AG::Graph::update_attribute(AG::data::ptr<AG::Node>, unsigned int)
+   22     5 /    5.000 ms  AttributeGraph: AG::Graph::input_value_ref_slow(AG::data::ptr<AG::Node>, AG::AttributeID, unsigned int, unsigned int, AGSwiftMetadata const*, unsigned char&, long)
+   23     5 /    5.000 ms  AttributeGraph: AGGraphGetValue
+   24     5 /    5.000 ms  SwiftUICore: specialized implicit closure #1 in closure #1 in closure #1 in Attribute.init<A>(_:)
+   25     5 /    5.000 ms  AttributeGraph: AG::Graph::UpdateStack::update()
+   26     5 /    5.000 ms  AttributeGraph: AG::Graph::update_attribute(AG::data::ptr<AG::Node>, unsigned int)
+   27     5 /    5.000 ms  AttributeGraph: AG::Graph::input_value_ref_slow(AG::data::ptr<AG::Node>, AG::AttributeID, unsigned int, unsigned int, AGSwiftMetadata const*, unsigned char&, long)
+   28     5 /    5.000 ms  AttributeGraph: AGGraphGetInputValue
+   29     9 /    9.000 ms  SwiftUICore: LayoutProxy.size(in:)
+   30     9 /    9.000 ms  SwiftUICore: _PaddingLayout.sizeThatFits(in:context:child:)
+   31     9 /    9.000 ms  SwiftUICore: protocol witness for UnaryLayout.sizeThatFits(in:context:child:) in conformance _PaddingLayout
+   32     9 /    9.000 ms  SwiftUICore: UnaryLayoutEngine.sizeThatFits(_:)
+   33     9 /    9.000 ms  SwiftUICore: 0x23d11c830
+   34     9 /    9.000 ms  SwiftUICore: LayoutEngineBox.sizeThatFits(_:)
+   35     9 /    9.000 ms  SwiftUICore: LayoutProxy.size(in:)
+   36     9 /    9.000 ms  SwiftUICore: _FlexFrameLayout.sizeThatFits(in:context:child:)
+   37     9 /    9.000 ms  SwiftUICore: protocol witness for UnaryLayout.sizeThatFits(in:context:child:) in conformance _FlexFrameLayout
+   38     9 /    9.000 ms  SwiftUICore: UnaryLayoutEngine.sizeThatFits(_:)
+   39     9 /    9.000 ms  SwiftUICore: 0x23d11c830
+   40     9 /    9.000 ms  SwiftUICore: LayoutEngineBox.sizeThatFits(_:)
+   App caller at frame 164: Flac Player Mac.debug.dylib: static flac_playerApp.$main()
+   App caller at frame 165: Flac Player Mac.debug.dylib: __debug_main_executable_dylib_entry_point
+   Most sampled non-entry app symbols across all paths (one count per sample):
+         1  closure #1 in closure #2 in closure #5 in MacSongTable.table.getter
+         1  closure #2 in closure #5 in MacSongTable.table.getter
+
+3. Inferred busy run-loop section (kCFRunLoopDefaultMode): +6.090018666s to +6.205801083s  |  115.782417 ms  |  Main Thread 0x3f240, PID 20659
+   Main-thread samples: 115; 115 with stacks (115.000 ms sampled weight), 115 with app frames, 115 with SwiftUI/SwiftUICore.
+   Heaviest path: showing 40 of 129 frames (leaf to callers; inclusive sample count / weight).
+    1     5 /    5.000 ms  Foundation: NSKeyValueShareableObservationInfoNSHTHash
+    2     6 /    6.000 ms  Foundation: _NSKeyValueObservationInfoCreateByRemoving
+    3     6 /    6.000 ms  Foundation: -[NSObject(NSKeyValueObserverRegistration) _removeObserver:forProperty:]
+    4     6 /    6.000 ms  Foundation: -[NSObject(NSKeyValueObserverRegistration) removeObserver:forKeyPath:]
+    5     8 /    8.000 ms  SwiftUI: NSHostingView.viewWillMove(toWindow:)
+    6     8 /    8.000 ms  SwiftUI: @objc NSHostingView.viewWillMove(toWindow:)
+    7    12 /   12.000 ms  AppKit: -[NSView _setWindow:]
+    8    12 /   12.000 ms  AppKit: __21-[NSView _setWindow:]_block_invoke.159
+    9    12 /   12.000 ms  CoreAutoLayout: -[NSISEngine withBehaviors:performModifications:]
+   10    12 /   12.000 ms  AppKit: -[NSView(NSConstraintBasedLayoutInternal) _withAutomaticEngineOptimizationDisabled:]
+   11    13 /   13.000 ms  AppKit: -[NSView _setWindow:]
+   12    13 /   13.000 ms  AppKit: __21-[NSView _setWindow:]_block_invoke.159
+   13    13 /   13.000 ms  CoreAutoLayout: -[NSISEngine withBehaviors:performModifications:]
+   14    13 /   13.000 ms  AppKit: -[NSView(NSConstraintBasedLayoutInternal) _withAutomaticEngineOptimizationDisabled:]
+   15    14 /   14.000 ms  AppKit: -[NSView _setWindow:]
+   16    14 /   14.000 ms  AppKit: __21-[NSView _setWindow:]_block_invoke.159
+   17    14 /   14.000 ms  CoreAutoLayout: -[NSISEngine withBehaviors:performModifications:]
+   18    14 /   14.000 ms  AppKit: -[NSView(NSConstraintBasedLayoutInternal) _withAutomaticEngineOptimizationDisabled:]
+   19    15 /   15.000 ms  AppKit: -[NSView _setWindow:]
+   20    15 /   15.000 ms  AppKit: -[NSControl _setWindow:]
+   21    15 /   15.000 ms  AppKit: -[NSTableView _setWindow:]
+   22    15 /   15.000 ms  AppKit: __21-[NSView _setWindow:]_block_invoke.159
+   23    15 /   15.000 ms  CoreAutoLayout: -[NSISEngine withBehaviors:performModifications:]
+   24    15 /   15.000 ms  AppKit: -[NSView(NSConstraintBasedLayoutInternal) _withAutomaticEngineOptimizationDisabled:]
+   25    15 /   15.000 ms  AppKit: -[NSView _setWindow:]
+   26    15 /   15.000 ms  AppKit: __21-[NSView _setWindow:]_block_invoke.159
+   27    15 /   15.000 ms  CoreAutoLayout: -[NSISEngine withBehaviors:performModifications:]
+   28    15 /   15.000 ms  AppKit: -[NSView(NSConstraintBasedLayoutInternal) _withAutomaticEngineOptimizationDisabled:]
+   29    16 /   16.000 ms  AppKit: -[NSView _setWindow:]
+   30    16 /   16.000 ms  AppKit: -[NSScrollView _setWindow:]
+   31    16 /   16.000 ms  AppKit: __21-[NSView _setWindow:]_block_invoke.159
+   32    16 /   16.000 ms  CoreAutoLayout: -[NSISEngine withBehaviors:performModifications:]
+   33    16 /   16.000 ms  AppKit: -[NSView(NSConstraintBasedLayoutInternal) _withAutomaticEngineOptimizationDisabled:]
+   34    17 /   17.000 ms  AppKit: -[NSView _setWindow:]
+   35    19 /   19.000 ms  AppKit: -[NSView removeFromSuperview]
+   36    19 /   19.000 ms  SwiftUI: AppKitPlatformViewHost.removeFromSuperview()
+   37    19 /   19.000 ms  SwiftUI: @objc AppKitPlatformViewHost.removeFromSuperview()
+   38    19 /   19.000 ms  SwiftUICore: DisplayList.ViewUpdater.Container.removeRemaining(viewCache:)
+   39    34 /   34.000 ms  SwiftUICore: DisplayList.ViewUpdater.render(rootView:from:time:version:maxVersion:environment:)
+   40    34 /   34.000 ms  SwiftUICore: closure #1 in renderOnMainThread #1 () in ViewGraph.renderDisplayList(_:asynchronously:time:nextTime:targetTimestamp:version:maxVersion:)
+   App caller at frame 127: Flac Player Mac.debug.dylib: static flac_playerApp.$main()
+   App caller at frame 128: Flac Player Mac.debug.dylib: __debug_main_executable_dylib_entry_point
+   Most sampled non-entry app symbols across all paths (one count per sample):
+         1  initializeWithCopy for Album
+
+=== live_resize (live_resize.hangs.trace) ===
+Instruments intervals: 0; nonoverlapping inferred intervals: 0
+No interval over 100 ms to export. Instruments' labeling threshold is 250 ms.

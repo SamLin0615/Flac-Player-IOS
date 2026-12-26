@@ -1,287 +1,382 @@
 import SwiftUI
+import os
 
+#if os(iOS)
 struct FullPlayerView: View {
-    @ObservedObject var player: FLACPlayer
-    @EnvironmentObject var library: MusicLibrary
-    @Binding var playerOffsetY: CGFloat
-    var dismiss: () -> Void
+    @Environment(FLACPlayer.self) private var player
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @State private var showingQueue = false
+    @State private var showingEQ = false
+    @State private var showingLyrics = false
+    @State private var addingToPlaylist = false
+    let goToAlbum: (Song) -> Void
+    let goToArtist: (Song) -> Void
+    @GestureState(resetTransaction: Transaction(animation: .spring(response: 0.32, dampingFraction: 0.84)))
+    private var drag = UpperDrag()
+    @State private var showSystemControls = false
 
-    @State private var seekTime: TimeInterval = 0
-    @State private var isSeeking = false
-    @State private var showQueue = false
-    @State private var showEQ = false
-    @State private var showAddToPlaylist = false
+    private struct UpperDrag {
+        var policy = PlayerDragPolicy()
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var surface = PlayerDragPolicy.Surface.upperPlayer
 
-    @State private var horizontalOffset: CGFloat = 0
-    @State private var outerGestureActive = false
-    @State private var artScale: CGFloat = 1.0
+        var horizontal: CGFloat { policy.axis == .horizontal && surface == .upperPlayer ? x : 0 }
+        var downward: CGFloat { policy.axis == .vertical ? max(0, y) : 0 }
+    }
 
     var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
+        playerContent
+            .playbackErrorBanner(player.playbackError)
+            .popover(isPresented: $showingEQ) { EQPresetBrowser().playerSheetIndicator() }
+            .sheet(isPresented: $addingToPlaylist) { if let song = player.currentSong { AddToPlaylistView(songs: [song]) } }
+    }
 
-            if let art = player.currentSong?.artwork {
-                Image(uiImage: art)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: ScreenBounds.current.width, height: ScreenBounds.current.height)
-                    .clipped()
-                    .blur(radius: 80)
-                    .overlay(Color.black.opacity(0.5))
-                    .ignoresSafeArea()
-            }
-
-            // Gesture layer (tap & swipe) – placed behind the UI
-            Color.clear
-                .contentShape(Rectangle())
-                .gesture(
-                    TapGesture()
-                        .onEnded {
-                            guard !outerGestureActive else { return }
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            withAnimation(.spring(response: 0.3)) {
-                                if player.isPlaying { player.pause() } else { player.resume() }
+    private var playerContent: some View {
+        GeometryReader { geometry in
+            let width = min(geometry.size.width, 600)
+            let tight = geometry.size.height < 650 || typeSize.isAccessibilitySize
+            let showingPanel = showingQueue || showingLyrics
+            VStack(spacing: tight ? 5 : 12) {
+                    Button { dismiss() } label: {
+                        Image(systemName: "chevron.down").font(.headline).frame(width: 88, height: 44)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Dismiss Now Playing")
+                    .gesture(playerDrag(.grabber))
+                    if let song = player.currentSong {
+                        VStack(spacing: tight ? 5 : 12) {
+                            if !showingPanel {
+                                playerArtwork(width: width, availableHeight: max(0, geometry.size.height - (typeSize.isAccessibilitySize ? 520 : tight ? 410 : 435)))
                             }
-                        }
-                )
-                .simultaneousGesture(
-                    DragGesture(minimumDistance: 30, coordinateSpace: .local)
-                        .onChanged { value in
-                            guard !outerGestureActive else { return }
-                            let dx = value.translation.width
-                            let dy = value.translation.height
-                            if abs(dx) > abs(dy) {
-                                horizontalOffset = dx
-                            } else if dy > 80 {
-                                dismiss()
-                            }
-                        }
-                        .onEnded { value in
-                            let dx = value.translation.width
-                            let dy = value.translation.height
-                            if dy < -60 {
-                                showQueue = true
-                            } else if abs(dx) > ScreenBounds.current.width * 0.4 {
-                                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                                let direction: CGFloat = dx > 0 ? 1 : -1
-                                withAnimation(.easeOut(duration: 0.2)) {
-                                    horizontalOffset = direction * ScreenBounds.current.width
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(spacing: 8) {
+                                    if showingPanel { ThumbnailArtworkView(song: song, size: 44) }
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(song.title).font(.title2.weight(.semibold)).lineLimit(1)
+                                            .accessibilityAddTraits(.isHeader)
+                                        Button { goToArtist(song) } label: {
+                                            Text(song.artist).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                                                .frame(minHeight: 44, alignment: .leading)
+                                                .contentShape(Rectangle())
+                                        }.buttonStyle(.plain)
+                                    }.frame(maxWidth: .infinity, alignment: .leading)
+                                    moreMenu
                                 }
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                                    if dx > 0 { player.previous() }
-                                    else { player.next() }
-                                    withAnimation(.spring()) { horizontalOffset = 0 }
+                                if !showingPanel {
+                                    HStack {
+                                        Button { goToAlbum(song) } label: {
+                                            Text(song.album).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                                                .frame(minHeight: 44, alignment: .leading)
+                                                .contentShape(Rectangle())
+                                        }.buttonStyle(.plain)
+                                        Spacer(minLength: 4)
+                                        if let path = player.signalPath {
+                                            SignalPathBadge(path: path, minimumHeight: 44, plain: true)
+                                                .frame(maxWidth: width * 0.42)
+                                        }
+                                    }
                                 }
-                            } else {
-                                withAnimation(.spring(response: 0.3)) { horizontalOffset = 0 }
-                            }
+                            }.frame(maxWidth: .infinity, alignment: .leading)
                         }
-                )
-
-            // Foreground UI
-            VStack(spacing: 0) {
-                Spacer().frame(height: 50)
-
-                if let song = player.currentSong {
-                    if let art = song.artwork {
-                        Image(uiImage: art)
-                            .resizable()
-                            .scaledToFit()
-                            .cornerRadius(player.isPlaying ? 4 : 16)
-                            .shadow(color: .black.opacity(player.isPlaying ? 0.6 : 0.2),
-                                    radius: player.isPlaying ? 25 : 10, y: 15)
-                            .padding(.horizontal, player.isPlaying ? 16 : 40)
-                            .scaleEffect(artScale)
-                            .allowsHitTesting(false)
+                        .contentShape(Rectangle())
+                        .gesture(playerDrag(.upperPlayer))
+                        if showingLyrics {
+                            ScrollView {
+                                Text(song.lyrics ?? "").font(.title2.bold()).frame(maxWidth: .infinity, alignment: .leading)
+                                    .textSelection(.enabled)
+                            }.frame(maxHeight: .infinity)
+                        } else if showingQueue {
+                            QueueView(embedded: true).frame(maxHeight: .infinity)
+                        } else {
+                            Spacer(minLength: 0)
+                        }
+                        PlaybackScrubber(song: song, compact: false)
+                        transport
+                        volumeAndOutput
+                        HStack(spacing: 8) {
+                            Button { showingLyrics.toggle(); showingQueue = false } label: {
+                                Image(systemName: "quote.bubble").frame(maxWidth: .infinity, minHeight: 44)
+                            }
+                            .accessibilityLabel(showingLyrics ? "Hide Lyrics" : "Show Lyrics")
+                            .foregroundStyle(showingLyrics ? Color.primary : Color.secondary)
+                            .disabled(song.lyrics?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false)
+                            Group {
+                                if showSystemControls {
+                                    AirPlayButton().frame(width: 44, height: 44).accessibilityLabel("Choose audio output")
+                                } else {
+                                    Color.clear.frame(width: 44, height: 44).accessibilityHidden(true)
+                                }
+                            }.frame(maxWidth: .infinity)
+                            Button { showingQueue.toggle(); showingLyrics = false } label: {
+                                Image(systemName: "list.bullet").frame(maxWidth: .infinity, minHeight: 44)
+                            }.accessibilityLabel(showingQueue ? "Hide Up Next" : "Show Up Next")
+                            Button { showingEQ = true } label: {
+                                Image(systemName: "slider.horizontal.3").frame(maxWidth: .infinity, minHeight: 44)
+                            }.accessibilityLabel("Equalizer")
+                        }.font(.title3).buttonStyle(.plain)
+                        if !showingPanel, !tight, let next = player.upcomingSongs.first {
+                            Text("Next: \(next.title)").font(.caption).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        if let end = player.sleepTimerEndDate {
+                            TimelineView(.periodic(from: .now, by: 1)) { context in
+                                let remaining = max(0, end.timeIntervalSince(context.date))
+                                Text(remaining > 0 ? "Sleep in \(MusicFormatting.duration(remaining))" : "Fading out…")
+                                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            }
+                        } else if player.sleepAtEndOfTrack {
+                            Text("Sleep at end of track").font(.caption).foregroundStyle(.secondary)
+                        }
                     } else {
-                        Image(systemName: "music.note")
-                            .resizable()
-                            .scaledToFit()
-                            .frame(height: 250)
-                            .foregroundColor(.gray)
-                            .padding(.horizontal, 32)
-                            .scaleEffect(artScale)
-                            .allowsHitTesting(false)
+                        ContentUnavailableView("Nothing Playing", systemImage: "music.note")
                     }
-
-                    Spacer(minLength: 30)
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(song.title)
-                            .font(.title2.weight(.bold))
-                            .foregroundColor(.white)
-                            .lineLimit(1).truncationMode(.tail)
-                            .minimumScaleFactor(0.8)
-                        Text(song.artist)
-                            .font(.title3)
-                            .foregroundColor(.gray)
-                            .lineLimit(1).truncationMode(.tail)
-                        Text("FLAC \(Int(song.sampleRate/1000))kHz \(song.bitDepth)bit")
-                            .font(.caption)
-                            .foregroundColor(.gray.opacity(0.8))
+            }.padding(.horizontal, 16).padding(.bottom, tight ? 4 : 10).frame(width: width)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background {
+                ZStack {
+                    Color.black
+                    if let art = player.currentArtwork {
+                        Image(decorative: art, scale: 1).resizable().scaledToFill()
+                            .frame(width: geometry.size.width, height: geometry.size.height)
+                            .clipped().blur(radius: 64).overlay(Color.black.opacity(0.62))
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 32)
+                }.clipped().ignoresSafeArea().accessibilityHidden(true)
+            }
+            .offset(y: drag.downward)
+            .background(Color.black.opacity(drag.downward == 0 ? 0 : max(0.28, 0.72 - Double(drag.downward / 550)))
+                .ignoresSafeArea())
+        }
+        .presentationBackground(.clear)
+        .sensoryFeedback(.impact(weight: .light),
+                         trigger: abs(drag.horizontal) >= PlayerDragPolicy.skipDistance) { _, crossed in crossed }
+        .preferredColorScheme(.dark)
+        .task {
+            #if DEBUG
+            print("Now Playing presented; waiting to mount system audio controls")
+            #endif
+            do { try await Task.sleep(for: .milliseconds(400)) }
+            catch { return }
+            showSystemControls = true
+        }
+    }
 
-                    Spacer(minLength: 20)
+    private func playerArtwork(width: CGFloat, availableHeight: CGFloat) -> some View {
+        let maximum = max(0, min(width - 32, availableHeight))
+        let artworkSize = maximum * (player.isPlaying ? 1 : 0.85)
+        let offset = drag.horizontal
+        let step = artworkSize + 16
+        return ZStack {
+            if offset != 0, let preview = player.swipePreview(forward: offset < 0) {
+                PreviewAlbumArt(song: preview) { artwork in albumImage(artwork, size: artworkSize) }
+                    .id(preview.id).offset(x: offset + (offset < 0 ? step : -step))
+            }
+            albumImage(player.currentArtwork, size: artworkSize).offset(x: offset)
+        }
+        .frame(maxWidth: .infinity)
+        .accessibilityHidden(true)
+    }
 
-                    WaveformScrubber(
-                        duration: song.duration,
-                        amplitudes: player.currentAmplitude,
-                        currentTime: $seekTime,
-                        isSeeking: $isSeeking,
-                        outerGestureActive: $outerGestureActive,
-                        onSeek: { time in player.seek(to: time) }
-                    )
-                    .frame(height: 60)
-                    .padding(.horizontal, 32)
+    private func albumImage(_ artwork: CGImage?, size: CGFloat) -> some View {
+        ZStack {
+            if let art = artwork {
+                Image(decorative: art, scale: 1).resizable().scaledToFill()
+            } else {
+                Color.white.opacity(0.10).overlay { Image(systemName: "music.note").font(.largeTitle) }
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: player.isPlaying ? 14 : 22))
+        .shadow(color: .black.opacity(0.35), radius: 20, y: 8)
+        .animation(.spring(response: 0.38, dampingFraction: 0.8), value: player.isPlaying)
+    }
 
-                    Spacer(minLength: 20)
+    private struct PreviewAlbumArt<Content: View>: View {
+        let song: Song
+        @ViewBuilder let content: (CGImage?) -> Content
+        @State private var artwork: CGImage?
 
-                    // Bottom toolbar – no overlay, buttons work natively
-                    HStack {
-                        Button(action: { showQueue = true }) {
-                            Image(systemName: "list.bullet")
-                                .font(.title2)
-                                .foregroundColor(.white)
-                                .frame(width: 60, height: 60)
-                                .contentShape(Rectangle())
-                        }
-                        Spacer()
-                        if let next = player.upcomingSongs.first {
-                            VStack(spacing: 2) {
-                                Text("Next")
-                                    .font(.system(size: 10, weight: .bold, design: .rounded))
-                                    .foregroundColor(.gray.opacity(0.8))
-                                    .textCase(.uppercase)
-                                Text(next.title)
-                                    .font(.caption)
-                                    .foregroundColor(.white)
-                                    .lineLimit(1)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.horizontal, 10)
-                        } else { Spacer() }
-                        Spacer()
-                        Menu {
-                            Button(action: { showAddToPlaylist = true }) {
-                                Label("Add to Playlist", systemImage: "text.badge.plus")
-                            }
-                            Button(action: {
-                                showEQ = true
-                            }) {
-                                Image(systemName: "slider.horizontal.3")
-                                    .font(.title2)
-                                    // 1. Expand the tappable area slightly so it's easier to hit
-                                    .padding(10)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                        } label: {
-                            Image(systemName: "ellipsis")
-                                .font(.title2)
-                                .foregroundColor(.white)
-                                .frame(width: 60, height: 60)
-                                .contentShape(Rectangle())
-                        }
-                    }
-                    .padding(.horizontal, 24)
-                    .padding(.bottom, 40)
+        var body: some View {
+            content(artwork ?? song.cachedArtwork()).task {
+                guard song.hasArtwork, song.cachedArtwork() == nil else { return }
+                let image = await Task.detached(priority: .userInitiated) { [song] in song.loadArtwork() }.value
+                if !Task.isCancelled { artwork = image }
+            }
+        }
+    }
+
+    private func playerDrag(_ surface: PlayerDragPolicy.Surface) -> some Gesture {
+        DragGesture(minimumDistance: PlayerDragPolicy.lockDistance, coordinateSpace: .global)
+            .updating($drag) { value, state, _ in
+                state.surface = surface
+                state.x = value.translation.width
+                state.y = value.translation.height
+                state.policy.update(x: state.x, y: state.y)
+            }
+            .onEnded { value in
+                var policy = drag.policy
+                let x = Double(value.translation.width)
+                let y = Double(value.translation.height)
+                policy.update(x: x, y: y)
+                switch policy.action(surface: surface, x: x, y: y, verticalVelocity: value.velocity.height) {
+                case .dismiss: dismiss()
+                case .next: player.swipeTrack(forward: true)
+                case .previous: player.swipeTrack(forward: false)
+                default: break
                 }
             }
-            .offset(x: horizontalOffset)
-            .animation(.spring(response: 0.3), value: horizontalOffset)
-        }
-        .onAppear { horizontalOffset = 0 }
-        .onChange(of: playerOffsetY) { _, offset in
-            if offset < ScreenBounds.current.height * 0.5 {
-                withAnimation(.spring()) { horizontalOffset = 0 }
+    }
+
+    private var volumeAndOutput: some View {
+        HStack(spacing: 8) {
+            if showSystemControls {
+                Image(systemName: "speaker.fill").font(.caption).accessibilityHidden(true)
+                VolumeSlider().frame(minHeight: 44).accessibilityLabel("Playback volume")
+                Image(systemName: "speaker.wave.3.fill").font(.caption).accessibilityHidden(true)
+            }
+        }.foregroundStyle(.secondary).frame(height: 44)
+    }
+
+    private var transport: some View {
+        HStack(spacing: 8) {
+            Button { player.previous() } label: { Image(systemName: "backward.fill").font(.system(size: 32)).frame(minWidth: 44, minHeight: 44) }.accessibilityLabel("Previous track")
+            Spacer(minLength: 0)
+            Button { player.togglePlayPause() } label: {
+                Image(systemName: player.isPlaying ? "pause.fill" : "play.fill").font(.system(size: 44)).frame(width: 64, height: 56)
+            }.accessibilityLabel(player.isPlaying ? "Pause" : "Play")
+            Spacer(minLength: 0)
+            Button { player.next() } label: { Image(systemName: "forward.fill").font(.system(size: 32)).frame(minWidth: 44, minHeight: 44) }.accessibilityLabel("Next track")
+        }.buttonStyle(.plain)
+    }
+
+    private var moreMenu: some View {
+        Menu {
+            Button("Equalizer", systemImage: "slider.horizontal.3") { showingEQ = true }
+            Button("Add to Playlist…", systemImage: "music.note.list") { addingToPlaylist = true }
+            Menu("Sleep Timer", systemImage: "moon") {
+                Button("Off") { player.cancelSleepTimer() }
+                ForEach([15, 30, 45, 60], id: \.self) { minutes in
+                    Button("\(minutes) minutes") { player.setSleepTimer(minutes: Double(minutes)) }
+                }
+                Button("End of Track") { player.sleepAfterCurrentTrack() }
+            }
+            Menu("ReplayGain", systemImage: "waveform") {
+                Picker("ReplayGain", selection: Binding(get: { player.replayGainMode }, set: { player.replayGainMode = $0 })) {
+                    ForEach(ReplayGainMode.allCases, id: \.self) { mode in Text(mode.rawValue.capitalized).tag(mode) }
+                }
+            }
+            #if os(iOS)
+            if let song = player.currentSong {
+                Button("Go to Album", systemImage: "square.stack") { goToAlbum(song) }
+                Button("Go to Artist", systemImage: "person.crop.circle") { goToArtist(song) }
+            }
+            #endif
+        } label: { Image(systemName: "ellipsis").frame(minWidth: 44, minHeight: 44) }
+            .tint(.primary)
+            .accessibilityLabel("More playback options")
+    }
+}
+#endif
+
+struct PlaybackScrubber: View {
+    @Environment(FLACPlayer.self) private var player
+    @State private var seekTime: TimeInterval?
+    let song: Song
+    let compact: Bool
+
+    var body: some View {
+        #if DEBUG
+        let _ = PlaybackUITrace.signposter.emitEvent("PlaybackScrubber body")
+        #endif
+        Group {
+            if compact {
+                HStack(spacing: 5) {
+                    Text(MusicFormatting.duration(displayTime))
+                    waveform
+                    Text(MusicFormatting.duration(range.duration))
+                }.font(.caption.monospacedDigit())
+            } else {
+                VStack(spacing: 0) {
+                    waveform
+                    HStack {
+                        Text(MusicFormatting.duration(displayTime))
+                        Spacer()
+                        Text("−" + MusicFormatting.duration(range.duration - displayTime))
+                    }.font(.caption2.monospacedDigit())
+                }
             }
         }
-        .preferredColorScheme(.dark)
-        .onReceive(player.$currentTime) { time in
-            if !isSeeking { seekTime = time }
-        }
-        .onReceive(player.$isPlaying) { playing in
-            withAnimation(.spring(response: 0.4, dampingFraction: 0.6)) {
-                artScale = playing ? 1.0 : 0.9
-            }
-        }
-        .sheet(isPresented: $showQueue) {
-            QueueView(player: player)
-                .presentationDetents([.fraction(0.85), .large])
-                .presentationDragIndicator(.visible)
-                .presentationBackground(Color(white: 0.05))
-        }
-        .sheet(isPresented: $showEQ) { EQView(player: player) }
-        .sheet(isPresented: $showAddToPlaylist) { AddToPlaylistView(player: player) }
+        .foregroundStyle(.secondary)
+        .onChange(of: song.id) { _, _ in seekTime = nil }
+    }
+
+    private var range: PlaybackSeekRange { PlaybackSeekRange(duration: song.duration) }
+    private var displayTime: TimeInterval { range.clamp(seekTime ?? player.playbackClock.time) }
+
+    private var waveform: some View {
+        WaveformScrubber(duration: song.duration, amplitudes: player.currentAmplitude,
+                         currentTime: displayTime, seekTime: $seekTime, height: compact ? 8 : 16,
+                         playedColor: compact ? .primary : .white,
+                         unplayedColor: compact ? .primary.opacity(0.3) : .white.opacity(0.28),
+                         minimumHitHeight: compact ? 24 : 44) { player.seek(to: $0) }
     }
 }
 
-// MARK: - Waveform Scrubber (isolated gesture, bottom‑aligned bars)
 struct WaveformScrubber: View {
     let duration: TimeInterval
     let amplitudes: [Float]
-    @Binding var currentTime: TimeInterval
-    @Binding var isSeeking: Bool
-    @Binding var outerGestureActive: Bool
-    var onSeek: (TimeInterval) -> Void
+    let currentTime: TimeInterval
+    @Binding var seekTime: TimeInterval?
+    var height: CGFloat = 64
+    var playedColor: Color = .accentColor
+    var unplayedColor: Color = .secondary.opacity(0.25)
+    var minimumHitHeight: CGFloat = 0
+    let onSeek: (TimeInterval) -> Void
+    private var range: PlaybackSeekRange { PlaybackSeekRange(duration: duration) }
 
-    @State private var dragInitialTime: TimeInterval = 0
-
-    private var displayAmplitudes: [Float] {
-        guard !amplitudes.isEmpty else { return [] }
-        let maxBars = 50
-        if amplitudes.count <= maxBars { return amplitudes }
-        let step = amplitudes.count / maxBars
-        return stride(from: 0, to: amplitudes.count, by: step).compactMap { i in
-            i < amplitudes.count ? amplitudes[i] : nil
+    private var bars: [Float] {
+        guard !amplitudes.isEmpty else { return Array(repeating: 0.08, count: 50) }
+        let count = min(50, amplitudes.count)
+        return (0..<count).map { index in
+            let lower = index * amplitudes.count / count
+            let upper = (index + 1) * amplitudes.count / count
+            let value = amplitudes[lower..<upper].max() ?? 0
+            return value.isFinite ? min(1, max(0, value)) : 0
         }
     }
 
     var body: some View {
-        GeometryReader { geo in
-            let totalWidth = geo.size.width
-            let bars = displayAmplitudes
-            let barCount = bars.count
-            if barCount > 0 {
-                let spacing: CGFloat = 2
-                let totalSpacing = CGFloat(barCount - 1) * spacing
-                let barWidth = max(1, (totalWidth - totalSpacing) / CGFloat(barCount))
-                let progress = duration > 0 ? currentTime / duration : 0
-
-                HStack(alignment: .bottom, spacing: spacing) {
-                    ForEach(0..<barCount, id: \.self) { i in
-                        let barProgress = Double(i) / Double(barCount)
-                        let filled = barProgress <= progress
-                        RoundedRectangle(cornerRadius: 1)
-                            .fill(filled ? Color.white : Color.white.opacity(0.3))
-                            .frame(width: barWidth, height: max(4, 60 * CGFloat(bars[i])))
-                    }
+        GeometryReader { geometry in
+            let values = bars
+            let progress = range.fraction(at: currentTime)
+            HStack(alignment: .center, spacing: 2) {
+                ForEach(values.indices, id: \.self) { index in
+                    RoundedRectangle(cornerRadius: 2)
+                        .fill(Double(index) / Double(values.count) <= progress ? playedColor : unplayedColor)
+                        .frame(maxWidth: .infinity)
+                    .frame(height: max(4, CGFloat(values[index]) * (height - 4)))
                 }
-                .contentShape(Rectangle())
-                .gesture(
-                    DragGesture(minimumDistance: 5)
-                        .onChanged { value in
-                            outerGestureActive = true
-                            if !isSeeking {
-                                isSeeking = true
-                                dragInitialTime = currentTime
-                            }
-                            let deltaProgress = value.translation.width / totalWidth
-                            let deltaTime = deltaProgress * duration
-                            currentTime = max(0, min(duration, dragInitialTime + deltaTime))
-                        }
-                        .onEnded { _ in
-                            onSeek(currentTime)
-                            isSeeking = false
-                            outerGestureActive = false
-                        }
-                )
-            } else {
-                Rectangle().fill(Color.gray.opacity(0.3))
             }
+            .frame(height: max(height, minimumHitHeight)).contentShape(Rectangle())
+            .highPriorityGesture(DragGesture(minimumDistance: 0)
+                .onChanged { value in seekTime = position(value.location.x, width: geometry.size.width) }
+                .onEnded { value in
+                    onSeek(position(value.location.x, width: geometry.size.width))
+                    seekTime = nil
+                })
         }
-        .frame(height: 60)
+        .frame(height: max(height, minimumHitHeight))
+        .accessibilityRepresentation {
+            Slider(value: Binding(get: { range.clamp(currentTime) }, set: { onSeek(range.clamp($0)) }),
+                   in: 0...(range.duration > 0 ? range.duration : 1)) {
+                Text("Playback position")
+            }
+            .disabled(range.duration == 0)
+            .accessibilityValue("\(MusicFormatting.duration(range.clamp(currentTime))) of \(MusicFormatting.duration(range.duration))")
+        }
+    }
+
+    private func position(_ x: CGFloat, width: CGFloat) -> TimeInterval {
+        range.clamp(Double(x / max(1, width)) * range.duration)
     }
 }

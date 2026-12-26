@@ -1,78 +1,160 @@
 import SwiftUI
 
 struct QueueView: View {
-    @ObservedObject var player: FLACPlayer
-    @Environment(\.dismiss) var dismiss
+    @Environment(FLACPlayer.self) private var player
+    @Environment(\.dismiss) private var dismiss
+    @State private var confirmingClear = false
+    #if os(macOS)
+    @State private var selection: Set<UUID> = []
+    var closeInspector: (() -> Void)? = nil
+    #else
+    var embedded = false
+    #endif
 
     var body: some View {
-        NavigationView {
-            List {
-                Section("Now Playing") {
-                    if let current = player.currentSong {
-                        SongRow(song: current, isPlaying: true)
-                    }
-                }
-                Section("Up Next") {
-                    ForEach(player.upcomingSongs) { song in
-                        Button(action: {
-                            if let idx = player.queue.firstIndex(of: song) {
-                                player.playQueue(songs: player.queue, startIndex: idx)
-                            }
-                        }) {
-                            SongRow(song: song)
+        #if os(iOS)
+        if embedded {
+            VStack(spacing: 0) {
+                HStack {
+                    Text("Up Next").font(.headline)
+                    Spacer()
+                    EditButton().disabled(player.upcomingQueueIDs.isEmpty).frame(minHeight: 44)
+                    clearButton
+                }.padding(.horizontal)
+                List { sections }.listStyle(.plain).scrollContentBackground(.hidden)
+            }
+            .alert("Clear Up Next?", isPresented: $confirmingClear) { clearActions }
+        } else {
+            window.alert("Clear Up Next?", isPresented: $confirmingClear) { clearActions }
+        }
+        #else
+        window
+        #endif
+    }
+
+    private var window: some View {
+        NavigationStack {
+            #if os(macOS)
+            List(selection: $selection) { sections }
+                .contextMenu(forSelectionType: UUID.self) { ids in
+                    if !ids.isEmpty {
+                        Button("Play") { playFirst(ids) }
+                        Button("Play Next") {
+                            player.moveUpcoming(from: offsets(ids), to: 0)
                         }
+                        Button("Remove from Queue", role: .destructive) { remove(ids) }
                     }
-                    .onMove { source, destination in player.moveInQueue(from: source, to: destination) }
-                    .onDelete { offsets in player.removeFromQueue(at: offsets) }
+                } primaryAction: { playFirst($0) }
+                .onKeyPress(.return) {
+                    guard !selection.isEmpty else { return .ignored }
+                    playFirst(selection)
+                    return .handled
                 }
+                .onDeleteCommand {
+                    remove(selection)
+                }
+                .navigationTitle("Queue")
+                .toolbar { queueToolbar }
+            #else
+            List { sections }
+                .navigationTitle("Queue")
+                .toolbar { queueToolbar }
+            #endif
+        }
+        #if os(macOS)
+        .confirmationDialog("Clear Up Next?", isPresented: $confirmingClear, titleVisibility: .visible) { clearActions }
+        .frame(minWidth: closeInspector == nil ? 480 : nil, minHeight: closeInspector == nil ? 480 : nil)
+        #endif
+    }
+
+    @ViewBuilder private var clearActions: some View {
+        Button("Clear", role: .destructive) { player.clearUpNext() }
+        Button("Cancel", role: .cancel) {}
+    }
+
+    @ToolbarContentBuilder private var queueToolbar: some ToolbarContent {
+        ToolbarItem(placement: .confirmationAction) {
+            Button("Done") {
+                #if os(macOS)
+                if let closeInspector { closeInspector() } else { dismiss() }
+                #else
+                dismiss()
+                #endif
             }
-            .listStyle(.plain)
-            .navigationTitle("Queue")
-            .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("Shuffle") { player.shuffleUpcoming() }
-                }
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("Clear") { player.clearQueue(); dismiss() }
-                }
-                ToolbarItem(placement: .navigationBarLeading) {
-                    Button("Done") { dismiss() }
-                }
-            }
+        }
+        ToolbarItem(placement: .cancellationAction) { clearButton }
+        #if os(iOS)
+        ToolbarItem(placement: .primaryAction) { EditButton().disabled(player.upcomingSongs.isEmpty) }
+        #endif
+    }
+
+    private var clearButton: some View {
+        Button("Clear") { confirmingClear = true }.disabled(player.upcomingQueueIDs.isEmpty)
+    }
+
+    #if os(macOS)
+    private func offsets(_ ids: Set<UUID>) -> IndexSet {
+        QueueSelection.offsets(ids: player.upcomingQueueIDs, selection: ids)
+    }
+
+    private func playFirst(_ ids: Set<UUID>) {
+        if let offset = offsets(ids).first {
+            player.jump(toQueueIndex: (player.currentIndex ?? -1) + 1 + offset)
         }
     }
-}
 
-// MARK: - SongRow (used across the app)
-struct SongRow: View {
-    let song: Song
-    var isPlaying: Bool = false
+    private func remove(_ ids: Set<UUID>) {
+        player.removeUpcoming(at: offsets(ids))
+        selection.subtract(ids)
+    }
+    #endif
 
-    var body: some View {
-        HStack(spacing: 16) {
-            if let art = song.artwork {
-                Image(uiImage: art).resizable().scaledToFill()
-                    .frame(width: 50, height: 50).cornerRadius(6).clipped()
-            } else {
-                Image(systemName: "music.note").resizable().scaledToFit()
-                    .frame(width: 24, height: 24).padding(13).background(Color.gray.opacity(0.3)).cornerRadius(6)
+    @ViewBuilder private var sections: some View {
+        Section("Now Playing") {
+            if let song = player.currentSong {
+                #if os(macOS)
+                SongRow(song: song).contentShape(Rectangle()).onTapGesture(count: 2) {
+                    if song.isAvailable, let index = player.currentIndex { player.jump(toQueueIndex: index) }
+                }.songActions(song)
+                #else
+                Button { if let index = player.currentIndex { player.jump(toQueueIndex: index) } } label: { SongRow(song: song) }
+                    .buttonStyle(.plain).disabled(!song.isAvailable).songActions(song, allowsQueueSwipes: false)
+                #endif
             }
-            VStack(alignment: .leading, spacing: 4) {
-                Text(song.title)
-                    .font(.system(.body, design: .rounded).weight(isPlaying ? .bold : .semibold))
-                    .foregroundColor(isPlaying ? .accentColor : .primary)
-                    .lineLimit(1).truncationMode(.tail)
-                Text(song.artist)
-                    .font(.subheadline).foregroundColor(.secondary)
-                    .lineLimit(1).truncationMode(.tail)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            Spacer()
-            Text(song.durationFormatted).font(.caption).foregroundColor(.secondary)
         }
-        .padding(.vertical, 8)
-        .padding(.horizontal, 4)
-        .listRowBackground(Color.clear)
-        .listRowSeparator(.visible, edges: .bottom)
+        Section {
+            HStack {
+                Button { player.toggleShuffle() } label: {
+                    Label("Shuffle", systemImage: "shuffle").frame(maxWidth: .infinity, minHeight: 44)
+                        .foregroundStyle(player.shuffleEnabled ? Color.accentColor : Color.secondary)
+                }
+                Button { player.cycleRepeatMode() } label: {
+                    Label(player.repeatMode == .one ? "Repeat One" : "Repeat", systemImage: player.repeatMode == .one ? "repeat.1" : "repeat")
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .foregroundStyle(player.repeatMode == .off ? Color.secondary : Color.accentColor)
+                }
+            }.buttonStyle(.borderless)
+            let rows = QueueSelection.entries(ids: player.upcomingQueueIDs, items: player.upcomingSongs)
+            ForEach(rows) { row in
+                #if os(macOS)
+                SongRow(song: row.item).contentShape(Rectangle()).tag(row.id)
+                #else
+                let offset = row.offset
+                let song = row.item
+                Button { player.jump(toQueueIndex: (player.currentIndex ?? -1) + 1 + offset) } label: { SongRow(song: song) }
+                    .buttonStyle(.plain).disabled(!song.isAvailable).songActions(song, allowsQueueSwipes: false)
+                    .swipeActions {
+                        Button("Remove", systemImage: "trash", role: .destructive) {
+                            player.removeUpcoming(at: IndexSet(integer: offset))
+                        }
+                    }
+                #endif
+            }
+            .onMove { player.moveUpcoming(from: $0, to: $1) }
+            #if os(iOS)
+            .onDelete { player.removeUpcoming(at: $0) }
+            #endif
+            if player.upcomingSongs.isEmpty { Text("Nothing up next").foregroundStyle(.secondary) }
+        } header: { Text("Up Next") }
     }
 }
