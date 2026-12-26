@@ -40,6 +40,7 @@ struct MacLibraryView: View {
     @State private var playlistName = ""
     @State private var detailPath: [MacLibraryDestination] = []
     @State private var focusedSong: MacSongReveal?
+    @State private var mountedSongSection: String?
     @State private var actions = MacLibraryActions()
 
     private enum SectionID: String, CaseIterable {
@@ -66,10 +67,25 @@ struct MacLibraryView: View {
                 .navigationSplitViewColumnWidth(min: 170, ideal: 200, max: 260)
         } detail: {
             NavigationStack(path: $detailPath) {
-                Group {
+                let tableTitle = term.isEmpty && !showingPlayer ? songSectionTitle : nil
+                let tableVisible = tableTitle != nil
+                ZStack {
+                    if let section = tableVisible ? selected : mountedSongSection {
+                        MacSongTable(songs: songs(in: section), reveal: tableVisible ? focusedSong : nil,
+                                     scope: section, active: tableVisible)
+                            .opacity(tableVisible ? 1 : 0)
+                            .allowsHitTesting(tableVisible)
+                            .accessibilityHidden(!tableVisible)
+                            .disabled(!tableVisible)
+                    }
                     if !term.isEmpty { searchResults }
                     else if showingPlayer { MacNowPlaying() }
-                    else { libraryContent }
+                    else if let tableTitle {
+                        Color.clear.allowsHitTesting(false).navigationTitle(tableTitle)
+                    } else { libraryContent }
+                }
+                .onChange(of: tableVisible ? selected : nil, initial: true) { _, section in
+                    if let section { mountedSongSection = section }
                 }
                 .navigationDestination(for: MacLibraryDestination.self) { destination in
                     switch destination {
@@ -228,8 +244,6 @@ struct MacLibraryView: View {
     @ViewBuilder private var libraryContent: some View {
         if let playlist = library.playlists.first(where: { playlistKey($0) == selected }) {
             MacPlaylistPage(playlist: playlist).id(playlist.id)
-        } else if let folder = library.folders.first(where: { sourceKey($0) == selected }) {
-            songPage(folder.name, songs: library.songs.filter { $0.sourceID == folder.id.uuidString })
         } else {
             switch SectionID(rawValue: selected) ?? .albums {
             case .albums, .recentlyAdded:
@@ -239,21 +253,28 @@ struct MacLibraryView: View {
             case .artists:
                 MacArtistsPage()
             case .songs, .recentlyPlayed, .mostPlayed:
-                let section = SectionID(rawValue: selected) ?? .songs
-                songPage(section.label.title, songs: rankedSongs(for: section))
+                EmptyView()
             }
         }
     }
 
-    private func songPage(_ title: String, songs: [Song]) -> some View {
-        MacSongTable(songs: songs, reveal: focusedSong, scope: selected).navigationTitle(title)
+    private var songSectionTitle: String? {
+        if let folder = library.folders.first(where: { sourceKey($0) == selected }) { return folder.name }
+        switch SectionID(rawValue: selected) {
+        case .songs, .recentlyPlayed, .mostPlayed: return SectionID(rawValue: selected)?.label.title
+        default: return nil
+        }
     }
 
-    private func rankedSongs(for section: SectionID) -> [Song] {
-        switch section {
-        case .recentlyPlayed: library.recentlyPlayed
-        case .mostPlayed: library.mostPlayed
-        default: library.songs
+    private func songs(in section: String) -> [Song] {
+        if section.hasPrefix("source:") {
+            let id = String(section.dropFirst("source:".count))
+            return library.songs.filter { $0.sourceID == id }
+        }
+        switch SectionID(rawValue: section) {
+        case .recentlyPlayed: return library.recentlyPlayed
+        case .mostPlayed: return library.mostPlayed
+        default: return library.songs
         }
     }
 
@@ -381,6 +402,7 @@ private struct MacSongTable: View {
     let songs: [Song]
     var reveal: MacSongReveal? = nil
     var scope: String? = nil
+    var active = true
     var showDiscHeaders = false
     var onRemove: ((Set<String>) -> Void)? = nil
     var onReorder: (([String], String) -> Bool)? = nil
@@ -416,9 +438,9 @@ private struct MacSongTable: View {
                 appliedScope == scope && rows.contains(where: { $0.id == request.songID }) ? request : nil
             }
             table
-                .task(id: inputs) {
+                .task(id: active ? inputs : nil) {
                     await Task.yield()
-                    guard !Task.isCancelled else { return }
+                    guard active, !Task.isCancelled else { return }
                     rebuildRows(inputs)
                 }
                 .task(id: readyReveal) {
@@ -435,13 +457,13 @@ private struct MacSongTable: View {
     private var table: some View {
         let tableSelection = Binding(get: { selection }, set: { ids in
             DispatchQueue.main.async {
-                guard appliedScope == scope, ids != selection else { return }
+                guard active, appliedScope == scope, ids != selection else { return }
                 selection = Set(rows.lazy.map(\.id).filter { ids.contains($0) })
             }
         })
         let tableSort = Binding(get: { sortOrder }, set: { order in
             DispatchQueue.main.async {
-                guard appliedScope == scope, order != sortOrder else { return }
+                guard active, appliedScope == scope, order != sortOrder else { return }
                 sortOrder = order
             }
         })
@@ -505,15 +527,16 @@ private struct MacSongTable: View {
                 }
             }
         } primaryAction: { ids in
+            guard active else { return }
             DispatchQueue.main.async { play(rows, ids: ids) }
         }
         .onKeyPress(.return) {
-            guard !selection.isEmpty else { return .ignored }
+            guard active, !selection.isEmpty else { return .ignored }
             let ids = selection
             DispatchQueue.main.async { play(rows, ids: ids) }
             return .handled
         }
-        .onDeleteCommand { if !selection.isEmpty { onRemove?(selection) } }
+        .onDeleteCommand { if active, !selection.isEmpty { onRemove?(selection) } }
         .overlay {
             if rows.isEmpty { ContentUnavailableView("No Songs", systemImage: "music.note").allowsHitTesting(false) }
         }
