@@ -39,13 +39,23 @@ private final class AudioFileSource: @unchecked Sendable {
     deinit { ExtAudioFileDispose(file) }
 }
 
+private struct GaplessCandidate: Sendable {
+    let token: Int64
+    let queueID: UUID
+    let generation: Int64
+    let song: Song
+    let gain: Float
+}
+
 private final class PlaybackContext: @unchecked Sendable {
     let source: AudioFileSource
-    var file: ExtAudioFileRef { source.file }
     let sampleRate: Double
     let channels: Int
     let bitDepth: Int
-    let totalFrames: Int64
+    var totalFrames: Int64
+    let nextTrack = Mutex<GaplessCandidate?>(nil)
+    let nextTrackLength = Atomic<Int64>(0)
+    let selectedTrackToken = Atomic<Int64>(0)
     var renderRate: Double?
     let transport: PCMTransport
     let destinations: UnsafeMutablePointer<UnsafeMutablePointer<Float>>
@@ -191,7 +201,7 @@ private final class PlaybackContext: @unchecked Sendable {
         }
         #if os(iOS)
         if diagnosticsEnabled {
-            inspectOutput(frames: frames, position: position)
+            inspectOutput(frames: frames)
             heartbeatFrames += Int64(frames)
         }
         #endif
@@ -216,8 +226,9 @@ private final class PlaybackContext: @unchecked Sendable {
         heartbeatFrames = 0
     }
 
-    private func inspectOutput(frames: Int, position: Double) {
-        let start = position - Double(decodedFrames) / sampleRate
+    private func inspectOutput(frames: Int) {
+        let start = transport.renderStartFrame
+        let boundary = transport.renderBoundaryOffset
         for channel in 0..<channels {
             let input = decoded + channel * transport.ring.capacity
             let output = destinations[channel]
@@ -228,7 +239,9 @@ private final class PlaybackContext: @unchecked Sendable {
                 if frame < declick.renderRampFrames { flags |= 1 }
                 if frame < transport.renderFadeFrames { flags |= 2 }
                 if frame < eqTransitionFrames { flags |= 4 }
-                renderEvents.record(.outputStep, position: max(0, start + Double(min(frame, decodedFrames)) / sampleRate),
+                let index = min(frame, decodedFrames)
+                let position = boundary.flatMap { index >= $0 ? Int64(index - $0) : nil } ?? start + Int64(index)
+                renderEvents.record(.outputStep, position: Double(position) / sampleRate,
                                     value: Int64(channel), step: step.output, average: step.average,
                                     inputStep: step.input, flags: flags)
             }
@@ -367,15 +380,25 @@ final class FLACPlayer {
     var shuffleEnabled = false {
         didSet {
             requireMain()
-            if oldValue != shuffleEnabled && !changingQueue { reorderForShuffle(); persistSession() }
+            if oldValue != shuffleEnabled && !changingQueue {
+                invalidateGapless()
+                reorderForShuffle()
+                offerGapless()
+            }
         }
     }
-    var repeatMode: RepeatMode = .off { didSet { requireMain(); persistSession() } }
+    var repeatMode: RepeatMode = .off {
+        didSet {
+            requireMain()
+            if repeatMode != oldValue { invalidateGapless(); offerGapless() }
+            persistSession()
+        }
+    }
     var replayGainMode: ReplayGainMode {
-        didSet { requireMain(); UserDefaults.standard.set(replayGainMode.rawValue, forKey: "ReplayGainMode"); publishReplayGain() }
+        didSet { requireMain(); UserDefaults.standard.set(replayGainMode.rawValue, forKey: "ReplayGainMode"); refreshReplayGain() }
     }
     var replayGainPreampDB: Double {
-        didSet { requireMain(); UserDefaults.standard.set(replayGainPreampDB, forKey: "ReplayGainPreampDB"); publishReplayGain() }
+        didSet { requireMain(); UserDefaults.standard.set(replayGainPreampDB, forKey: "ReplayGainPreampDB"); refreshReplayGain() }
     }
     private(set) var currentEQPresetID: UUID?
     private(set) var sleepTimerEndDate: Date?
@@ -435,6 +458,9 @@ final class FLACPlayer {
         AudioLog.activity("Now Playing menu touch down position=\(diagnosticPosition) s")
     }
     #endif
+    private var gaplessCandidate: GaplessCandidate?
+    private var gaplessToken: Int64 = 0
+    private var gaplessBlockedGeneration: Int64?
     private var hasSelectedContext: Bool {
         guard let currentIndex, queueTokens.indices.contains(currentIndex) else { return false }
         return contextQueueID == queueTokens[currentIndex]
@@ -1052,6 +1078,7 @@ final class FLACPlayer {
             UserDefaults.standard.removeObject(forKey: "PlaybackSession.v1")
             return
         }
+        invalidateGapless()
         updateTimeAndStats()
         changingQueue = true
         originalQueue = songs
@@ -1085,6 +1112,7 @@ final class FLACPlayer {
         #if os(iOS)
         if !immediate && !wantsPlayback && pauseTask != nil { return }
         #endif
+        invalidateGapless()
         let cancelPendingActivation = operation != nil && wantsPlayback && !isPlaying
         cancelOperation()
         cancelEndOfTrack()
@@ -1134,6 +1162,7 @@ final class FLACPlayer {
     func resume(source: PlaybackCommandSource) {
         requireMain()
         AudioLog.event("resume", position: diagnosticPosition, detail: "source=\(source.rawValue)")
+        adoptGapless()
         guard let song = currentSong, isAvailable(song) else { return }
         if wantsPlayback { return }
         guard let unit = audioUnit, unitRenderRate != nil, hasSelectedContext,
@@ -1190,14 +1219,16 @@ final class FLACPlayer {
         rampDownContext = context
         context.requestDeclick(up: false, frames: declickFrames(context))
         #if os(iOS)
-        // The ramp can span two callbacks; the semaphore still completes as soon as it reaches zero.
+        // The ramp can span two callbacks.
         let timeoutMS = max(35, Int(ceil(2 * outputQuantumDuration(context) * 1000)))
         #else
         let timeoutMS = 35
         #endif
         let task = Task.detached(priority: .userInitiated) {
-            let deadline = DispatchTime.now() + .milliseconds(timeoutMS)
-            while !context.declick.isSilent && context.declick.downwardCompletion.wait(timeout: deadline) == .success {}
+            let deadline = ContinuousClock.now + .milliseconds(timeoutMS)
+            while !context.declick.isSilent && ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(1))
+            }
         }
         rampDownTask = task
         await task.value
@@ -1266,6 +1297,7 @@ final class FLACPlayer {
         }
         #endif
         isPlaying = true
+        offerGapless()
         #if os(macOS)
         scheduleOutputProbe()
         #endif
@@ -1297,7 +1329,9 @@ final class FLACPlayer {
 
     func seek(to time: TimeInterval) {
         requireMain()
-        guard time.isFinite, let song = currentSong else { return }
+        guard time.isFinite else { return }
+        invalidateGapless()
+        guard let song = currentSong else { return }
         guard hasSelectedContext, let context else {
             currentTime = min(max(0, time), song.duration)
             return
@@ -1321,6 +1355,7 @@ final class FLACPlayer {
     private func completeSeek(_ position: TimeInterval, context: PlaybackContext) {
         currentTime = position
         context.transport.seek.publish(Int64(position * context.sampleRate))
+        offerGapless()
         if isPlaying { context.requestDeclick(up: true, frames: declickFrames(context)) }
         context.wake.signal()
         scheduleEndOfTrackFade()
@@ -1328,10 +1363,11 @@ final class FLACPlayer {
         persistSession()
     }
 
-    func skip(by seconds: TimeInterval) { requireMain(); seek(to: currentTime + seconds) }
+    func skip(by seconds: TimeInterval) { requireMain(); updateTimeAndStats(); seek(to: currentTime + seconds) }
     func next() { requireMain(); advance(natural: false) }
     func previous() {
         requireMain()
+        invalidateGapless()
         if currentTime > 3 { seek(to: 0); return }
         guard let index = currentIndex else { return }
         if let previous = QueueSelection.previousIndex(before: index, count: queue.count, wraps: repeatMode == .all,
@@ -1365,6 +1401,7 @@ final class FLACPlayer {
     #endif
 
     private func advance(natural: Bool) {
+        invalidateGapless()
         guard let index = currentIndex else { return }
         if natural && sleepAtEndOfTrack { pause(source: .sleepTimer); cancelSleepTimer(); return }
         if natural && repeatMode == .one && isAvailable(queue[index]) { prepare(index: index, autoplay: true, declick: false); return }
@@ -1375,11 +1412,13 @@ final class FLACPlayer {
         } else { stop(clearSong: false) }
     }
 
-    func playNext(_ songs: [Song]) { requireMain(); insert(songs, at: (currentIndex ?? -1) + 1) }
-    func addToQueue(_ songs: [Song]) { requireMain(); insert(songs, at: queue.count) }
-    private func insert(_ songs: [Song], at index: Int) {
+    func playNext(_ songs: [Song]) { requireMain(); insert(songs, next: true) }
+    func addToQueue(_ songs: [Song]) { requireMain(); insert(songs, next: false) }
+    private func insert(_ songs: [Song], next: Bool) {
         let songs = songs.filter(isAvailable)
         guard !songs.isEmpty else { return }
+        invalidateGapless()
+        let index = next ? (currentIndex ?? -1) + 1 : queue.count
         let tokens = songs.map { _ in UUID() }
         queue.insert(contentsOf: songs, at: index)
         queueTokens.insert(contentsOf: tokens, at: index)
@@ -1388,10 +1427,12 @@ final class FLACPlayer {
         if !shuffleEnabled { originalQueue = queue; originalTokens = queueTokens }
         if currentIndex == nil { prepare(index: 0, autoplay: false) }
         queueChanged()
+        offerGapless()
     }
 
     func removeUpcoming(at offsets: IndexSet) {
         requireMain()
+        invalidateGapless()
         guard let current = currentIndex else { return }
         for offset in offsets.sorted(by: >) {
             guard offset < queue.count - current - 1 else { continue }
@@ -1402,10 +1443,12 @@ final class FLACPlayer {
         }
         if !shuffleEnabled { originalQueue = queue; originalTokens = queueTokens }
         queueChanged()
+        offerGapless()
     }
 
     func moveUpcoming(from offsets: IndexSet, to destination: Int) {
         requireMain()
+        invalidateGapless()
         guard let current = currentIndex else { return }
         let start = current + 1
         let valid = offsets.filter { $0 < queue.count - start }.map { start + $0 }
@@ -1417,6 +1460,7 @@ final class FLACPlayer {
         queue.insert(contentsOf: songs, at: insertion); queueTokens.insert(contentsOf: tokens, at: insertion)
         if !shuffleEnabled { originalQueue = queue; originalTokens = queueTokens }
         queueChanged()
+        offerGapless()
     }
 
     func clearUpNext() { requireMain(); removeUpcoming(at: IndexSet(integersIn: 0..<upcomingSongs.count)) }
@@ -1443,11 +1487,113 @@ final class FLACPlayer {
         persistSession()
     }
 
+    private func offerGapless() {
+        guard wantsPlayback, !sleepAtEndOfTrack, hasSelectedContext, let context,
+              let generation = context.transport.seek.load()?.generation,
+              gaplessCandidate == nil, gaplessBlockedGeneration != generation,
+              let index = currentIndex else { return }
+        let next: Int?
+        if repeatMode == .one && isAvailable(queue[index]) { next = index }
+        else {
+            next = QueueSelection.nextIndex(after: index, count: queue.count, isAvailable: { isAvailable(queue[$0]) })
+                ?? (repeatMode == .all ? queue.indices.first(where: { isAvailable(queue[$0]) }) : nil)
+        }
+        guard let next else { context.wake.signal(); return }
+        let song = resolveSong?(queue[next].id) ?? queue[next]
+        guard song.sampleRate == context.sampleRate, song.channels == context.channels,
+              song.bitDepth == context.bitDepth else { context.wake.signal(); return }
+        gaplessToken += 1
+        let candidate = GaplessCandidate(token: gaplessToken, queueID: queueTokens[next], generation: generation,
+                                         song: song, gain: replayGain(for: song))
+        gaplessCandidate = candidate
+        context.nextTrack.withLock { nextTrack in
+            context.transport.reserveBoundary(candidate.token)
+            nextTrack = candidate
+        }
+        context.wake.signal()
+    }
+
+    private func invalidateGapless() {
+        guard let context, let candidate = gaplessCandidate else { return }
+        let taken = context.nextTrack.withLock { nextTrack in
+            let taken = nextTrack?.token != candidate.token
+            nextTrack = nil
+            _ = context.transport.cancelBoundary(candidate.token)
+            return taken
+        }
+        if context.transport.hasCrossedBoundary(candidate.token) {
+            adoptGapless(offerNext: false)
+        } else {
+            gaplessCandidate = nil
+            if taken { gaplessBlockedGeneration = candidate.generation }
+            if taken, isPlaying { scheduleEndOfTrack(context, generation: candidate.generation) }
+        }
+        context.wake.signal()
+    }
+
+    private func adoptGapless(offerNext: Bool = true) {
+        guard let context, hasSelectedContext, let candidate = gaplessCandidate,
+              context.transport.hasCrossedBoundary(candidate.token),
+              let index = queueTokens.firstIndex(of: candidate.queueID) else { return }
+        gaplessCandidate = nil
+        let previousSong = currentSong
+        let previousPlayed = context.transport.previousPlayedFrames.load(ordering: .relaxed)
+        let countPrevious = !countedPlay && previousSong.map {
+            $0.duration > 0 && Double(previousPlayed) / context.sampleRate >= min(30, $0.duration * 0.5)
+        } == true
+        context.totalFrames = context.nextTrackLength.load(ordering: .acquiring)
+        currentIndex = index
+        contextQueueID = candidate.queueID
+        currentSong = candidate.song
+        countedPlay = false
+        currentAmplitude = candidate.song.amplitudeData
+        currentTime = context.transport.crossedToken.load(ordering: .acquiring) == candidate.token
+            ? Double(context.transport.position) / context.sampleRate : 0
+        requestArtwork(for: candidate.song)
+        requestWaveform(for: candidate.song)
+        NowPlayingManager.shared.setNowPlaying(song: candidate.song, elapsed: currentTime, isPlaying: isPlaying,
+                                               queueIndex: index, queueCount: queue.count)
+        if let currentArtwork { NowPlayingManager.shared.setArtwork(currentArtwork) }
+        publishSignalPath()
+        if offerNext { offerGapless() }
+        context.selectedTrackToken.store(candidate.token, ordering: .releasing)
+        context.wake.signal()
+        if countPrevious, let previousSong { onTrackPlayed?(previousSong) }
+    }
+
+    private func refreshReplayGain() {
+        let candidate = gaplessCandidate
+        invalidateGapless()
+        if let candidate, let context, context.selectedTrackToken.load(ordering: .acquiring) == candidate.token,
+           context.transport.crossedToken.load(ordering: .acquiring) != candidate.token {
+            DispatchQueue.main.async { [weak self, weak context] in
+                guard let self, self.context === context else { return }
+                self.publishReplayGainAfterCrossing(candidate.token)
+            }
+            return
+        }
+        publishReplayGain()
+        offerGapless()
+    }
+
+    private func publishReplayGainAfterCrossing(_ token: Int64) {
+        guard let context, context.selectedTrackToken.load(ordering: .acquiring) == token else { return }
+        guard context.transport.crossedToken.load(ordering: .acquiring) == token else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(1)) { [weak self] in
+                self?.publishReplayGainAfterCrossing(token)
+            }
+            return
+        }
+        publishReplayGain()
+        offerGapless()
+    }
+
     private func prepare(index: Int, position: TimeInterval = 0, autoplay: Bool, continuingPlay: Bool = false,
                          declick: Bool = true, startAttempt: Int = 0, forceOutputRebuild: Bool = false,
                          debounce: Bool = false) {
         requireMain()
         guard queue.indices.contains(index), queueTokens.indices.contains(index), isAvailable(queue[index]) else { return }
+        invalidateGapless()
         updateTimeAndStats()
         cancelOperation(debounce: debounce)
         cancelEndOfTrack()
@@ -1619,7 +1765,7 @@ final class FLACPlayer {
         }
     }
 
-    private nonisolated static func openAudioFile(_ song: Song) throws -> AudioFileSource {
+    private nonisolated static func openAudioFile(_ song: Song, requireNativeFormat: Bool = false) throws -> AudioFileSource {
         guard song.sampleRate.isFinite, song.sampleRate > 0, let channels = UInt32(exactly: song.channels), channels > 0 else {
             throw PlaybackFailure("This track has an invalid audio format.")
         }
@@ -1628,6 +1774,15 @@ final class FLACPlayer {
         guard let opened = file else { throw PlaybackFailure("The audio file could not be opened.") }
         var format = Self.format(sampleRate: song.sampleRate, channels: channels)
         do {
+            if requireNativeFormat {
+                var native = AudioStreamBasicDescription()
+                var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+                try PlaybackFailure.check(ExtAudioFileGetProperty(opened, kExtAudioFileProperty_FileDataFormat, &size, &native),
+                                          "Could not read the next track's audio format.")
+                guard native.mSampleRate == format.mSampleRate, native.mChannelsPerFrame == channels else {
+                    throw PlaybackFailure("The next track has a different audio format.")
+                }
+            }
             try PlaybackFailure.check(ExtAudioFileSetProperty(opened, kExtAudioFileProperty_ClientDataFormat,
                                                              UInt32(MemoryLayout.size(ofValue: format)), &format),
                                       "Could not configure the decoder for this track.")
@@ -1648,6 +1803,7 @@ final class FLACPlayer {
                                       played: Int64(playedSeconds * song.sampleRate), eq: eqEngine)
         self.context = context
         contextQueueID = queueID
+        gaplessBlockedGeneration = nil
         eqEngine.setSampleRate(song.sampleRate)
         eqRevision &+= 1
         eqEngine.reset()
@@ -1675,6 +1831,7 @@ final class FLACPlayer {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.hasSelectedContext, self.context === context,
                       context.transport.seek.load()?.generation == generation else { return }
+                self.adoptGapless(offerNext: false)
                 self.failPlayback(failure)
             }
         }
@@ -1683,10 +1840,17 @@ final class FLACPlayer {
                 self?.scheduleEndOfTrack(context, generation: generation)
             }
         }
+        let onBoundary: @Sendable (Int64) -> Void = { [weak self] generation in
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.context === context else { return }
+                self.pollGaplessBoundary(context, generation: generation)
+            }
+        }
+        offerGapless()
         context.readers.enter()
         readerQueue.async {
             defer { context.readers.leave() }
-            Self.readFileLoop(context, onFailure: onReadFailure, onEOF: onEOF)
+            Self.readFileLoop(context, onFailure: onReadFailure, onEOF: onEOF, onBoundary: onBoundary)
         }
     }
 
@@ -1739,6 +1903,7 @@ final class FLACPlayer {
         }
         context = nil
         contextQueueID = nil
+        gaplessCandidate = nil
     }
 
     private nonisolated static func format(sampleRate: Double, channels: UInt32) -> AudioStreamBasicDescription {
@@ -1872,7 +2037,7 @@ final class FLACPlayer {
     }
 
     private nonisolated static func readFileLoop(_ context: PlaybackContext, onFailure: (PlaybackFailure, Int64) -> Void,
-                                                onEOF: (Int64) -> Void) {
+                                                onEOF: (Int64) -> Void, onBoundary: (Int64) -> Void) {
         let chunkFrames = 16_384
         let transport = context.transport
         let prefillTarget = min(chunkFrames, transport.ring.capacity)
@@ -1894,12 +2059,20 @@ final class FLACPlayer {
         var eof = false
         var prefilled = 0
         var refilling = true
+        var source = context.source
+        var staged: (token: Int64, source: AudioFileSource)?
         while !context.exiting.load(ordering: .acquiring) {
             guard let request = transport.seek.load() else { continue }
+            if let pending = staged,
+               context.selectedTrackToken.load(ordering: .acquiring) == pending.token {
+                source = pending.source
+                staged = nil
+            }
             if request.generation != generation {
                 generation = request.generation
                 transport.beginSeek(generation: generation)
-                let status = ExtAudioFileSeek(context.file, request.frames)
+                staged = nil
+                let status = ExtAudioFileSeek(source.file, request.frames)
                 eof = status != noErr
                 prefilled = 0
                 refilling = true
@@ -1907,6 +2080,10 @@ final class FLACPlayer {
                     onFailure(PlaybackFailure("Could not seek in the audio file.", status: status), generation)
                     continue
                 }
+            }
+            if !eof, let staged, transport.isBoundaryCancelled(staged.token) {
+                eof = true
+                onEOF(generation)
             }
             if eof { context.wake.wait(); continue }
             let seekApplied = transport.hasAppliedSeek(generation)
@@ -1927,13 +2104,48 @@ final class FLACPlayer {
             }
             var frames = UInt32(min(chunkFrames, space))
             for channel in 0..<context.channels { list[channel].mDataByteSize = frames * UInt32(MemoryLayout<Float>.stride) }
-            let status = ExtAudioFileRead(context.file, &frames, list.unsafeMutablePointer)
+            let status = ExtAudioFileRead((staged?.source ?? source).file, &frames, list.unsafeMutablePointer)
             if status != noErr {
+                if let staged, transport.cancelBoundary(staged.token) || transport.isBoundaryCancelled(staged.token) {
+                    eof = true
+                    onEOF(generation)
+                    continue
+                }
                 eof = true
                 onFailure(PlaybackFailure("Could not decode the audio file.", status: status), generation)
             } else if frames == 0 {
+                if let pending = staged {
+                    // A short B can finish decoding before A has reached the output.
+                    // Wait for the main thread to adopt B and offer its successor.
+                    if transport.isBoundaryCancelled(pending.token) {
+                        eof = true
+                        onEOF(generation)
+                    } else {
+                        context.wake.wait()
+                    }
+                    continue
+                }
+                let next = context.nextTrack.withLock { nextTrack -> GaplessCandidate? in
+                    guard nextTrack?.generation == generation else { return nil }
+                    defer { nextTrack = nil }
+                    return nextTrack
+                }
+                if let next, prefilled > 0, let file = try? openAudioFile(next.song, requireNativeFormat: true),
+                   transport.isBoundaryPending(next.token), transport.seek.load()?.generation == generation {
+                    // Decode the first B frames before publishing its marker.
+                    frames = UInt32(min(chunkFrames, space))
+                    for channel in 0..<context.channels { list[channel].mDataByteSize = frames * UInt32(MemoryLayout<Float>.stride) }
+                    if ExtAudioFileRead(file.file, &frames, list.unsafeMutablePointer) == noErr, frames > 0 {
+                        context.nextTrackLength.store(file.length, ordering: .releasing)
+                        transport.stageBoundary(next.token, generation: generation, gain: next.gain)
+                        transport.ring.write(pointers, count: Int(frames))
+                        staged = (next.token, file)
+                        onBoundary(generation)
+                        continue
+                    }
+                }
                 eof = true
-                if prefilled == 0 && (request.frames == 0 || request.frames < context.totalFrames) {
+                if prefilled == 0 && (request.frames == 0 || request.frames < source.length) {
                     onFailure(PlaybackFailure("No audio could be decoded from this position."), generation)
                 } else {
                     transport.markEOF(generation: generation)
@@ -1955,6 +2167,21 @@ final class FLACPlayer {
         endOfTrackWork?.cancel(); endOfTrackWork = nil
     }
 
+    private func pollGaplessBoundary(_ context: PlaybackContext, generation: Int64) {
+        guard isPlaying, hasSelectedContext, self.context === context,
+              context.transport.seek.load()?.generation == generation,
+              let candidate = gaplessCandidate, candidate.generation == generation else { return }
+        if context.transport.crossedToken.load(ordering: .acquiring) == candidate.token {
+            adoptGapless()
+            return
+        }
+        guard let delay = context.transport.boundaryDrainDelay(candidate.token, pullRate: context.sampleRate) else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(delay, outputQuantumDuration(context))) { [weak self, weak context] in
+            guard let self, let context else { return }
+            self.pollGaplessBoundary(context, generation: generation)
+        }
+    }
+
     private func outputQuantumDuration(_ context: PlaybackContext) -> Double {
         let frames = context.outputQuantum.load(ordering: .relaxed)
         return frames > 0 ? Double(frames) / (context.renderRate ?? context.sampleRate) : 0.01
@@ -1971,6 +2198,7 @@ final class FLACPlayer {
                   context.transport.seek.load()?.generation == generation else { return }
             if context.transport.ended {
                 self.endOfTrackWork = nil
+                self.invalidateGapless()
                 if context.transport.fadeFinished { self.pause(source: .sleepTimer); self.cancelSleepTimer() }
                 else { self.advance(natural: true) }
             } else {
@@ -2015,6 +2243,7 @@ final class FLACPlayer {
     #endif
 
     private func updateTimeAndStats() {
+        adoptGapless()
         guard hasSelectedContext, let context else { return }
         currentTime = Double(context.transport.position) / context.sampleRate
         recordPlayIfNeeded(context)
@@ -2022,6 +2251,10 @@ final class FLACPlayer {
 
     private func recordPlayIfNeeded(_ context: PlaybackContext) {
         let played = context.transport.playedFrames.load(ordering: .relaxed)
+        if let candidate = gaplessCandidate, context.transport.hasCrossedBoundary(candidate.token) {
+            adoptGapless()
+            return
+        }
         if hasSelectedContext, !countedPlay, let song = currentSong, song.duration > 0,
            Double(played) / context.sampleRate >= min(30, song.duration * 0.5) {
             countedPlay = true
@@ -2033,6 +2266,7 @@ final class FLACPlayer {
         let interval = PlaybackUITrace.signposter.beginInterval("Playback UI tick")
         defer { PlaybackUITrace.signposter.endInterval("Playback UI tick", interval) }
         #endif
+        adoptGapless()
         if hasSelectedContext, let context {
             currentTime = Double(context.transport.position) / context.sampleRate
             logRenderDiagnostics(context)
@@ -2044,6 +2278,7 @@ final class FLACPlayer {
     }
 
     private func servicePlayback() {
+        adoptGapless()
         guard let context else { return }
         context.drainRenderEvents()
         recordPlayIfNeeded(context)
@@ -2106,6 +2341,7 @@ final class FLACPlayer {
     }
 
     func sourceWillDisconnect(_ sources: Set<String>) {
+        invalidateGapless()
         if var song = currentSong, sources.contains(song.sourceID) {
             stop(clearSong: false)
             decoderQueue.sync {}
@@ -2128,6 +2364,11 @@ final class FLACPlayer {
 
     private func publishReplayGain() {
         guard hasSelectedContext, let context = context, let song = currentSong else { return }
+        context.transport.gain.store(replayGain(for: song).bitPattern, ordering: .relaxed)
+        publishSignalPath()
+    }
+
+    private func replayGain(for song: Song) -> Float {
         let db: Double?, peak: Double?
         switch replayGainMode {
         case .off: db = nil; peak = nil
@@ -2143,8 +2384,7 @@ final class FLACPlayer {
             gain = pow(10, min(120, max(-120, db + replayGainPreampDB)) / 20)
             if let peak = peak, peak.isFinite, peak > 0 { gain = min(gain, 1 / peak) }
         }
-        context.transport.gain.store(Float(gain).bitPattern, ordering: .relaxed)
-        publishSignalPath()
+        return Float(gain)
     }
 
     private func publishSignalPath() {
@@ -2234,7 +2474,7 @@ final class FLACPlayer {
         DispatchQueue.main.asyncAfter(deadline: .now() + minutes * 60, execute: work)
     }
     func sleepAfterCurrentTrack() {
-        requireMain(); cancelSleepTimer(); sleepAtEndOfTrack = true; scheduleEndOfTrackFade()
+        requireMain(); invalidateGapless(); cancelSleepTimer(); sleepAtEndOfTrack = true; scheduleEndOfTrackFade()
     }
     func cancelSleepTimer() {
         requireMain(); sleepWork?.cancel(); sleepWork = nil; sleepTimerEndDate = nil; sleepAtEndOfTrack = false; resetFade()
