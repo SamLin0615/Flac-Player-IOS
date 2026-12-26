@@ -211,7 +211,7 @@ struct MacLibraryView: View {
     private func sidebarDestination<Content: View>(_ section: String, @ViewBuilder label: () -> Content) -> some View {
         Button {
             DispatchQueue.main.async {
-                guard selected != section else { return }
+                guard selected != section || showingPlayer || !detailPath.isEmpty || searchPresented || !term.isEmpty else { return }
                 selectSection(section)
             }
         } label: {
