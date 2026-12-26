@@ -35,6 +35,7 @@ struct flac_playerApp: App {
                     player.onAmplitudeComputed = { [weak library] song, data in library?.cacheAmplitude(data, for: song) }
                     library.onScanFinished = { [weak library, weak player] in
                         guard let library, let player else { return }
+                        player.migrateQueue(using: library)
                         player.migrateSavedSession(using: library)
                         player.restoreSession(using: library)
                         player.refreshCurrentSong()

@@ -206,6 +206,128 @@ final class FoundationTests: XCTestCase {
         XCTAssertEqual(files.aliases, ["linked/alias.flac": "documents/track.flac"])
     }
 
+    #if os(macOS)
+    func testAddingNestedFoldersRequiresExplicitReplacementInBothDirections() throws {
+        let fixture = try makeOverlapFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.base) }
+        let store = MusicFolderStore(support: fixture.base)
+        let parent = try store.add(pickedURL: fixture.parent)
+        func expectOverlap(_ url: URL, ids: Set<UUID>) {
+            XCTAssertThrowsError(try store.add(pickedURL: url)) { error in
+                guard case MusicFolderStore.FolderError.overlapping(let folders) = error else {
+                    return XCTFail("Unexpected folder error: \(error)")
+                }
+                XCTAssertEqual(Set(folders.map(\.id)), ids)
+            }
+        }
+        expectOverlap(fixture.child, ids: [parent.id])
+        XCTAssertEqual(store.folders, [parent])
+        let child = try store.add(pickedURL: fixture.child, replacing: [parent.id])
+        let siblingURL = fixture.parent.appendingPathComponent("Other", isDirectory: true)
+        try FileManager.default.createDirectory(at: siblingURL, withIntermediateDirectories: false)
+        let sibling = try store.add(pickedURL: siblingURL)
+        expectOverlap(fixture.parent, ids: [child.id, sibling.id])
+        XCTAssertThrowsError(try store.add(pickedURL: fixture.parent, replacing: [child.id]))
+        let replacement = try store.add(pickedURL: fixture.parent, replacing: [child.id, sibling.id])
+        XCTAssertEqual(store.folders, [replacement])
+    }
+    #endif
+
+    func testLinkedPathsRespectVolumeCaseSensitivityAndComponentBoundaries() throws {
+        let root = URL(fileURLWithPath: "/Volumes/SSD/Shared")
+        let nested = URL(fileURLWithPath: "/volumes/ssd/shared/Music")
+        let same = URL(fileURLWithPath: "/volumes/ssd/shared")
+        let sibling = URL(fileURLWithPath: "/volumes/ssd/shared2")
+        let insensitive = LinkedFolderPath(root, caseSensitive: false)
+        XCTAssertTrue(insensitive.matches(LinkedFolderPath(same, caseSensitive: false)))
+        XCTAssertTrue(insensitive.contains(LinkedFolderPath(nested, caseSensitive: false)))
+        XCTAssertFalse(insensitive.contains(LinkedFolderPath(sibling, caseSensitive: false)))
+        XCTAssertFalse(LinkedFolderPath(root, caseSensitive: true).contains(LinkedFolderPath(nested, caseSensitive: true)))
+        #if os(macOS)
+        let base = try makeArtworkTestFolder()
+        defer { try? FileManager.default.removeItem(at: base) }
+        if try base.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]).volumeSupportsCaseSensitiveNames == false {
+            let store = MusicFolderStore(support: base)
+            let folder = base.appendingPathComponent("Shared", isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            try store.add(pickedURL: folder)
+            XCTAssertThrowsError(try store.add(pickedURL: base.appendingPathComponent("shared", isDirectory: true))) {
+                guard case MusicFolderStore.FolderError.alreadyLinked = $0 else { return XCTFail("Unexpected folder error: \($0)") }
+            }
+        }
+        #endif
+    }
+
+    #if os(macOS)
+    func testExistingOverlapAndParentRemovalKeepSongsStatsAndPlaylist() throws {
+        let fixture = try makeOverlapFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.base) }
+        func linked(_ url: URL) throws -> MusicFolder {
+            MusicFolder(id: UUID(), name: url.lastPathComponent,
+                        bookmark: try url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil))
+        }
+        let parent = try linked(fixture.parent), child = try linked(fixture.child)
+        let parentID = parent.id.uuidString, childID = child.id.uuidString
+        let oldID = SongIdentity.id(source: parentID, relativePath: "Music/One.flac")
+        let survivingID = SongIdentity.id(source: childID, relativePath: "One.flac")
+        let parentOnlyID = SongIdentity.id(source: parentID, relativePath: "Outside.flac")
+        let playlist = Playlist(name: "Favorites", songIDs: [oldID, survivingID, parentOnlyID])
+        try JSONEncoder().encode([parent, child]).write(to: fixture.base.appendingPathComponent("musicFolders.json"))
+        try JSONEncoder().encode([playlist]).write(to: fixture.base.appendingPathComponent("playlists.json"))
+        try JSONEncoder().encode([oldID: PlayStats(playCount: 4), survivingID: PlayStats(playCount: 2)])
+            .write(to: fixture.base.appendingPathComponent("playStats.json"))
+        let copies = try [(parentID, "Music/One.flac"), (childID, "One.flac")].map { source, relative in
+            try XCTUnwrap(Song(url: fixture.child.appendingPathComponent("One.flac"), sourceID: source,
+                                relativePath: relative, fileSize: nil, modified: nil))
+        }
+        try JSONEncoder().encode(copies).write(to: fixture.base.appendingPathComponent("library-index.v1.json"))
+        let library = MusicLibrary(support: fixture.base)
+        XCTAssertEqual(library.songs.map(\.id), [survivingID])
+        XCTAssertEqual(library.migratedSongID(oldID), survivingID)
+        awaitLibraryScan(library) { library.refresh() }
+        XCTAssertEqual(library.songs.count, 3)
+        XCTAssertEqual(library.songs.filter { $0.sourceID == childID }.count, 2)
+        XCTAssertEqual(library.migratedSongID(oldID), survivingID)
+        XCTAssertEqual(library.playStats[survivingID]?.playCount, 6)
+        XCTAssertEqual(library.playlists.first?.songIDs, [survivingID, parentOnlyID])
+        awaitLibraryScan(library) { library.removeFolder(parent) }
+        XCTAssertEqual(library.songs.count, 2)
+        XCTAssertTrue(library.songs.allSatisfy { $0.sourceID == childID && $0.isAvailable })
+        XCTAssertEqual(library.playStats[survivingID]?.playCount, 6)
+        XCTAssertEqual(library.playlists.first?.songIDs, [survivingID])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.parent.appendingPathComponent("Outside.flac").path))
+
+        awaitLibraryScan(library) { try library.addFolder(pickedURL: fixture.parent, replacing: [child.id]) }
+        let newID = try XCTUnwrap(library.songs.first { $0.relativePath == "Music/One.flac" }?.id)
+        XCTAssertEqual(library.migratedSongID(oldID), newID)
+        XCTAssertEqual(library.playStats[newID]?.playCount, 6)
+        XCTAssertEqual(library.playlists.first?.songIDs, [newID])
+        let remaining = try XCTUnwrap(library.folders.first)
+        awaitLibraryScan(library) { library.removeFolder(remaining) }
+        XCTAssertTrue(library.songs.isEmpty)
+        XCTAssertEqual(library.playlists.first?.songIDs, [])
+    }
+
+    private func makeOverlapFixture() throws -> (base: URL, parent: URL, child: URL) {
+        let base = try makeArtworkTestFolder()
+        let parent = base.appendingPathComponent("Shared", isDirectory: true)
+        let child = parent.appendingPathComponent("Music", isDirectory: true)
+        try FileManager.default.createDirectory(at: child, withIntermediateDirectories: true)
+        for (root, name) in [(child, "One"), (child, "Two"), (parent, "Outside")] {
+            try flacMetadata().write(to: root.appendingPathComponent(name + ".flac"))
+        }
+        return (base, parent, child)
+    }
+
+    private func awaitLibraryScan(_ library: MusicLibrary, start: () throws -> Void) {
+        let finished = expectation(description: "Library scan completed")
+        library.onScanFinished = { finished.fulfill() }
+        XCTAssertNoThrow(try start())
+        wait(for: [finished], timeout: 5)
+        library.onScanFinished = nil
+    }
+    #endif
+
     func testPlaybackSeekRangeHasFiniteAccessibleValues() {
         XCTAssertEqual(PlaybackSeekRange(duration: .nan).fraction(at: 10), 0)
         XCTAssertEqual(PlaybackSeekRange(duration: 0).fraction(at: 10), 0)

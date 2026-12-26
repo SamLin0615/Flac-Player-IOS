@@ -33,6 +33,7 @@ struct MacLibraryView: View {
     @State private var showingPlayer = false
     @State private var showingQueue = false
     @State private var showingFolders = false
+    @State private var pendingFolderRemoval: MusicFolder?
     @State private var searchPresented = false
     @State private var query = ""
     @State private var editingPlaylist = false
@@ -145,6 +146,15 @@ struct MacLibraryView: View {
             return true
         }))
         .sheet(isPresented: $showingFolders) { MusicFoldersView() }
+        .confirmFolderRemoval($pendingFolderRemoval) { folder in
+            if selected == sourceKey(folder) { selectSection(SectionID.albums.rawValue) }
+            library.removeFolder(folder)
+        }
+        .onChange(of: library.folders.map(\.id)) {
+            if selected.hasPrefix("source:"), !library.folders.contains(where: { sourceKey($0) == selected }) {
+                selectSection(SectionID.albums.rawValue)
+            }
+        }
         .alert(renamingPlaylist == nil ? "New Playlist" : "Rename Playlist", isPresented: $editingPlaylist) {
             TextField("Playlist name", text: $playlistName)
             Button(renamingPlaylist == nil ? "Create" : "Save") {
@@ -204,6 +214,9 @@ struct MacLibraryView: View {
                     } icon: { Image(systemName: online ? "folder" : "folder.badge.questionmark") }
                     .modifier(reselectSidebarRow(sourceKey(folder)))
                     .tag(sourceKey(folder))
+                    .contextMenu {
+                        Button("Remove from Library…", role: .destructive) { pendingFolderRemoval = folder }
+                    }
                 }
                 Button("Manage Folders", systemImage: "folder.badge.plus") { showingFolders = true }.buttonStyle(.plain)
             }

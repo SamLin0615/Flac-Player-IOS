@@ -1962,14 +1962,46 @@ final class FLACPlayer {
         let shuffle: Bool
         let repeatMode: RepeatMode
     }
+    func migrateQueue(using library: MusicLibrary) {
+        guard (queue + originalQueue).contains(where: { song in
+            let id = library.migratedSongID(song.id)
+            return id != song.id || library.isUnlinkedSongID(id)
+        }) else { return }
+        let selected = currentIndex.flatMap { queueTokens.indices.contains($0) ? queueTokens[$0] : nil }
+        func migrate(_ songs: [Song], tokens: [UUID]) -> [(Song, UUID)] {
+            zip(songs, tokens).compactMap { song, token in
+                let id = library.migratedSongID(song.id)
+                guard !library.isUnlinkedSongID(id) else { return nil }
+                return (library.song(withID: id) ?? song, token)
+            }
+        }
+        let updated = migrate(queue, tokens: queueTokens)
+        let original = migrate(originalQueue, tokens: originalTokens)
+        if let selected, !updated.contains(where: { $0.1 == selected }) { stop() }
+        queue = updated.map(\.0)
+        queueTokens = updated.map(\.1)
+        originalQueue = original.map(\.0)
+        originalTokens = original.map(\.1)
+        currentIndex = selected.flatMap { queueTokens.firstIndex(of: $0) }
+        NowPlayingManager.shared.updateQueue(index: currentIndex ?? 0, count: queue.count)
+    }
+
     func migrateSavedSession(using library: MusicLibrary) {
         guard let data = UserDefaults.standard.data(forKey: "PlaybackSession.v1"),
               let session = try? JSONDecoder().decode(SavedSession.self, from: data) else { return }
-        func migrate(_ entry: SavedEntry) -> SavedEntry {
-            SavedEntry(songID: library.migratedSongID(entry.songID), token: entry.token)
+        func migrate(_ entry: SavedEntry) -> SavedEntry? {
+            let id = library.migratedSongID(entry.songID)
+            return library.isUnlinkedSongID(id) ? nil : SavedEntry(songID: id, token: entry.token)
         }
-        let updated = SavedSession(queue: session.queue.map(migrate), originalQueue: session.originalQueue.map(migrate),
-            currentIndex: session.currentIndex, position: session.position, shuffle: session.shuffle, repeatMode: session.repeatMode)
+        let selected = session.queue.indices.contains(session.currentIndex) ? session.queue[session.currentIndex].token : nil
+        let entries = session.queue.compactMap(migrate)
+        guard !entries.isEmpty else {
+            UserDefaults.standard.removeObject(forKey: "PlaybackSession.v1")
+            return
+        }
+        let index = selected.flatMap { token in entries.firstIndex { $0.token == token } }
+        let updated = SavedSession(queue: entries, originalQueue: session.originalQueue.compactMap(migrate),
+            currentIndex: index ?? 0, position: index == nil ? 0 : session.position, shuffle: session.shuffle, repeatMode: session.repeatMode)
         if let data = try? JSONEncoder().encode(updated) { UserDefaults.standard.set(data, forKey: "PlaybackSession.v1") }
     }
     private func persistSession() {

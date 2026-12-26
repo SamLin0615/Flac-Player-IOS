@@ -21,8 +21,7 @@ final class MusicFolderStore {
     private var openURLs: [UUID: URL] = [:]
     private let fileURL: URL
 
-    init() {
-        let support = Self.supportDirectory
+    init(support: URL = MusicFolderStore.supportDirectory) {
         fileURL = support.appendingPathComponent("musicFolders.json")
         if let data = try? Data(contentsOf: fileURL),
            let saved = try? JSONDecoder().decode([MusicFolder].self, from: data) {
@@ -63,33 +62,43 @@ final class MusicFolderStore {
 
     enum FolderError: LocalizedError {
         case noAccess, alreadyLinked(String)
+        case overlapping([MusicFolder])
         var errorDescription: String? {
             switch self {
             case .noAccess: "The system did not grant access to that folder. Pick it again."
             case .alreadyLinked(let name): "“\(name)” is already linked."
+            case .overlapping: "This folder overlaps folders already linked to the library."
             }
         }
     }
 
     @discardableResult
-    func add(pickedURL url: URL) throws -> MusicFolder {
+    func add(pickedURL url: URL, replacing confirmed: Set<UUID> = []) throws -> MusicFolder {
         #if os(iOS)
         let started = url.startAccessingSecurityScopedResource()
         guard started else { throw FolderError.noAccess }
         #else
         guard (try? FileManager.default.contentsOfDirectory(atPath: url.path)) != nil else { throw FolderError.noAccess }
         #endif
-        let standardized = url.standardizedFileURL.path
-        if let existing = reachable.first(where: { $0.url.standardizedFileURL.path == standardized }) {
-            Self.closeScope(url)
-            throw FolderError.alreadyLinked(existing.folder.name)
+        var keepScope = false
+        defer { if !keepScope { Self.closeScope(url) } }
+        let picked = LinkedFolderPath(url)
+        var overlaps: [MusicFolder] = []
+        for folder in folders {
+            guard let existing = openURLs[folder.id] ?? Self.resolve(folder.bookmark)?.0 else { continue }
+            let linked = LinkedFolderPath(existing)
+            if picked.matches(linked) { throw FolderError.alreadyLinked(folder.name) }
+            if picked.contains(linked) || linked.contains(picked) { overlaps.append(folder) }
         }
-        let data: Data
-        do { data = try Self.makeBookmark(for: url) }
-        catch { Self.closeScope(url); throw error }
+        guard overlaps.allSatisfy({ confirmed.contains($0.id) }) else { throw FolderError.overlapping(overlaps) }
+        let data = try Self.makeBookmark(for: url)
         let folder = MusicFolder(id: UUID(), name: url.lastPathComponent, bookmark: data)
+        let replaced = Set(overlaps.map(\.id))
+        folders.removeAll { replaced.contains($0.id) }
         folders.append(folder)
         openURLs[folder.id] = url
+        keepScope = true
+        for id in replaced { disconnect(id) }
         save()
         return folder
     }
@@ -159,6 +168,29 @@ final class MusicFolderStore {
         #if os(iOS)
         url.stopAccessingSecurityScopedResource()
         #endif
+    }
+}
+
+struct LinkedFolderPath {
+    let components: [String]
+    let caseSensitive: Bool
+
+    init(_ url: URL, caseSensitive: Bool? = nil) {
+        let resolved = url.resolvingSymlinksInPath().standardizedFileURL
+        components = resolved.pathComponents
+        self.caseSensitive = caseSensitive ??
+            (try? resolved.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]).volumeSupportsCaseSensitiveNames) ?? true
+    }
+
+    func matches(_ other: Self) -> Bool {
+        components.count == other.components.count && contains(other)
+    }
+
+    func contains(_ other: Self) -> Bool {
+        guard components.count <= other.components.count else { return false }
+        return zip(components, other.components).allSatisfy {
+            caseSensitive && other.caseSensitive ? $0 == $1 : $0.caseInsensitiveCompare($1) == .orderedSame
+        }
     }
 }
 

@@ -18,7 +18,7 @@ class MusicLibrary {
     private(set) var folderSongCounts: [UUID: Int] = [:]
     private(set) var isScanning = false
     var onScanFinished: (() -> Void)?
-    private let folderStore = MusicFolderStore()
+    private let folderStore: MusicFolderStore
     private let scanQueue = DispatchQueue(label: "library.scan", qos: .userInitiated)
     private var scanGeneration = 0
     private var pendingRescan = false
@@ -31,6 +31,8 @@ class MusicLibrary {
     private var activeScan: ScanCancellation?
     private var unavailableRoots: Set<UUID> = []
     private var legacyAliases: [String: String] = [:]
+    private var detachedSongs: [Song] = []
+    private var detachedNames: [String: String] = [:]
     private(set) var albums: [Album] = []
     private(set) var artists: [String] = []
     private var songsByID: [String: Song] = [:]
@@ -65,8 +67,8 @@ class MusicLibrary {
         }.prefix(50).map(\.0)
     }
 
-    init() {
-        let support = MusicFolderStore.supportDirectory
+    init(support: URL = MusicFolderStore.supportDirectory) {
+        folderStore = MusicFolderStore(support: support)
         #if os(iOS)
         let storage = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         #else
@@ -91,36 +93,63 @@ class MusicLibrary {
                 var song = entry
                 if let root = roots[song.sourceID] {
                     song.url = root.appendingPathComponent(song.relativePath)
-                    song.isAvailable = true
                 }
+                song.isAvailable = roots[song.sourceID] != nil
                 song.amplitudeData = amplitudeCache[song.id] ?? []
                 return song
             }
-            #if os(iOS)
-            let unique = Self.deduplicateFiles(cached)
-            legacyAliases.merge(unique.aliases) { _, current in current }
-            songs = unique.songs
-            #else
-            songs = cached
-            #endif
+            let names = folderNames
+            let linked = cached.filter { !isUnlinkedSongID($0.id) }
+            detachedSongs = cached.filter { isUnlinkedSongID($0.id) }
+            let unique = Self.deduplicateFiles(linked, roots: roots, detached: detachedSongs)
+            registerAliases(unique.aliases, entries: Dictionary(cached.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first }), names: names)
+            migrate(using: unique.songs, folderNames: names, pruneUnlinked: false)
+            songs = unique.songs.map { song in
+                var updated = song
+                updated.amplitudeData = amplitudeCache[song.id] ?? []
+                return updated
+            }
         }
     }
 
     func isReachable(_ folder: MusicFolder) -> Bool { folderStore.isReachable(folder) }
 
-    func addFolder(pickedURL: URL) throws {
-        try folderStore.add(pickedURL: pickedURL)
-        folders = folderStore.folders
+    func addFolder(pickedURL: URL, replacing: Set<UUID> = []) throws {
+        if !replacing.isEmpty { invalidateScan() }
+        do { try folderStore.add(pickedURL: pickedURL, replacing: replacing) }
+        catch {
+            if !replacing.isEmpty { refresh() }
+            throw error
+        }
+        updateLinkedFolders()
         refresh()
     }
 
     func removeFolder(_ folder: MusicFolder) {
         invalidateScan()
         folderStore.remove(folder)
-        folders = folderStore.folders
-        songs.removeAll { $0.sourceID == folder.id.uuidString }
-        saveIndex()
+        updateLinkedFolders()
         refresh()
+    }
+
+    private var folderNames: [String: String] {
+        Dictionary(uniqueKeysWithValues: folders.map { ($0.id.uuidString, $0.name) })
+    }
+
+    private func updateLinkedFolders() {
+        let previousNames = folderNames
+        folders = folderStore.folders
+        let removed = previousNames.filter { folderNames[$0.key] == nil }
+        guard !removed.isEmpty else { return }
+        detachedNames.merge(removed) { _, current in current }
+        detachedSongs += songs.filter { removed[$0.sourceID] != nil }
+        songs.removeAll { removed[$0.sourceID] != nil }
+        for id in removed.keys.compactMap(UUID.init(uuidString:)) { folderSongCounts.removeValue(forKey: id) }
+    }
+
+    func isUnlinkedSongID(_ id: String) -> Bool {
+        guard let slash = id.firstIndex(of: "/"), let source = UUID(uuidString: String(id[..<slash])) else { return false }
+        return !folders.contains { $0.id == source }
     }
 
     func disconnectVolume(_ volume: URL, stopPlayback: (Set<String>) -> Void) {
@@ -208,20 +237,41 @@ class MusicLibrary {
         return comparison == .orderedSame ? tie.0 < tie.1 : comparison == .orderedAscending
     }
 
-    #if os(iOS)
-    private static func deduplicateFiles(_ songs: [Song]) -> (songs: [Song], aliases: [String: String]) {
+    private static func deduplicateFiles(_ songs: [Song], roots: [String: URL], detached: [Song] = [])
+        -> (songs: [Song], aliases: [String: String]) {
+        let paths = roots.mapValues { LinkedFolderPath($0) }
         let preferred = songs.sorted { a, b in
             if a.isAvailable != b.isAvailable { return a.isAvailable }
+            #if os(iOS)
             if (a.sourceID == SongIdentity.documents) != (b.sourceID == SongIdentity.documents) {
                 return a.sourceID == SongIdentity.documents
             }
+            #endif
+            let aDepth = paths[a.sourceID]?.components.count ?? 0
+            let bDepth = paths[b.sourceID]?.components.count ?? 0
+            if aDepth != bDepth { return aDepth > bDepth }
             return a.id < b.id
         }
         var files = SongIdentity.ResolvedFiles()
-        for song in preferred { files.record(song.url, id: song.id) }
+        for song in preferred {
+            files.record(song.url, id: song.id, caseSensitive: paths[song.sourceID]?.caseSensitive)
+        }
+        for song in detached {
+            files.aliasIfKnown(song.url, id: song.id)
+        }
         return (songs.filter { files.aliases[$0.id] == nil }, files.aliases)
     }
-    #endif
+
+    private func registerAliases(_ aliases: [String: String], entries: [String: Song], names: [String: String]) {
+        legacyAliases.merge(aliases) { _, current in current }
+        for (id, owner) in aliases {
+            guard let duplicate = entries[id] else { continue }
+            if duplicate.sourceID == SongIdentity.documents || names[duplicate.sourceID] != nil {
+                legacyAliases[SongIdentity.legacyUUID(folderName: names[duplicate.sourceID],
+                                                      relativePath: duplicate.relativePath)] = owner
+            }
+        }
+    }
 
     func refresh() {
         guard !isScanning else { pendingRescan = true; return }
@@ -231,7 +281,9 @@ class MusicLibrary {
         folders = folderStore.folders
         let roots = rootsByID()
         let old = songsByID
-        let names = Dictionary(uniqueKeysWithValues: folders.map { ($0.id.uuidString, $0.name) })
+        let names = folderNames
+        let detached = detachedSongs
+        let detachedNames = detachedNames
         let scan = ScanCancellation()
         activeScan = scan
         scanQueue.async { [weak self] in
@@ -270,12 +322,8 @@ class MusicLibrary {
                 found[id] = offline
             }
             let sourceEntries = found
-            #if os(iOS)
-            let deduplicated = Self.deduplicateFiles(Array(sourceEntries.values))
+            let deduplicated = Self.deduplicateFiles(Array(sourceEntries.values), roots: roots, detached: detached)
             let unique = deduplicated.songs
-            #else
-            let unique = Array(found.values)
-            #endif
             let sorted = unique.sorted { Self.localizedLess($0.titleSort, $1.titleSort, tie: ($0.id, $1.id)) }
             DispatchQueue.main.async {
                 guard let self, self.scanGeneration == generation else { return }
@@ -287,15 +335,10 @@ class MusicLibrary {
                         self.legacyCache.removeValue(forKey: song.url.path)
                     }
                 }
-                #if os(iOS)
-                self.legacyAliases.merge(deduplicated.aliases) { _, current in current }
-                for (id, owner) in deduplicated.aliases {
-                    if let duplicate = sourceEntries[id] {
-                        self.legacyAliases[SongIdentity.legacyUUID(folderName: names[duplicate.sourceID],
-                                                                  relativePath: duplicate.relativePath)] = owner
-                    }
-                }
-                #endif
+                for song in sorted { self.legacyAliases.removeValue(forKey: song.id) }
+                let entries = sourceEntries.merging(Dictionary(detached.map { ($0.id, $0) },
+                                                               uniquingKeysWith: { first, _ in first })) { first, _ in first }
+                self.registerAliases(deduplicated.aliases, entries: entries, names: names.merging(detachedNames) { first, _ in first })
                 self.migrate(using: sorted, folderNames: names)
                 if self.amplitudeCache != previousCache, let data = try? JSONEncoder().encode(self.amplitudeCache) {
                     try? data.write(to: self.cacheURL, options: .atomic)
@@ -306,19 +349,21 @@ class MusicLibrary {
                     updated.amplitudeData = self.amplitudeCache[song.id] ?? []
                     return updated
                 }
-                self.folderSongCounts = sourceEntries.values.reduce(into: [:]) { counts, song in
+                self.folderSongCounts = sorted.reduce(into: [:]) { counts, song in
                     if let id = UUID(uuidString: song.sourceID) { counts[id, default: 0] += 1 }
                 }
-                self.saveIndex()
+                self.detachedSongs.removeAll()
+                self.detachedNames.removeAll()
                 self.activeScan = nil
                 self.isScanning = false
                 self.onScanFinished?()
+                self.saveIndex()
                 if self.pendingRescan { self.pendingRescan = false; self.refresh() }
             }
         }
     }
 
-    private func migrate(using scanned: [Song], folderNames: [String: String]) {
+    private func migrate(using scanned: [Song], folderNames: [String: String], pruneUnlinked: Bool = true) {
         for song in scanned {
             if song.sourceID == SongIdentity.documents { legacyAliases[song.relativePath] = song.id }
             legacyAliases[SongIdentity.legacyUUID(folderName: folderNames[song.sourceID], relativePath: song.relativePath)] = song.id
@@ -329,12 +374,10 @@ class MusicLibrary {
         }
         var updated = playlists
         for index in updated.indices {
-            #if os(iOS)
             var seen = Set<String>()
-            updated[index].songIDs = updated[index].songIDs.map(mapped).filter { seen.insert($0).inserted }
-            #else
-            updated[index].songIDs = updated[index].songIDs.map(mapped)
-            #endif
+            updated[index].songIDs = updated[index].songIDs.map(mapped).filter {
+                (!pruneUnlinked || !isUnlinkedSongID($0)) && seen.insert($0).inserted
+            }
         }
         if updated != playlists { playlists = updated; savePlaylists() }
         for key in Array(amplitudeCache.keys) where mapped(key) != key {
@@ -453,10 +496,12 @@ class MusicLibrary {
     }
 
     func recordPlay(_ song: Song) {
-        var stats = playStats[song.id] ?? PlayStats()
+        let id = migratedSongID(song.id)
+        guard !isUnlinkedSongID(id) else { return }
+        var stats = playStats[id] ?? PlayStats()
         stats.playCount += 1
         stats.lastPlayed = Date()
-        playStats[song.id] = stats
+        playStats[id] = stats
         if let data = try? JSONEncoder().encode(playStats) { try? data.write(to: statsURL, options: .atomic) }
     }
 }
