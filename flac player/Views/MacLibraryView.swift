@@ -161,22 +161,19 @@ struct MacLibraryView: View {
     }
 
     private var sidebar: some View {
-        List(selection: Binding<String?>(get: { selected }, set: { choice in
-            guard let choice, choice != selected else { return }
-            DispatchQueue.main.async {
-                guard choice != selected else { return }
-                selectSection(choice)
-            }
-        })) {
+        List {
             Section("Library") {
                 ForEach(SectionID.allCases, id: \.self) { section in
-                    Label(section.label.title, systemImage: section.label.icon).tag(section.rawValue)
+                    sidebarDestination(section.rawValue) {
+                        Label(section.label.title, systemImage: section.label.icon)
+                    }
                 }
             }
             Section("Playlists") {
                 ForEach(library.playlists) { playlist in
-                    Label(playlist.name, systemImage: "music.note.list")
-                        .tag(playlistKey(playlist))
+                    sidebarDestination(playlistKey(playlist)) {
+                        Label(playlist.name, systemImage: "music.note.list")
+                    }
                         .dropDestination(for: String.self) { encoded, _ in
                             let songs = encoded.flatMap { MacLibraryDrag.songIDs(from: $0) }.compactMap { library.song(withID: $0) }
                             guard !songs.isEmpty else { return false }
@@ -196,18 +193,35 @@ struct MacLibraryView: View {
             Section("Sources") {
                 ForEach(library.folders) { folder in
                     let online = library.isReachable(folder)
-                    Label {
-                        VStack(alignment: .leading) {
-                            Text(folder.name).lineLimit(1)
-                            Text(online ? "Online" : "Offline").font(.caption).foregroundStyle(.secondary)
-                        }
-                    } icon: { Image(systemName: online ? "folder" : "folder.badge.questionmark") }
-                    .tag(sourceKey(folder))
+                    sidebarDestination(sourceKey(folder)) {
+                        Label {
+                            VStack(alignment: .leading) {
+                                Text(folder.name).lineLimit(1)
+                                Text(online ? "Online" : "Offline").font(.caption).foregroundStyle(.secondary)
+                            }
+                        } icon: { Image(systemName: online ? "folder" : "folder.badge.questionmark") }
+                    }
                 }
                 Button("Manage Folders", systemImage: "folder.badge.plus") { showingFolders = true }.buttonStyle(.plain)
             }
         }
         .listStyle(.sidebar)
+    }
+
+    private func sidebarDestination<Content: View>(_ section: String, @ViewBuilder label: () -> Content) -> some View {
+        Button {
+            DispatchQueue.main.async {
+                guard selected != section else { return }
+                selectSection(section)
+            }
+        } label: {
+            label()
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .listRowBackground(selected == section ? RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.1)) : nil)
+        .accessibilityAddTraits(selected == section ? .isSelected : [])
     }
 
     private var term: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
