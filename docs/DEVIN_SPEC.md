@@ -102,10 +102,10 @@ Principles: minimal and artwork-first, like VOX; every action has a visible cont
 - Title, artist and format left-aligned under the art.
 - Waveform scrubber with white bars (played) and translucent bars (unplayed), max-pooled as in PR #1, with elapsed and −remaining times.
 - "Next: <title>" line.
-- Mini player: floating rounded material capsule with artwork thumbnail, title/artist, play/pause, and a 2 pt progress line on top. `tabViewBottomAccessory` is fine only if it keeps this look.
+- Mini player: floating rounded material capsule with artwork thumbnail, title/artist, play/pause, and a 2 pt progress line on top. Use `tabViewBottomAccessory` on iOS.
 
 **4.2 iOS structure.**
-- TabView: Library, Playlists, Search.
+- TabView: Home, Library, Search.
 - Library: segmented Albums (grid, default) / Artists / Songs, with a sort menu.
 - Album detail: large artwork header, Play and Shuffle buttons, tracks grouped by disc.
 - Full player as a full-screen cover with interactive swipe-down dismiss (not a card sheet). Top to bottom: dismiss chevron; artwork; title / artist / album; format + SignalPath badge; scrubber; transport row (shuffle, previous, play/pause, next, repeat); volume slider + AirPlay; bottom row: lyrics, queue, EQ, ••• (add to playlist, sleep timer, ReplayGain, go to album, go to artist); up-next line.
@@ -117,9 +117,21 @@ Principles: minimal and artwork-first, like VOX; every action has a visible cont
 - Content: album grid, or a sortable Table (#, Title, Artist, Album, Time, Format, Plays) with multi-select. Album detail with large artwork.
 - Persistent bottom play bar: artwork thumbnail (click opens Now Playing), title/artist, transport, waveform scrubber with times, SignalPath badge, output device picker, EQ button showing the active headphone/preset, volume, queue toggle.
 - Now Playing view: blurred-artwork backdrop, large artwork, lyrics. Queue in a right-hand inspector.
-- Interactions: double-click or Return plays; Space play/pause; ⌘→ / ⌘← next/previous; ⌘F search; ⌥⌘E EQ; media keys; right-click context menus with the same actions as iOS; drag songs/albums onto sidebar playlists. A Controls menu in the menu bar lists these commands. Remember window size and sidebar selection.
+- Interactions: click selects; double-click or Return plays; Space plays/pauses only when no text field is focused; ⌘→ / ⌘← next/previous; ⌘F search; ⌥⌘E EQ; media keys; right-click context menus with the same actions as iOS; drag songs/albums onto sidebar playlists. A Controls menu in the menu bar lists these commands. Remember window size and sidebar selection.
 
 **4.4** Keep the accessibility labels from PR #1; support Dynamic Type on iOS.
+
+### Phase 3 decisions
+
+- Use Apple Music on macOS and iOS 26 as the visual reference.
+- Keep the Mac floating Liquid Glass play bar inside the detail pane, clear of the sidebar divider. Use a solid background when Reduce Transparency is enabled.
+- Use one track interaction model on Mac: click selects; double-click or Return plays.
+- Keep native `List(selection:)` for the Mac sidebar. Revert `2f70806`: plain buttons and a custom gray highlight lost system selection styling, arrow-key navigation, and VoiceOver list semantics. Keep the Songs table mounted as in `832d0a8`; the native retest at `e5fe075` recorded no sidebar stalls over 100 ms and no `NSTableView` reentrancy warnings without the custom sidebar.
+- Open Mac EQ in a utility window.
+- Handle Space for playback only when no text field is focused.
+- Use `tabViewBottomAccessory` for the iOS mini player and Home, Library, and Search for the tabs.
+- Keep iOS Now Playing fixed and non-scrolling. Show lyrics and Up Next in place.
+- Isolate playback time in `PlaybackClock`: no list, card, or Now Playing view may observe playback time.
 
 ## 5. Project and build
 
