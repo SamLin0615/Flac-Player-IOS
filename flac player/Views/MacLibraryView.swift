@@ -108,6 +108,11 @@ struct MacLibraryView: View {
                     }
                 }
             }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                MacPlayBar(showingPlayer: showingPlayer, togglePlayer: toggleNowPlaying,
+                           toggleQueue: { showingQueue.toggle() }, toggleEqualizer: toggleEqualizer)
+                    .padding([.horizontal, .bottom], 12)
+            }
         }
         .searchable(text: $query, isPresented: $searchPresented, prompt: "Songs, albums, artists")
         .inspector(isPresented: $showingQueue) {
@@ -129,14 +134,6 @@ struct MacLibraryView: View {
             actions.search = {}
             actions.queue = {}
             actions.currentSong = {}
-        }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            Color.clear.frame(height: 80).allowsHitTesting(false)
-        }
-        .overlay(alignment: .bottom) {
-            MacPlayBar(showingPlayer: showingPlayer, togglePlayer: toggleNowPlaying,
-                       toggleQueue: { showingQueue.toggle() }, toggleEqualizer: toggleEqualizer)
-                .padding([.horizontal, .bottom], 12)
         }
         .background(MacLibraryKeys(onSpace: {
             guard !editingPlaylist, !showingFolders, player.currentSong != nil else { return false }
@@ -831,28 +828,51 @@ private struct MacPlayBar: View {
     }
 
     private var controls: some View {
-        HStack(spacing: 10) {
-            nowPlaying.frame(minWidth: 124, maxWidth: .infinity, alignment: .leading)
-            VStack(spacing: 1) {
-                HStack(spacing: 6) {
-                    transportButton("Previous track", icon: "backward.end.fill", size: 17) { player.previous() }
-                    transportButton(player.isPlaying ? "Pause" : "Play", icon: player.isPlaying ? "pause.fill" : "play.fill", size: 24) {
-                        player.togglePlayPause()
-                    }
-                    transportButton("Next track", icon: "forward.end.fill", size: 17) { player.next() }
-                }
-                .disabled(player.currentSong == nil)
-                if let song = player.currentSong {
-                    PlaybackScrubber(song: song, compact: true)
-                }
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                artwork
+                transport
+                output
             }
-            .frame(minWidth: 160, maxWidth: 340)
-            MacOutputControls(toggleQueue: toggleQueue, toggleEqualizer: toggleEqualizer)
-                .frame(width: 260)
+            .frame(height: 68)
+
+            VStack(alignment: .trailing, spacing: 2) {
+                HStack(spacing: 10) {
+                    artwork
+                    transport
+                }
+                output
+            }
+            .padding(.vertical, 6)
         }
         .padding(.horizontal, 12)
-        .frame(height: 68)
         .foregroundStyle(.primary)
+    }
+
+    private var artwork: some View {
+        nowPlaying.frame(minWidth: 124, maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var transport: some View {
+        VStack(spacing: 1) {
+            HStack(spacing: 6) {
+                transportButton("Previous track", icon: "backward.end.fill", size: 17) { player.previous() }
+                transportButton(player.isPlaying ? "Pause" : "Play", icon: player.isPlaying ? "pause.fill" : "play.fill", size: 24) {
+                    player.togglePlayPause()
+                }
+                transportButton("Next track", icon: "forward.end.fill", size: 17) { player.next() }
+            }
+            .disabled(player.currentSong == nil)
+            if let song = player.currentSong {
+                PlaybackScrubber(song: song, compact: true)
+            }
+        }
+        .frame(minWidth: 160, maxWidth: 340)
+    }
+
+    private var output: some View {
+        MacOutputControls(toggleQueue: toggleQueue, toggleEqualizer: toggleEqualizer)
+            .frame(width: 260)
     }
 
     @ViewBuilder private var nowPlaying: some View {
