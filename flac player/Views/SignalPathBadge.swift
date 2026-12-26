@@ -4,6 +4,7 @@ struct SignalPathBadge: View {
     let path: SignalPath
     var minimumHeight: CGFloat? = nil
     var plain = false
+    var statusOnly = false
     @State private var showingDetails = false
 
     var body: some View {
@@ -20,9 +21,10 @@ struct SignalPathBadge: View {
 
     private var button: some View {
         Button { showingDetails.toggle() } label: {
-            Text(path.badge)
+            Text(statusOnly ? (path.bitPerfect ? "Bit-perfect" : "Altered") : path.badge)
                 .font(.caption.weight(.semibold))
                 .lineLimit(1)
+                .fixedSize(horizontal: statusOnly, vertical: false)
                 .frame(minHeight: minimumHeight)
         }
         .accessibilityHint("Show signal path")

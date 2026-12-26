@@ -27,7 +27,7 @@ struct MacOutputControls: View {
                 if let statusText {
                     Text(statusText).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 } else if let path = player.signalPath {
-                    SignalPathBadge(path: path, minimumHeight: 28, plain: true)
+                    SignalPathBadge(path: path, minimumHeight: 28, plain: true, statusOnly: true)
                 }
                 Spacer(minLength: 0)
                 volumeControls
