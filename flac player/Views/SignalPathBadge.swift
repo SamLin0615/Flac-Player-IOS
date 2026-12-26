@@ -39,6 +39,7 @@ struct SignalPathBadge: View {
                 if let rate = path.outputRate { Text("Output rate: \(SignalPath.rateLabel(rate)) kHz") }
                 Text("Exclusive: \(path.exclusive ? "Yes" : "No")")
                 Text(path.bitPerfect ? "No alterations detected" : "Altered: \(path.alterations.joined(separator: ", "))")
+                    .fixedSize(horizontal: false, vertical: statusOnly)
                 if let trim = path.headphoneTrimDB { Text("Headphone loudness trim: \(trim, specifier: "%+.1f") dB") }
                 if path.alterations.contains("Virtual or aggregate output") {
                     Text("Bit-perfect and exclusive playback require a physical output device.")
