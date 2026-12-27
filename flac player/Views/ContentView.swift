@@ -18,6 +18,7 @@ struct ContentView: View {
         TabView(selection: $tab) {
             Tab("Songs", systemImage: "music.note", value: .songs) {
                 NavigationStack { MusicSongsView() }
+                    .tint(.primary)
                     .safeAreaPadding(.bottom, clearance)
             }
             Tab("Library", systemImage: "music.note.list", value: .library) {
@@ -33,10 +34,12 @@ struct ContentView: View {
                             }
                         }
                 }
+                .tint(.primary)
                 .safeAreaPadding(.bottom, clearance)
             }
             Tab(value: .search, role: .search) {
                 NavigationStack { SearchView() }
+                    .tint(.primary)
                     .safeAreaPadding(.bottom, clearance)
             }
         }
@@ -81,6 +84,7 @@ private struct MusicSongsView: View {
                 }
             }
             .buttonStyle(.plain)
+            .foregroundStyle(.primary)
             .font(.subheadline)
             .disabled(songs.isEmpty)
             .listRowSeparator(.hidden, edges: .top)
@@ -116,6 +120,7 @@ private struct MusicSongsView: View {
         }
         .listStyle(.plain)
         .listSectionIndexVisibility(.visible)
+        .tint(.secondary)
         .navigationTitle("Songs")
     }
 }

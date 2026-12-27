@@ -91,6 +91,8 @@ struct flac_playerApp: App {
         MacLibraryView(toggleEqualizer: toggleEqualizer)
         #else
         ContentView()
+            .accentColor(.orange)
+            .tint(.orange)
         #endif
     }
 

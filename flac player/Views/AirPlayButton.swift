@@ -8,7 +8,7 @@ struct AirPlayButton: UIViewRepresentable {
         print("Now Playing mounting AVRoutePickerView")
         #endif
         let view = AVRoutePickerView()
-        view.activeTintColor = .systemBlue
+        view.activeTintColor = .systemOrange
         view.tintColor = .gray
         view.prioritizesVideoDevices = false
         return view

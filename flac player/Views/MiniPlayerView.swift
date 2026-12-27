@@ -39,6 +39,9 @@ struct MiniPlayerView: View {
                         Image(systemName: "forward.end.fill").font(.title3).frame(width: 44, height: 44)
                     }.accessibilityLabel("Next track")
                 }.padding(.horizontal, inline ? 4 : 12)
+                #if os(iOS)
+                .tint(.primary)
+                #endif
                 #if os(macOS)
                 MiniPlayerProgress(duration: song.duration)
                 #endif

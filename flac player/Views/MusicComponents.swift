@@ -162,7 +162,12 @@ private struct SongActions: ViewModifier {
             }
             .swipeActions(edge: .leading) {
                 if allowsQueueSwipes {
-                    Button { player.playNext([song]) } label: { Label("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") }.tint(.indigo)
+                    Button { player.playNext([song]) } label: { Label("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") }
+                        #if os(iOS)
+                        .tint(.gray)
+                        #else
+                        .tint(.indigo)
+                        #endif
                 }
             }
             .swipeActions(edge: .trailing) {

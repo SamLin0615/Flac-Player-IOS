@@ -187,6 +187,7 @@ struct QueueView: View {
             Button("Clear", role: .destructive) { player.clearUpNext() }
             Button("Cancel", role: .cancel) {}
         }
+        .tint(.primary)
     }
 
     private func trackRow(_ song: Song) -> some View {

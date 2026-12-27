@@ -71,7 +71,12 @@ private struct PlaylistLibraryRow: View {
         }
         .swipeActions {
             Button("Delete", systemImage: "trash", role: .destructive) { library.deletePlaylist(playlist) }
-            Button("Rename", systemImage: "pencil", action: rename).tint(.blue)
+            Button("Rename", systemImage: "pencil", action: rename)
+                #if os(iOS)
+                .tint(.gray)
+                #else
+                .tint(.blue)
+                #endif
         }
         .sheet(isPresented: $addingToPlaylist) { AddToPlaylistView(songs: songs) }
     }
