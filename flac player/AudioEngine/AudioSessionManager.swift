@@ -10,6 +10,7 @@ final class AudioSessionManager {
     private var revision = 0
     private(set) var actualSampleRate: Double?
     private var requestedRate: Double?
+    var diagnosticPosition: () -> Double = { 0 }
 
     func configure(for sampleRate: Double, activate: Bool) async throws {
         try Task.checkCancellation()
@@ -19,15 +20,18 @@ final class AudioSessionManager {
             return
         }
         requestedRate = nil
+        let position = diagnosticPosition()
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             work.async {
                 do {
                     let session = AVAudioSession.sharedInstance()
                     if session.category != .playback || session.mode != .default || !session.categoryOptions.isEmpty {
+                        defer { Self.logSession("setCategory(.playback)", session: session, position: position) }
                         do { try session.setCategory(.playback, mode: .default, options: []) }
                         catch { throw PlaybackFailure("Could not configure the audio session.", underlying: error) }
                     }
                     if session.preferredSampleRate != sampleRate {
+                        defer { Self.logSession("setPreferredSampleRate(\(sampleRate))", session: session, position: position) }
                         do { try session.setPreferredSampleRate(sampleRate) }
                         catch { Self.logFailure("Could not request the file sample rate", error: error) }
                     }
@@ -67,9 +71,11 @@ final class AudioSessionManager {
 
     private func activateSession() async throws -> Double {
         try Task.checkCancellation()
+        let position = diagnosticPosition()
         return try await withCheckedThrowingContinuation { continuation in
             work.async {
                 let session = AVAudioSession.sharedInstance()
+                defer { Self.logSession("setActive(true)", session: session, position: position) }
                 do {
                     try session.setActive(true)
                     continuation.resume(returning: session.sampleRate)
@@ -118,13 +124,25 @@ final class AudioSessionManager {
         revision += 1
         actualSampleRate = nil
         requestedRate = nil
+        let position = diagnosticPosition()
         work.async {
-            do { try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation) }
+            let session = AVAudioSession.sharedInstance()
+            defer { Self.logSession("setActive(false)", session: session, position: position) }
+            do { try session.setActive(false, options: .notifyOthersOnDeactivation) }
             catch {
                 let failure = PlaybackFailure("Could not deactivate the audio session.", underlying: error)
                 Self.logFailure(failure.reason, error: failure.cause)
             }
         }
+    }
+
+    func logNotification(_ name: String, detail: String = "") {
+        Self.logSession("AVAudioSession \(name)", session: .sharedInstance(), position: diagnosticPosition(), detail: detail)
+    }
+
+    private nonisolated static func logSession(_ operation: String, session: AVAudioSession, position: Double, detail: String = "") {
+        AudioLog.event(operation, position: position,
+                       detail: "sampleRate=\(session.sampleRate) ioBufferDuration=\(session.ioBufferDuration) \(detail)")
     }
 
     func pause() {

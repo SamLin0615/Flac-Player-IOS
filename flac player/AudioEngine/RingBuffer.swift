@@ -1,5 +1,60 @@
 import Dispatch
 import Synchronization
+import os
+import Darwin
+
+enum AudioLog {
+    static let logger = OSLog(subsystem: "sam.flac-player", category: "audio")
+
+    static func event(_ name: String, position: Double, detail: String = "") {
+        os_log("%{public}@ position=%.6f s %{public}@", log: logger, type: .default, name, position, detail)
+    }
+}
+
+final class RenderAudioEvents: @unchecked Sendable {
+    enum Kind: Int { case eqSwap, eqReset, declickCompleted, fadeCompleted, outputStep }
+    private struct Event {
+        var kind = Kind.eqSwap
+        var hostTime: UInt64 = 0
+        var position: Double = 0
+        var value: Int64 = 0
+        var step: Float = 0
+        var average: Float = 0
+    }
+    private static let capacity = 64
+    private let storage = UnsafeMutablePointer<Event>.allocate(capacity: capacity)
+    private let write = Atomic<Int>(0)
+    private let read = Atomic<Int>(0)
+    private let lost = Atomic<Int>(0)
+
+    init() { storage.initialize(repeating: Event(), count: Self.capacity) }
+    deinit { storage.deinitialize(count: Self.capacity); storage.deallocate() }
+
+    func record(_ kind: Kind, position: Double, value: Int64 = 0, step: Float = 0, average: Float = 0) {
+        let index = write.load(ordering: .relaxed)
+        guard index &- read.load(ordering: .acquiring) < Self.capacity else {
+            _ = lost.wrappingAdd(1, ordering: .relaxed)
+            return
+        }
+        storage[index & (Self.capacity - 1)] = Event(kind: kind, hostTime: mach_absolute_time(),
+                                                    position: position, value: value, step: step, average: average)
+        write.store(index &+ 1, ordering: .releasing)
+    }
+
+    func drain(position: Double) {
+        var index = read.load(ordering: .relaxed)
+        let end = write.load(ordering: .acquiring)
+        while index != end {
+            let event = storage[index & (Self.capacity - 1)]
+            index &+= 1
+            AudioLog.event("render \(event.kind)", position: event.position,
+                           detail: "hostTime=\(event.hostTime) value=\(event.value) maxStep=\(event.step) avgStep=\(event.average)")
+        }
+        read.store(index, ordering: .releasing)
+        let dropped = lost.exchange(0, ordering: .relaxed)
+        if dropped > 0 { AudioLog.event("render diagnostic overflow", position: position, detail: "count=\(dropped)") }
+    }
+}
 
 final class RingBuffer: @unchecked Sendable {
     let channels: Int
@@ -108,6 +163,7 @@ final class DeclickRamp: @unchecked Sendable {
     private var step: Float = 0
     private var target: Float = 1
     private var remaining = 0
+    var renderCompletion: Int64 = 0
 
     func request(up: Bool, frames: Int) {
         command.publish(Int64(up ? frames : -frames))
@@ -144,6 +200,7 @@ final class DeclickRamp: @unchecked Sendable {
                 gain = remaining == 0 ? target : gain + step
                 for channel in 0..<channels { output[channel][frame] *= gain }
             }
+            if remaining == 0 { renderCompletion = applied }
         }
         if remaining == 0 && gain == 0 {
             for channel in 0..<channels { (output[channel] + moving).update(repeating: 0, count: frames - moving) }
@@ -191,6 +248,7 @@ final class PCMTransport: @unchecked Sendable {
     var fadeFinished: Bool { fade.load()?.generation == finishedFadeGeneration.load(ordering: .acquiring) }
     var fading: Bool { (fade.load()?.frames ?? 0) > 0 }
     var renderGeneration: Int64 { appliedSeek }
+    var renderFadeCompletion: Int64 { finishedFadeGeneration.load(ordering: .relaxed) }
     func hasAppliedSeek(_ generation: Int64) -> Bool {
         elapsedGeneration.load(ordering: .acquiring) == generation
     }

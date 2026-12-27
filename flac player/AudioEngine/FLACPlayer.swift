@@ -57,6 +57,27 @@ private final class PlaybackContext: @unchecked Sendable {
     let outputRunning = Atomic<Bool>(false)
     let outputQuantum = Atomic<UInt32>(0)
     let declick = DeclickRamp()
+    private let renderEvents = RenderAudioEvents()
+    private var loggedDeclick: Int64 = 0
+    private var loggedFade: Int64 = 0
+    private var previousOutput: SIMD2<Float> = .zero
+    private var averageStep: SIMD2<Float> = .zero
+    private var observedSamples = 0
+
+    var position: Double { Double(transport.position) / sampleRate }
+
+    func requestDeclick(up: Bool, frames: Int) {
+        AudioLog.event("declick request", position: position, detail: "up=\(up) frames=\(frames)")
+        if up { declick.request(up: true, frames: frames) }
+        else { declick.requestDown(frames: frames) }
+    }
+
+    func requestFade(frames: Int64) {
+        AudioLog.event("fade request", position: position, detail: "frames=\(frames)")
+        transport.fade.publish(frames)
+    }
+
+    func drainRenderEvents() { renderEvents.drain(position: position) }
     #if os(macOS)
     let routeSilent = Atomic<Bool>(false)
 
@@ -81,7 +102,52 @@ private final class PlaybackContext: @unchecked Sendable {
             (destinations + channel).initialize(to: pointer.assumingMemoryBound(to: Float.self))
         }
         declick.process(destinations, channels: channels, frames: frames, ready: transport.isReadyToRender)
+        let position = position
+        if declick.renderCompletion != loggedDeclick {
+            loggedDeclick = declick.renderCompletion
+            renderEvents.record(.declickCompleted, position: position, value: loggedDeclick)
+        }
+        let fade = transport.renderFadeCompletion
+        if fade != loggedFade {
+            loggedFade = fade
+            renderEvents.record(.fadeCompleted, position: position, value: fade)
+        }
+        #if os(iOS)
+        inspectOutput(frames: frames, position: position)
+        #endif
     }
+
+    #if os(iOS)
+    private func inspectOutput(frames: Int, position: Double) {
+        let rate = renderRate ?? sampleRate
+        var count: Int64 = 0
+        var peak: Float = 0
+        var baseline: Float = 0
+        var peakFrame = 0
+        for channel in 0..<min(channels, 2) {
+            let samples = destinations[channel]
+            var previous = previousOutput[channel]
+            var average = averageStep[channel]
+            for frame in 0..<frames {
+                let sample = samples[frame]
+                let step = abs(sample - previous)
+                if step > 0.5 || (observedSamples + frame >= 64 && step > max(0.05, 12 * average)) {
+                    count += 1
+                    if step > peak { peak = step; baseline = average; peakFrame = frame }
+                }
+                average += (step - average) * (1.0 / 128)
+                previous = sample
+            }
+            previousOutput[channel] = previous
+            averageStep[channel] = average
+        }
+        observedSamples = min(64, observedSamples + frames)
+        if count > 0 {
+            renderEvents.record(.outputStep, position: max(0, position - Double(frames - peakFrame) / rate),
+                                value: count, step: peak, average: baseline)
+        }
+    }
+    #endif
     private var eqGeneration: Int64 = 0
     #if DEBUG
     var lastLoggedDropouts: Int64 = -1
@@ -128,7 +194,8 @@ private final class PlaybackContext: @unchecked Sendable {
         let count = transport.pull(destinations, frames: frames)
         if count > 0 {
             let generation = transport.renderGeneration
-            eq.beginRender(resetHistory: generation != eqGeneration)
+            eq.beginRender(resetHistory: generation != eqGeneration, position: max(0, position - Double(count) / sampleRate),
+                           events: renderEvents)
             eqGeneration = generation
             for channel in 0..<channels { eq.process(channel: channel, buffer: destinations[channel], frames: count) }
         }
@@ -243,6 +310,7 @@ final class FLACPlayer {
     #endif
     private var context: PlaybackContext?
     private var contextQueueID: UUID?
+    private var diagnosticPosition: Double { context?.position ?? currentTime }
     private var hasSelectedContext: Bool {
         guard let currentIndex, queueTokens.indices.contains(currentIndex) else { return false }
         return contextQueueID == queueTokens[currentIndex]
@@ -315,6 +383,7 @@ final class FLACPlayer {
         replayGainMode = ReplayGainMode(rawValue: UserDefaults.standard.string(forKey: "ReplayGainMode") ?? "") ?? .off
         replayGainPreampDB = UserDefaults.standard.double(forKey: "ReplayGainPreampDB")
         currentEQPresetID = eqEngine.selectedPresetID
+        eqEngine.diagnosticPosition = { [weak self] in self?.diagnosticPosition ?? 0 }
         observe(.remotePlay) { $0.resume() }
         observe(.remotePause) { $0.pause() }
         observe(.remoteTogglePlayPause) { $0.togglePlayPause() }
@@ -332,7 +401,11 @@ final class FLACPlayer {
             player.shuffleEnabled = type != .off
         }
         #if os(iOS)
+        AudioSessionManager.shared.diagnosticPosition = { [weak self] in self?.diagnosticPosition ?? 0 }
         observeNotification(AVAudioSession.interruptionNotification) { player, notification in
+            let info = notification.userInfo
+            AudioSessionManager.shared.logNotification("interruption",
+                detail: "type=\(info?[AVAudioSessionInterruptionTypeKey] as? UInt ?? UInt.max) options=\(info?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0)")
             guard let raw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
                   let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
             if type == .began {
@@ -348,9 +421,9 @@ final class FLACPlayer {
             let raw = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
             let previous = notification.userInfo?[AVAudioSessionRouteChangePreviousRouteKey] as? AVAudioSessionRouteDescription
             let changed = AudioSessionManager.shared.outputRouteChanged(from: previous)
-            #if DEBUG
-            print("iOS audio route notification: reason \(raw.map(String.init) ?? "unknown"), output changed: \(changed)")
-            #endif
+            let reason = raw.flatMap(AVAudioSession.RouteChangeReason.init(rawValue:)).map { String(describing: $0) } ?? "unknown"
+            AudioSessionManager.shared.logNotification("routeChange",
+                detail: "reason=\(reason) raw=\(raw.map(String.init) ?? "unknown") outputChanged=\(changed)")
             if changed, let raw,
                AVAudioSession.RouteChangeReason(rawValue: raw) == .oldDeviceUnavailable {
                 player.interruptionWasPlaying = false
@@ -359,11 +432,15 @@ final class FLACPlayer {
             player.refreshHeadphoneEQSelection()
         }
         observe(AVAudioSession.mediaServicesWereResetNotification) { player in
+            AudioSessionManager.shared.logNotification("mediaServicesWereReset")
             AudioSessionManager.shared.mediaServicesReset()
             guard let index = player.currentIndex else { return }
             let position = player.currentTime
             player.prepare(index: index, position: position, autoplay: player.wantsPlayback, continuingPlay: true,
                            forceOutputRebuild: true)
+        }
+        observe(AVAudioSession.mediaServicesWereLostNotification) { _ in
+            AudioSessionManager.shared.logNotification("mediaServicesWereLost")
         }
         observe(UIApplication.willResignActiveNotification) { $0.persistSession() }
         observe(UIApplication.didEnterBackgroundNotification) { $0.setBackgrounded(true) }
@@ -681,9 +758,13 @@ final class FLACPlayer {
             headphoneEQ?.selection(uid: $0.uid, name: $0.name, choice: headphoneEQChoices[$0.uid],
                                    autoPreamp: autoPreamp, groups: headphoneEQGroups)
         }
-        if selection != headphoneEQSelection {
+        let changed = selection != headphoneEQSelection
+        let published = HeadphoneEQ.renderSettingsChanged(from: headphoneEQSelection, to: selection)
+        AudioLog.event("refreshHeadphoneEQSelection", position: diagnosticPosition,
+                       detail: "selectionChanged=\(changed) published=\(published) preset=\(selection?.presetID.uuidString ?? "none")")
+        if changed {
             headphoneEQSelection = selection
-            eqEngine.setImportedEQ(bands: selection?.bands, preampDB: selection?.preampDB ?? 0)
+            if published { eqEngine.setImportedEQ(bands: selection?.bands, preampDB: selection?.preampDB ?? 0) }
             eqRevision &+= 1
         }
         publishSignalPath()
@@ -745,7 +826,7 @@ final class FLACPlayer {
                         await self.declickDown(context)
                         if Task.isCancelled, self.operationToken == operation, self.wantsPlayback,
                            self.context === context {
-                            context.declick.request(up: true, frames: self.declickFrames(context))
+                            context.requestDeclick(up: true, frames: self.declickFrames(context))
                         }
                     }
                     guard !Task.isCancelled, self.isPlaying else { return }
@@ -915,7 +996,7 @@ final class FLACPlayer {
             return
         }
         rampDownContext = context
-        context.declick.requestDown(frames: declickFrames(context))
+        context.requestDeclick(up: false, frames: declickFrames(context))
         let task = Task.detached(priority: .userInitiated) {
             let deadline = DispatchTime.now() + .milliseconds(35)
             while !context.declick.isSilent && context.declick.downwardCompletion.wait(timeout: deadline) == .success {}
@@ -940,7 +1021,7 @@ final class FLACPlayer {
     private func startOutput(_ unit: AudioComponentInstance, declick: Bool = true, startAttempt: Int = 0,
                              alreadyRunning: Bool = false) throws {
         if let context, context.transport.ended { completeSeek(0, context: context) }
-        if declick, let context { context.declick.request(up: true, frames: declickFrames(context)) }
+        if declick, let context { context.requestDeclick(up: true, frames: declickFrames(context)) }
         renderBinding.set(context)
         let status: OSStatus
         if alreadyRunning {
@@ -1038,7 +1119,7 @@ final class FLACPlayer {
     private func completeSeek(_ position: TimeInterval, context: PlaybackContext) {
         currentTime = position
         context.transport.seek.publish(Int64(position * context.sampleRate))
-        if isPlaying { context.declick.request(up: true, frames: declickFrames(context)) }
+        if isPlaying { context.requestDeclick(up: true, frames: declickFrames(context)) }
         context.wake.signal()
         scheduleEndOfTrackFade()
         NowPlayingManager.shared.update(elapsed: position, isPlaying: isPlaying)
@@ -1722,11 +1803,13 @@ final class FLACPlayer {
 
     private func servicePlayback() {
         guard let context else { return }
+        context.drainRenderEvents()
         recordPlayIfNeeded(context)
         if Date().timeIntervalSince(lastPersist) >= 10 { persistSession() }
     }
 
     private func logRenderDiagnostics(_ context: PlaybackContext) {
+        context.drainRenderEvents()
         #if DEBUG
         let dropouts = context.transport.dropouts.load(ordering: .relaxed)
         if dropouts != context.lastLoggedDropouts {
@@ -1916,7 +1999,7 @@ final class FLACPlayer {
     }
     private func beginFade() {
         guard isPlaying, let context = context else { cancelSleepTimer(); return }
-        context.transport.fade.publish(Int64(context.sampleRate * 5))
+        context.requestFade(frames: Int64(context.sampleRate * 5))
         scheduleSleepFadeCheck(context, delay: 5)
         publishSignalPath()
     }
@@ -1949,7 +2032,7 @@ final class FLACPlayer {
     private func resetFade() {
         cancelSleepFadeWork()
         guard let context = context else { return }
-        context.transport.fade.publish(0)
+        context.requestFade(frames: 0)
         publishSignalPath()
     }
 

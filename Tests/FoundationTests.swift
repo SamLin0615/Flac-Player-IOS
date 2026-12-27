@@ -158,9 +158,60 @@ final class FoundationTests: XCTestCase {
         XCTAssertEqual(engine.effectivePreampDB, -6)
         engine.setImportedEQ(bands: nil)
         engine.beginRender(resetHistory: false)
+        var transition = [Float](repeating: 0, count: Int(engine.sampleRate * 0.015))
+        transition.withUnsafeMutableBufferPointer { engine.process(channel: 0, buffer: $0.baseAddress!, frames: $0.count) }
+        engine.beginRender(resetHistory: false)
         var unity: Float = 1
         engine.process(channel: 0, buffer: &unity, frames: 1)
         XCTAssertEqual(unity, 1)
+    }
+
+    func testEQCrossfadesPresetBypassAndSampleRateAcrossRenderQuanta() throws {
+        let suite = "EQCrossfade.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let eq = EQEngine(defaults: defaults)
+        func render(_ count: Int, reset: Bool = false) -> [Float] {
+            eq.beginRender(resetHistory: reset)
+            var samples = [Float](repeating: 0.5, count: count)
+            samples.withUnsafeMutableBufferPointer { eq.process(channel: 0, buffer: $0.baseAddress!, frames: count) }
+            return samples
+        }
+        XCTAssertEqual(render(1, reset: true), [0.5])
+        eq.setImportedEQ(bands: [], preampDB: -12)
+        let attenuated = Float(0.5 * pow(10.0, -12.0 / 20))
+        let down = render(128) + render(700)
+        XCTAssertEqual(down.first!, 0.5)
+        XCTAssertEqual(down.last!, attenuated, accuracy: 1e-6)
+        XCTAssertLessThan(zip(down, down.dropFirst()).map { abs($0 - $1) }.max()!, 0.001)
+
+        eq.setBypass(true)
+        let up = render(128) + render(700)
+        XCTAssertEqual(up.first!, attenuated, accuracy: 1e-6)
+        XCTAssertEqual(up.last!, 0.5)
+        XCTAssertLessThan(zip(up, up.dropFirst()).map { abs($0 - $1) }.max()!, 0.001)
+
+        eq.setSampleRate(48_000)
+        eq.setBypass(false)
+        eq.reset()
+        let changedRate = render(720, reset: true) + render(1)
+        XCTAssertEqual(changedRate.first!, 0.5)
+        XCTAssertGreaterThan(changedRate[719], attenuated)
+        XCTAssertEqual(changedRate[720], attenuated, accuracy: 1e-6)
+    }
+
+    func testHeadphoneEQRefreshSkipsPublishForUnchangedRenderSettings() {
+        let id = UUID()
+        func selection(_ label: String, trim: Double) -> HeadphoneEQ.Selection {
+            .init(headphoneName: label, modelID: nil, presetName: "Flat", presetID: id,
+                  bands: [], basePreampDB: 0, trimDB: trim)
+        }
+        let preset = selection("Headphones", trim: 0)
+        XCTAssertFalse(HeadphoneEQ.renderSettingsChanged(from: nil, to: nil))
+        XCTAssertFalse(HeadphoneEQ.renderSettingsChanged(from: preset, to: preset))
+        XCTAssertFalse(HeadphoneEQ.renderSettingsChanged(from: preset, to: selection("Renamed output", trim: 0)))
+        XCTAssertTrue(HeadphoneEQ.renderSettingsChanged(from: preset, to: selection("Headphones", trim: -3)))
+        XCTAssertTrue(HeadphoneEQ.renderSettingsChanged(from: preset, to: nil))
     }
 
     func testPlaybackFailurePreservesTheSystemErrorAndSuppliesAUserMessage() {

@@ -133,6 +133,10 @@ struct HeadphoneEQ: Sendable {
         var presets: [CatalogPreset] = []
     }
 
+    static func renderSettingsChanged(from old: Selection?, to new: Selection?) -> Bool {
+        old?.bands != new?.bands || (old?.preampDB ?? 0) != (new?.preampDB ?? 0)
+    }
+
     struct Selection: Equatable {
         let headphoneName: String?
         let modelID: UUID?
