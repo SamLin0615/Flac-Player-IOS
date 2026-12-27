@@ -155,8 +155,7 @@ private final class PlaybackContext: @unchecked Sendable {
 
     func requestDeclick(up: Bool, frames: Int) {
         AudioLog.event("declick request", position: position, detail: "up=\(up) frames=\(frames)")
-        if up { declick.request(up: true, frames: frames) }
-        else { declick.requestDown(frames: frames) }
+        declick.request(up: up, frames: frames)
     }
 
     func requestFade(frames: Int64) {
