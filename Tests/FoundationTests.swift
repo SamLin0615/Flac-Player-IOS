@@ -5,6 +5,43 @@ import Synchronization
 import XCTest
 
 final class FoundationTests: XCTestCase {
+    func testSongsSectionsFollowAlbumArtistYearTitleDiscAndTrack() throws {
+        let base = try makeArtworkTestFolder()
+        defer { try? FileManager.default.removeItem(at: base) }
+        func track(_ title: String, artist: String, sort: String? = nil, album: String = "Record",
+                   year: Int = 2000, disc: Int = 1, number: Int = 1) throws {
+            let url = base.appendingPathComponent(title + ".flac")
+            var tags = ["TITLE=\(title)", "ARTIST=Guest", "ALBUMARTIST=\(artist)", "ALBUM=\(album)",
+                        "DATE=\(year)", "DISCNUMBER=\(disc)", "TRACKNUMBER=\(number)"]
+            if let sort { tags.append(sort) }
+            try flacMetadata(values: tags).write(to: url)
+        }
+        try track("disc 2", artist: "Alpha", album: "Z", disc: 2)
+        try track("track 2", artist: "Alpha", album: "Z", number: 2)
+        try track("track 1", artist: "Alpha", album: "Z")
+        try track("same year", artist: "Alpha", album: "A")
+        try track("newer", artist: "Alpha", album: "A2", year: 2001)
+        try track("Japanese with Latin tag", artist: "日本", sort: "ALBUMARTISTSORT=Azure", year: 1990)
+        try track("Chinese with TSO2", artist: "中文", sort: "TSO2=Zulu")
+        try track("B artist", artist: "beta")
+        try track("Japanese", artist: "日本語")
+        try track("Digit", artist: "9Lana")
+        try track("Symbol", artist: "! Artist")
+        let files = try FileManager.default.contentsOfDirectory(at: base, includingPropertiesForKeys: nil)
+        let songs = try files.map {
+            try XCTUnwrap(Song(url: $0, sourceID: "test", relativePath: $0.lastPathComponent, fileSize: nil, modified: nil))
+        }
+        let library = MusicLibrary(support: base)
+        library.songs = songs
+        let sections = MusicLibrary.songsSections(albums: library.albums)
+        XCTAssertEqual(sections.map(\.id), ["A", "B", "Z", "#"])
+        XCTAssertEqual(sections[0].songs.map(\.title), ["same year", "track 1", "track 2", "disc 2", "newer", "Japanese with Latin tag"])
+        XCTAssertEqual(sections[1].songs.map(\.title), ["B artist"])
+        XCTAssertEqual(sections[2].songs.map(\.title), ["Chinese with TSO2"])
+        XCTAssertEqual(Set(sections[3].songs.map(\.title)), ["Japanese", "Digit", "Symbol"])
+        XCTAssertTrue(MusicLibrary.songsSections(albums: []).isEmpty)
+    }
+
     func testSkipGateWaitsForLastInputAndRejectsStalePreparations() {
         var gate = PlaybackPrepareGate()
         gate.replace(now: .seconds(1), debounce: true)
@@ -1137,17 +1174,19 @@ final class FoundationTests: XCTestCase {
         XCTAssertEqual(ramp.downwardCompletion.wait(timeout: .now()), .timedOut)
     }
 
-    private func flacMetadata() -> Data {
+    private func flacMetadata(values: [String] = ["albumartistsort=サンプル", "compilation=1"]) -> Data {
         let packed = (UInt64(48_000) << 44) | (UInt64(1) << 41) | (UInt64(23) << 36) | UInt64(96_000)
         let stream = [UInt8](repeating: 0, count: 10) +
             (0..<8).reversed().map { UInt8(truncatingIfNeeded: packed >> ($0 * 8)) } +
             [UInt8](repeating: 0, count: 16)
-        let values = ["albumartistsort=サンプル", "compilation=1"]
         var comments: [UInt8] = [0, 0, 0, 0, UInt8(values.count), 0, 0, 0]
         for value in values {
             comments += [UInt8(value.utf8.count), 0, 0, 0] + Array(value.utf8)
         }
-        return Data(Array("fLaC".utf8) + [0, 0, 0, 34] + stream + [0x84, 0, 0, UInt8(comments.count)] + comments)
+        let size = comments.count
+        let header: [UInt8] = [0x84, UInt8(truncatingIfNeeded: size >> 16), UInt8(truncatingIfNeeded: size >> 8),
+                               UInt8(truncatingIfNeeded: size)]
+        return Data(Array("fLaC".utf8) + [0, 0, 0, 34] + stream + header + comments)
     }
 }
 

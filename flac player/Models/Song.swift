@@ -178,7 +178,7 @@ struct Song: Identifiable, Hashable, Codable {
         self.albumArtist = albumArtist
         self.titleSort = text("TITLESORT", "TITLE SORT") ?? title
         self.artistSort = text("ARTISTSORT", "ARTIST SORT") ?? artist
-        self.albumArtistSort = text("ALBUMARTISTSORT", "ALBUM ARTIST SORT") ?? albumArtist
+        self.albumArtistSort = text("ALBUMARTISTSORT", "ALBUM ARTIST SORT", "TSO2") ?? albumArtist
         self.albumSort = text("ALBUMSORT", "ALBUM SORT") ?? album
         self.isCompilation = ["1", "true", "yes"].contains(text("COMPILATION", "TCMP")?.lowercased() ?? "")
         self.genre = text("GENRE") ?? ""

@@ -237,6 +237,40 @@ class MusicLibrary {
         return comparison == .orderedSame ? tie.0 < tie.1 : comparison == .orderedAscending
     }
 
+    struct SongsSection: Identifiable {
+        let id: String
+        let songs: [Song]
+    }
+
+    static func songsSections(albums: [Album]) -> [SongsSection] {
+        let artists = Dictionary(grouping: albums, by: \.artist)
+        let ordered = artists.map { artist, albums in
+            let tags = albums.lazy.flatMap(\.songs).map {
+                $0.albumArtistSort.trimmingCharacters(in: .whitespacesAndNewlines)
+            }.filter { !$0.isEmpty && $0 != artist }
+            return (artist: artist, key: tags.min(by: { localizedLess($0, $1, tie: ($0, $1)) }) ?? artist, albums: albums)
+        }.sorted { localizedLess($0.key, $1.key, tie: ($0.artist, $1.artist)) }
+        var sections: [String: [Song]] = [:]
+        for artist in ordered {
+            let letter = artist.key.trimmingCharacters(in: .whitespacesAndNewlines).unicodeScalars.first
+            let label = letter.map { scalar -> String in
+                switch scalar.value {
+                case 65...90, 97...122: String(scalar).uppercased()
+                default: "#"
+                }
+            } ?? "#"
+            for album in artist.albums.sorted(by: { left, right in
+                let a = left.year ?? Int.max, b = right.year ?? Int.max
+                if a != b { return a < b }
+                return localizedLess(left.title, right.title, tie: (left.songs.first?.id ?? "", right.songs.first?.id ?? ""))
+            }) {
+                sections[label, default: []].append(contentsOf: album.songs)
+            }
+        }
+        return sections.keys.sorted { $1 == "#" ? $0 != "#" : ($0 != "#" && $0 < $1) }
+            .map { SongsSection(id: $0, songs: sections[$0, default: []]) }
+    }
+
     private static func deduplicateFiles(_ songs: [Song], roots: [String: URL], detached: [Song] = [])
         -> (songs: [Song], aliases: [String: String]) {
         let paths = roots.mapValues { LinkedFolderPath($0) }

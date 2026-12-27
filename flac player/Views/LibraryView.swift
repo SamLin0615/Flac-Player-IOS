@@ -6,37 +6,12 @@ struct LibraryView: View {
     @Environment(MusicLibrary.self) private var library
     @Environment(FLACPlayer.self) private var player
     @Environment(\.dynamicTypeSize) private var typeSize
-    @AppStorage("LibrarySongSort") private var sortOrder = "Title"
     @AppStorage("LibraryAlbumSort") private var albumOrder = "Title"
     @State private var importing = false
     @State private var showingFolders = false
     @State private var importError: String?
     @State private var showingImportError = false
 
-
-    private var sortedSongs: [Song] {
-        library.songs.sorted { left, right in
-            switch sortOrder {
-            case "Artist":
-                if left.artistSort.localizedStandardCompare(right.artistSort) != .orderedSame {
-                    return MusicLibrary.localizedLess(left.artistSort, right.artistSort)
-                }
-                return MusicLibrary.localizedLess(left.titleSort, right.titleSort, tie: (left.id, right.id))
-            case "Album":
-                if left.albumSort.localizedStandardCompare(right.albumSort) != .orderedSame {
-                    return MusicLibrary.localizedLess(left.albumSort, right.albumSort)
-                }
-                if left.albumArtistSort.localizedStandardCompare(right.albumArtistSort) != .orderedSame {
-                    return MusicLibrary.localizedLess(left.albumArtistSort, right.albumArtistSort)
-                }
-                let a = (left.discNumber ?? 0, left.trackNumber ?? 0)
-                let b = (right.discNumber ?? 0, right.trackNumber ?? 0)
-                return a == b ? MusicLibrary.localizedLess(left.titleSort, right.titleSort, tie: (left.id, right.id)) : a < b
-            case "Date Added": return left.dateAdded == right.dateAdded ? left.id < right.id : left.dateAdded > right.dateAdded
-            default: return MusicLibrary.localizedLess(left.titleSort, right.titleSort, tie: (left.id, right.id))
-            }
-        }
-    }
 
     private var sortedAlbums: [Album] {
         let albums = library.albums
@@ -57,10 +32,13 @@ struct LibraryView: View {
                 NavigationLink { PlaylistsListView() } label: { category("Playlists", icon: "music.note.list") }
                 NavigationLink { artistsPage } label: { category("Artists", icon: "music.mic") }
                 NavigationLink { albumsPage } label: { category("Albums", icon: "square.stack") }
-                NavigationLink {
-                    songsList.navigationTitle("Songs").toolbar { sortMenu(["Title", "Artist", "Album", "Date Added"], selection: $sortOrder) }
-                } label: { category("Songs", icon: "music.note") }
                 NavigationLink { MusicFoldersView() } label: { category("Folders", icon: "folder") }
+                NavigationLink {
+                    historyList("Recently Played", songs: library.recentlyPlayed)
+                } label: { category("Recently Played", icon: "clock") }
+                NavigationLink {
+                    historyList("Most Played", songs: library.mostPlayed)
+                } label: { category("Most Played", icon: "chart.bar") }
             }
             if library.songs.isEmpty {
                 ContentUnavailableView {
@@ -145,15 +123,18 @@ struct LibraryView: View {
         } label: { Label("Sort", systemImage: "arrow.up.arrow.down") }
     }
 
-    private var songsList: some View {
-        let songs = sortedSongs
-        return List {
-            CollectionPlaybackHeader(songs: songs).listRowSeparator(.hidden)
-            ForEach(songs) { song in
-                Button { player.play(songs: songs, startAt: songs.firstIndex(of: song)) } label: { SongRow(song: song) }
-                    .buttonStyle(.plain).disabled(!song.isAvailable).songActions(song)
+    private func historyList(_ title: String, songs: [Song]) -> some View {
+        List {
+            if songs.isEmpty {
+                ContentUnavailableView("No Listening History", systemImage: "clock")
+            } else {
+                CollectionPlaybackHeader(songs: songs).listRowSeparator(.hidden)
+                ForEach(songs) { song in
+                    Button { player.play(songs: songs, startAt: songs.firstIndex(of: song)) } label: { SongRow(song: song) }
+                        .buttonStyle(.plain).disabled(!song.isAvailable).songActions(song)
+                }
             }
-        }.listStyle(.plain)
+        }.listStyle(.plain).navigationTitle(title)
     }
 
     private func importFiles(_ result: Result<[URL], Error>) {
