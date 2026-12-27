@@ -2,6 +2,58 @@ import SwiftUI
 import os
 
 #if os(iOS)
+import UIKit
+
+private struct ArtworkTap: UIGestureRecognizerRepresentable {
+    let action: () -> Void
+
+    func makeUIGestureRecognizer(context: Context) -> Recognizer { Recognizer() }
+
+    func handleUIGestureRecognizerAction(_ recognizer: Recognizer, context: Context) {
+        if recognizer.state == .recognized { action() }
+    }
+
+    final class Recognizer: UIGestureRecognizer {
+        private var origin: CGPoint?
+        private var start = 0.0
+        private var policy = PlayerDragPolicy()
+
+        override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+            guard origin == nil, touches.count == 1, let touch = touches.first, let window = view?.window else {
+                state = .failed
+                return
+            }
+            origin = touch.location(in: window)
+            start = touch.timestamp
+        }
+
+        override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+            if let touch = touches.first, !isTap(touch) { state = .failed }
+        }
+
+        override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+            state = touches.first.map(isTap) == true ? .recognized : .failed
+        }
+
+        override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+            state = .failed
+        }
+
+        override func reset() {
+            super.reset()
+            origin = nil
+            policy = PlayerDragPolicy()
+        }
+
+        private func isTap(_ touch: UITouch) -> Bool {
+            guard let origin, let window = view?.window else { return false }
+            let point = touch.location(in: window)
+            policy.update(x: point.x - origin.x, y: point.y - origin.y)
+            return policy.isArtworkTap(surface: .upperPlayer, duration: touch.timestamp - start)
+        }
+    }
+}
+
 struct FullPlayerView: View {
     @Environment(FLACPlayer.self) private var player
     @Environment(\.dismiss) private var dismiss
@@ -164,15 +216,18 @@ struct FullPlayerView: View {
                     .accessibilityHidden(true)
                     .allowsHitTesting(false)
             }
-            Button { player.togglePlayPause() } label: {
-                albumImage(player.currentArtwork, size: artworkSize)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
+            albumImage(player.currentArtwork, size: artworkSize)
+            .contentShape(Rectangle())
+            .accessibilityElement(children: .ignore)
+            .accessibilityAddTraits(.isButton)
             .accessibilityLabel(player.isPlaying ? "Pause" : "Play")
+            .accessibilityAction { player.togglePlayPause(source: .artworkTap) }
             .accessibilityAction(named: Text("Next track")) { player.swipeTrack(forward: true) }
             .accessibilityAction(named: Text("Previous track")) { player.previous() }
-            .simultaneousGesture(playerDrag(.upperPlayer))
+            .gesture(playerDrag(.upperPlayer))
+            .gesture(ArtworkTap {
+                player.togglePlayPause(source: .artworkTap)
+            })
             .offset(x: offset)
         }
         .frame(width: width)

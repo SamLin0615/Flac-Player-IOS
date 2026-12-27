@@ -138,7 +138,7 @@ struct MacLibraryView: View {
         }
         .background(MacLibraryKeys(onSpace: {
             guard !editingPlaylist, !showingFolders, player.currentSong != nil else { return false }
-            player.togglePlayPause()
+            player.togglePlayPause(source: .keyboard)
             return true
         }, onEscape: {
             guard showingPlayer, !editingPlaylist else { return false }
@@ -871,7 +871,7 @@ private struct MacPlayBar: View {
             HStack(spacing: 6) {
                 transportButton("Previous track", icon: "backward.end.fill", size: 17) { player.previous() }
                 transportButton(player.isPlaying ? "Pause" : "Play", icon: player.isPlaying ? "pause.fill" : "play.fill", size: 24) {
-                    player.togglePlayPause()
+                    player.togglePlayPause(source: .macPlayBar)
                 }
                 transportButton("Next track", icon: "forward.end.fill", size: 17) { player.next() }
             }

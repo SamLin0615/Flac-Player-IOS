@@ -261,6 +261,61 @@ final class FoundationTests: XCTestCase {
         XCTAssertEqual(changedRate[720], attenuated, accuracy: 1e-6)
     }
 
+    func testEQCrossfadePreservesSteadyStateOfAnOverlappingBassBand() throws {
+        let suite = "EQHistory.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let eq = EQEngine(defaults: defaults)
+        let reference = EQEngine(defaults: defaults)
+        let bands = [EQRenderBand(type: .lowShelf, frequency: 55, gain: 9, q: 0.707)]
+        eq.setImportedEQ(bands: bands)
+        reference.setImportedEQ(bands: bands)
+
+        func render(_ engine: EQEngine, start: Int, count: Int) -> [Float] {
+            engine.beginRender(resetHistory: false)
+            var samples = (start..<(start + count)).map { Float(0.2 * sin(Double($0) * 2 * .pi * 45 / 44100)) }
+            samples.withUnsafeMutableBufferPointer { engine.process(channel: 0, buffer: $0.baseAddress!, frames: $0.count) }
+            return samples
+        }
+
+        _ = render(eq, start: 0, count: 4096)
+        _ = render(reference, start: 0, count: 4096)
+        eq.setImportedEQ(bands: bands)
+        let switched = render(eq, start: 4096, count: 1024)
+        let steady = render(reference, start: 4096, count: 1024)
+        XCTAssertLessThan(zip(switched, steady).map { abs($0 - $1) }.max()!, 1e-6)
+    }
+
+    func testStepDetectorComparesInputAtTheFlaggedOutputSample() throws {
+        var detector = SampleStepDetector()
+        XCTAssertNil(detector.inspect(input: 0, output: 0))
+        for _ in 0..<128 { XCTAssertNil(detector.inspect(input: 0.001, output: 0.001)) }
+        let outputOnly = try XCTUnwrap(detector.inspect(input: 0.001, output: 0.2))
+        XCTAssertEqual(outputOnly.input, 0)
+        XCTAssertEqual(outputOnly.output, 0.199, accuracy: 1e-6)
+        let inTheFile = try XCTUnwrap(detector.inspect(input: 0.601, output: 0.8))
+        XCTAssertEqual(inTheFile.input, 0.6, accuracy: 1e-6)
+        XCTAssertEqual(inTheFile.output, 0.6, accuracy: 1e-6)
+        XCTAssertNil(detector.inspect(input: 0.601, output: 0.8))
+    }
+
+    func testArtworkTapRejectsDismissSkipAndMovementThatReturnsToOrigin() {
+        var policy = PlayerDragPolicy()
+        policy.update(x: 3, y: 2)
+        XCTAssertTrue(policy.isArtworkTap(surface: .upperPlayer, duration: 0.1))
+        XCTAssertFalse(policy.isArtworkTap(surface: .upperPlayer, duration: 0.3))
+        XCTAssertFalse(policy.isArtworkTap(surface: .grabber, duration: 0.1))
+        for (x, y, action) in [(0.0, 70.0, PlayerDragPolicy.Action.dismiss), (-70, 0, .next)] {
+            var drag = PlayerDragPolicy()
+            drag.update(x: x, y: y)
+            XCTAssertEqual(drag.action(surface: .upperPlayer, x: x, y: y, verticalVelocity: 0), action)
+            XCTAssertFalse(drag.isArtworkTap(surface: .upperPlayer, duration: 0.1))
+        }
+        policy.update(x: 8, y: 8)
+        policy.update(x: 0, y: 0)
+        XCTAssertFalse(policy.isArtworkTap(surface: .upperPlayer, duration: 0.1))
+    }
+
     func testHeadphoneEQRefreshSkipsPublishForUnchangedRenderSettings() {
         let id = UUID()
         func selection(_ label: String, trim: Double) -> HeadphoneEQ.Selection {

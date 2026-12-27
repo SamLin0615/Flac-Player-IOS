@@ -60,9 +60,12 @@ private final class PlaybackContext: @unchecked Sendable {
     private let renderEvents = RenderAudioEvents()
     private var loggedDeclick: Int64 = 0
     private var loggedFade: Int64 = 0
-    private var previousOutput: SIMD2<Float> = .zero
-    private var averageStep: SIMD2<Float> = .zero
-    private var observedSamples = 0
+    #if os(iOS)
+    private let decoded: UnsafeMutablePointer<Float>
+    private let stepDetectors: UnsafeMutablePointer<SampleStepDetector>
+    private var decodedFrames = 0
+    private var eqTransitionFrames = 0
+    #endif
 
     var position: Double { Double(transport.position) / sampleRate }
 
@@ -119,32 +122,21 @@ private final class PlaybackContext: @unchecked Sendable {
 
     #if os(iOS)
     private func inspectOutput(frames: Int, position: Double) {
-        let rate = renderRate ?? sampleRate
-        var count: Int64 = 0
-        var peak: Float = 0
-        var baseline: Float = 0
-        var peakFrame = 0
-        for channel in 0..<min(channels, 2) {
-            let samples = destinations[channel]
-            var previous = previousOutput[channel]
-            var average = averageStep[channel]
+        let start = position - Double(decodedFrames) / sampleRate
+        for channel in 0..<channels {
+            let input = decoded + channel * transport.ring.capacity
+            let output = destinations[channel]
             for frame in 0..<frames {
-                let sample = samples[frame]
-                let step = abs(sample - previous)
-                if step > 0.5 || (observedSamples + frame >= 64 && step > max(0.05, 12 * average)) {
-                    count += 1
-                    if step > peak { peak = step; baseline = average; peakFrame = frame }
-                }
-                average += (step - average) * (1.0 / 128)
-                previous = sample
+                let sample = frame < decodedFrames ? input[frame] : 0
+                guard let step = stepDetectors[channel].inspect(input: sample, output: output[frame]) else { continue }
+                var flags: UInt8 = 0
+                if frame < declick.renderRampFrames { flags |= 1 }
+                if frame < transport.renderFadeFrames { flags |= 2 }
+                if frame < eqTransitionFrames { flags |= 4 }
+                renderEvents.record(.outputStep, position: max(0, start + Double(min(frame, decodedFrames)) / sampleRate),
+                                    value: Int64(channel), step: step.output, average: step.average,
+                                    inputStep: step.input, flags: flags)
             }
-            previousOutput[channel] = previous
-            averageStep[channel] = average
-        }
-        observedSamples = min(64, observedSamples + frames)
-        if count > 0 {
-            renderEvents.record(.outputStep, position: max(0, position - Double(frames - peakFrame) / rate),
-                                value: count, step: peak, average: baseline)
         }
     }
     #endif
@@ -176,9 +168,21 @@ private final class PlaybackContext: @unchecked Sendable {
         transport = PCMTransport(capacity: max(4096, Int(sampleRate) * 4), channels: channels,
                                  position: position, played: played)
         destinations = .allocate(capacity: channels)
+        #if os(iOS)
+        decoded = .allocate(capacity: transport.ring.capacity * channels)
+        stepDetectors = .allocate(capacity: channels)
+        stepDetectors.initialize(repeating: SampleStepDetector(), count: channels)
+        #endif
         self.eq = eq
     }
-    deinit { destinations.deallocate() }
+    deinit {
+        destinations.deallocate()
+        #if os(iOS)
+        decoded.deallocate()
+        stepDetectors.deinitialize(count: channels)
+        stepDetectors.deallocate()
+        #endif
+    }
 
     func render(data: UnsafeMutablePointer<AudioBufferList>?, frames: Int) -> OSStatus {
         guard let data else { return kAudio_ParamError }
@@ -191,16 +195,29 @@ private final class PlaybackContext: @unchecked Sendable {
             }
             (destinations + channel).initialize(to: pointer.assumingMemoryBound(to: Float.self))
         }
+        #if os(iOS)
+        let count = transport.pull(destinations, frames: frames, decoded: decoded)
+        decodedFrames = count
+        eqTransitionFrames = 0
+        #else
         let count = transport.pull(destinations, frames: frames)
+        #endif
         if count > 0 {
             let generation = transport.renderGeneration
             eq.beginRender(resetHistory: generation != eqGeneration, position: max(0, position - Double(count) / sampleRate),
                            events: renderEvents)
+            #if os(iOS)
+            eqTransitionFrames = eq.renderTransitionFrames
+            #endif
             eqGeneration = generation
             for channel in 0..<channels { eq.process(channel: channel, buffer: destinations[channel], frames: count) }
         }
         return noErr
     }
+}
+
+enum PlaybackCommandSource: String {
+    case artworkTap, miniPlayer, macPlayBar, keyboard, menu, remoteCommand, interruption, routeChange, sleepTimer, stop, failure, other
 }
 
 @MainActor
@@ -384,9 +401,9 @@ final class FLACPlayer {
         replayGainPreampDB = UserDefaults.standard.double(forKey: "ReplayGainPreampDB")
         currentEQPresetID = eqEngine.selectedPresetID
         eqEngine.diagnosticPosition = { [weak self] in self?.diagnosticPosition ?? 0 }
-        observe(.remotePlay) { $0.resume() }
-        observe(.remotePause) { $0.pause() }
-        observe(.remoteTogglePlayPause) { $0.togglePlayPause() }
+        observe(.remotePlay) { $0.resume(source: .remoteCommand) }
+        observe(.remotePause) { $0.pause(source: .remoteCommand) }
+        observe(.remoteTogglePlayPause) { $0.togglePlayPause(source: .remoteCommand) }
         observe(.remoteNext) { $0.next() }
         observe(.remotePrevious) { $0.previous() }
         observeNotification(.remoteSeek) { player, notification in
@@ -410,10 +427,11 @@ final class FLACPlayer {
                   let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
             if type == .began {
                 player.interruptionWasPlaying = player.wantsPlayback
-                player.pause()
+                AudioSessionManager.shared.interrupted()
+                player.pause(source: .interruption)
             } else {
                 let options = AVAudioSession.InterruptionOptions(rawValue: notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0)
-                if player.interruptionWasPlaying && options.contains(.shouldResume) { player.resume() }
+                if player.interruptionWasPlaying && options.contains(.shouldResume) { player.resume(source: .interruption) }
                 player.interruptionWasPlaying = false
             }
         }
@@ -427,7 +445,7 @@ final class FLACPlayer {
             if changed, let raw,
                AVAudioSession.RouteChangeReason(rawValue: raw) == .oldDeviceUnavailable {
                 player.interruptionWasPlaying = false
-                player.pause()
+                player.pause(source: .routeChange)
             }
             player.refreshHeadphoneEQSelection()
         }
@@ -891,14 +909,23 @@ final class FLACPlayer {
 
     func playQueue(songs: [Song], startIndex: Int = 0) { play(songs: songs, startAt: startIndex) }
     func play(song: Song) { play(songs: [song]) }
-    func togglePlayPause() { requireMain(); wantsPlayback ? pause() : resume() }
-
-    func pause() {
-        pause(releaseOutput: true)
+    func togglePlayPause(source: PlaybackCommandSource) {
+        requireMain()
+        AudioLog.event("togglePlayPause", position: diagnosticPosition, detail: "source=\(source.rawValue)")
+        if wantsPlayback { pause(source: source) }
+        else { resume(source: source) }
     }
 
-    private func pause(releaseOutput: Bool, immediate: Bool = false) {
+    func pause(source: PlaybackCommandSource) {
+        pause(releaseOutput: true, source: source)
+    }
+
+    private func pause(releaseOutput: Bool, immediate: Bool = false, source: PlaybackCommandSource = .other) {
         requireMain()
+        AudioLog.event("pause", position: diagnosticPosition, detail: "source=\(source.rawValue)")
+        #if os(iOS)
+        if !immediate && !wantsPlayback && pauseTask != nil { return }
+        #endif
         let cancelPendingActivation = operation != nil && wantsPlayback && !isPlaying
         cancelOperation()
         cancelEndOfTrack()
@@ -934,14 +961,20 @@ final class FLACPlayer {
         stopOutput()
         context?.wake.signal()
         if releaseOutput {
+            #if os(iOS)
+            if isInBackground { output.deactivate() }
+            else { output.pause() }
+            #else
             if cancelPendingActivation { output.deactivate() }
             else { output.pause() }
+            #endif
         }
         publishSignalPath()
     }
 
-    func resume() {
+    func resume(source: PlaybackCommandSource) {
         requireMain()
+        AudioLog.event("resume", position: diagnosticPosition, detail: "source=\(source.rawValue)")
         guard let song = currentSong, isAvailable(song) else { return }
         if wantsPlayback { return }
         guard let unit = audioUnit, unitRenderRate != nil, hasSelectedContext,
@@ -1080,7 +1113,7 @@ final class FLACPlayer {
 
     func stop(clearSong: Bool = true) {
         requireMain()
-        pause(releaseOutput: true, immediate: true)
+        pause(releaseOutput: true, immediate: true, source: .stop)
         tearDown()
         output.deactivate()
         cancelSleepTimer()
@@ -1164,7 +1197,7 @@ final class FLACPlayer {
 
     private func advance(natural: Bool) {
         guard let index = currentIndex else { return }
-        if natural && sleepAtEndOfTrack { pause(); cancelSleepTimer(); return }
+        if natural && sleepAtEndOfTrack { pause(source: .sleepTimer); cancelSleepTimer(); return }
         if natural && repeatMode == .one && isAvailable(queue[index]) { prepare(index: index, autoplay: true, declick: false); return }
         if let next = QueueSelection.nextIndex(after: index, count: queue.count, isAvailable: { isAvailable(queue[$0]) }) {
             prepare(index: next, autoplay: true, declick: !natural, debounce: !natural)
@@ -1491,7 +1524,7 @@ final class FLACPlayer {
         let failure = (error as? PlaybackFailure) ?? PlaybackFailure("Could not start playback.", underlying: error)
         let cause = failure.cause
         logger.error("\(failure.reason, privacy: .public) \(cause.domain, privacy: .public) code \(cause.code, privacy: .public): \(cause.localizedDescription, privacy: .private)")
-        if isPlaying { pause(releaseOutput: true, immediate: true) }
+        if isPlaying { pause(releaseOutput: true, immediate: true, source: .failure) }
         wantsPlayback = false
         #if os(macOS)
         cancelOutputProbe()
@@ -1733,7 +1766,7 @@ final class FLACPlayer {
                   context.transport.seek.load()?.generation == generation else { return }
             if context.transport.ended {
                 self.endOfTrackWork = nil
-                if context.transport.fadeFinished { self.pause(); self.cancelSleepTimer() }
+                if context.transport.fadeFinished { self.pause(source: .sleepTimer); self.cancelSleepTimer() }
                 else { self.advance(natural: true) }
             } else {
                 self.scheduleEndOfTrack(context, generation: generation, retry: true)
@@ -1766,7 +1799,10 @@ final class FLACPlayer {
     #if os(iOS)
     private func setBackgrounded(_ backgrounded: Bool) {
         isInBackground = backgrounded
-        if backgrounded { persistSession() }
+        if backgrounded {
+            persistSession()
+            if !wantsPlayback && pauseTask == nil { output.deactivate() }
+        }
         else if isPlaying { refreshPlaybackUI() }
         if isPlaying { startTimers() }
         else { stopTimers() }
@@ -2017,7 +2053,7 @@ final class FLACPlayer {
         let work = DispatchWorkItem { [weak self, weak context] in
             guard let self, let context, self.isPlaying, self.context === context else { return }
             self.sleepFadeWork = nil
-            if context.transport.fadeFinished { self.pause(); self.cancelSleepTimer() }
+            if context.transport.fadeFinished { self.pause(source: .sleepTimer); self.cancelSleepTimer() }
             else if context.transport.fading {
                 self.scheduleSleepFadeCheck(context, delay: max(0.05, self.outputQuantumDuration(context)))
             } else { self.scheduleEndOfTrackFade() }

@@ -190,6 +190,14 @@ final class EQEngine {
             .update(from: coefficients + renderSlot * Self.maxRenderBands, count: setting.count)
         (histories + destination * maxChannels * Self.maxRenderBands)
             .update(repeating: History(), count: maxChannels * Self.maxRenderBands)
+        if !initial {
+            let overlap = min(setting.count, renderSettings[activeBank].count)
+            for channel in 0..<maxChannels {
+                let incoming = (destination * maxChannels + channel) * Self.maxRenderBands
+                let outgoing = (activeBank * maxChannels + channel) * Self.maxRenderBands
+                (histories + incoming).update(from: histories + outgoing, count: overlap)
+            }
+        }
         events?.record(.eqReset, position: position, value: Int64(version))
         renderResetVersion = version
         pendingReset = false
@@ -199,6 +207,7 @@ final class EQEngine {
         }
     }
     private var pendingReset = false
+    var renderTransitionFrames: Int { max(0, transitionLength - transitionOffset) }
 
     func process(channel: Int, buffer: UnsafeMutablePointer<Float>, frames: Int) {
         guard channel >= 0, channel < maxChannels, frames > 0 else { return }

@@ -11,6 +11,25 @@ enum AudioLog {
     }
 }
 
+struct SampleStepDetector {
+    private var previousInput: Float = 0
+    private var previousOutput: Float = 0
+    private var average: Float = 0
+    private var hasPrevious = false
+
+    mutating func inspect(input: Float, output: Float) -> (input: Float, output: Float, average: Float)? {
+        let inputStep = abs(input - previousInput)
+        let outputStep = abs(output - previousOutput)
+        let baseline = average
+        let flagged = hasPrevious && outputStep > 12 * max(baseline, 0.004)
+        if hasPrevious { average += (outputStep - average) / 128 }
+        hasPrevious = true
+        previousInput = input
+        previousOutput = output
+        return flagged ? (inputStep, outputStep, baseline) : nil
+    }
+}
+
 final class RenderAudioEvents: @unchecked Sendable {
     enum Kind: Int { case eqSwap, eqReset, declickCompleted, fadeCompleted, outputStep }
     private struct Event {
@@ -20,6 +39,8 @@ final class RenderAudioEvents: @unchecked Sendable {
         var value: Int64 = 0
         var step: Float = 0
         var average: Float = 0
+        var inputStep: Float = 0
+        var flags: UInt8 = 0
     }
     private static let capacity = 64
     private let storage = UnsafeMutablePointer<Event>.allocate(capacity: capacity)
@@ -30,14 +51,16 @@ final class RenderAudioEvents: @unchecked Sendable {
     init() { storage.initialize(repeating: Event(), count: Self.capacity) }
     deinit { storage.deinitialize(count: Self.capacity); storage.deallocate() }
 
-    func record(_ kind: Kind, position: Double, value: Int64 = 0, step: Float = 0, average: Float = 0) {
+    func record(_ kind: Kind, position: Double, value: Int64 = 0, step: Float = 0, average: Float = 0,
+                inputStep: Float = 0, flags: UInt8 = 0) {
         let index = write.load(ordering: .relaxed)
         guard index &- read.load(ordering: .acquiring) < Self.capacity else {
             _ = lost.wrappingAdd(1, ordering: .relaxed)
             return
         }
         storage[index & (Self.capacity - 1)] = Event(kind: kind, hostTime: mach_absolute_time(),
-                                                    position: position, value: value, step: step, average: average)
+                                                    position: position, value: value, step: step, average: average,
+                                                    inputStep: inputStep, flags: flags)
         write.store(index &+ 1, ordering: .releasing)
     }
 
@@ -47,8 +70,10 @@ final class RenderAudioEvents: @unchecked Sendable {
         while index != end {
             let event = storage[index & (Self.capacity - 1)]
             index &+= 1
-            AudioLog.event("render \(event.kind)", position: event.position,
-                           detail: "hostTime=\(event.hostTime) value=\(event.value) maxStep=\(event.step) avgStep=\(event.average)")
+            let detail = event.kind == .outputStep
+                ? "channel=\(event.value) inputStep=\(event.inputStep) outputStep=\(event.step) avgStep=\(event.average) declick=\(event.flags & 1 != 0) fade=\(event.flags & 2 != 0) eqTransition=\(event.flags & 4 != 0)"
+                : "value=\(event.value)"
+            AudioLog.event("render \(event.kind)", position: event.position, detail: "hostTime=\(event.hostTime) \(detail)")
         }
         read.store(index, ordering: .releasing)
         let dropped = lost.exchange(0, ordering: .relaxed)
@@ -164,6 +189,7 @@ final class DeclickRamp: @unchecked Sendable {
     private var target: Float = 1
     private var remaining = 0
     var renderCompletion: Int64 = 0
+    private(set) var renderRampFrames = 0
 
     func request(up: Bool, frames: Int) {
         command.publish(Int64(up ? frames : -frames))
@@ -180,6 +206,7 @@ final class DeclickRamp: @unchecked Sendable {
     }
 
     func process(_ output: UnsafePointer<UnsafeMutablePointer<Float>>, channels: Int, frames: Int, ready: Bool = true) {
+        renderRampFrames = 0
         if let next = command.load(), next.generation != applied {
             if next.frames > 0 && !ready {
                 for channel in 0..<channels { output[channel].update(repeating: 0, count: frames) }
@@ -194,6 +221,7 @@ final class DeclickRamp: @unchecked Sendable {
             }
         }
         let moving = min(remaining, frames)
+        renderRampFrames = moving
         if moving > 0 {
             for frame in 0..<moving {
                 remaining -= 1
@@ -231,6 +259,7 @@ final class PCMTransport: @unchecked Sendable {
     private var appliedFade: Int64 = 0
     private var fadeTotal: Int64 = 0
     private var fadeRemaining: Int64 = 0
+    private(set) var renderFadeFrames = 0
 
     init(capacity: Int, channels: Int, position: Int64 = 0, played: Int64 = 0) {
         ring = RingBuffer(capacityInFrames: capacity, channels: channels)
@@ -273,8 +302,10 @@ final class PCMTransport: @unchecked Sendable {
     }
 
     // Consumer only. Returns the number of PCM frames, excluding the zeroed tail.
-    func pull(_ destination: UnsafePointer<UnsafeMutablePointer<Float>>, frames: Int) -> Int {
-        let count = readPCM(destination, frames: frames)
+    func pull(_ destination: UnsafePointer<UnsafeMutablePointer<Float>>, frames: Int,
+              decoded: UnsafeMutablePointer<Float>? = nil) -> Int {
+        renderFadeFrames = 0
+        let count = readPCM(destination, frames: frames, decoded: decoded)
         if count < frames {
             for channel in 0..<ring.channels {
                 (destination[channel] + count).update(repeating: 0, count: frames - count)
@@ -283,7 +314,8 @@ final class PCMTransport: @unchecked Sendable {
         return count
     }
 
-    private func readPCM(_ destination: UnsafePointer<UnsafeMutablePointer<Float>>, frames: Int) -> Int {
+    private func readPCM(_ destination: UnsafePointer<UnsafeMutablePointer<Float>>, frames: Int,
+                         decoded: UnsafeMutablePointer<Float>?) -> Int {
         guard let request = seek.load() else { return 0 }
         let generation = request.generation
         if appliedSeek != generation {
@@ -297,6 +329,11 @@ final class PCMTransport: @unchecked Sendable {
         }
         guard readyGeneration.load(ordering: .acquiring) == generation else { return 0 }
         let count = ring.read(destination, count: frames)
+        if let decoded, count > 0 {
+            for channel in 0..<ring.channels {
+                (decoded + channel * ring.capacity).update(from: destination[channel], count: count)
+            }
+        }
         if eofGeneration.load(ordering: .acquiring) == generation && ring.isEmpty {
             endedGeneration.store(generation, ordering: .releasing)
         } else if count < frames && seek.load()?.generation == generation {
@@ -311,6 +348,7 @@ final class PCMTransport: @unchecked Sendable {
             fadeRemaining = command.frames
         }
         let gain = Float(bitPattern: gain.load(ordering: .relaxed))
+        renderFadeFrames = Int(min(Int64(count), fadeRemaining))
         if fadeTotal > 0 || gain != 1 {
             for channel in 0..<ring.channels {
                 let output = destination[channel]

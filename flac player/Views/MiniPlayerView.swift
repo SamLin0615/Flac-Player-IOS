@@ -32,7 +32,7 @@ struct MiniPlayerView: View {
                     #if os(macOS)
                     if let path = player.signalPath { SignalPathBadge(path: path).frame(maxWidth: 260) }
                     #endif
-                    Button { player.togglePlayPause() } label: {
+                    Button { player.togglePlayPause(source: .miniPlayer) } label: {
                         Image(systemName: player.isPlaying ? "pause.fill" : "play.fill").font(.title3).frame(width: 44, height: 44)
                     }.accessibilityLabel(player.isPlaying ? "Pause" : "Play")
                     Button { player.next() } label: {

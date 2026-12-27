@@ -121,7 +121,7 @@ private struct MacPlaybackCommands: Commands {
 
     var body: some Commands {
         CommandMenu("Controls") {
-            Button(player.isPlaying ? "Pause" : "Play") { player.togglePlayPause() }
+            Button(player.isPlaying ? "Pause" : "Play") { player.togglePlayPause(source: .menu) }
                 .disabled(player.currentSong == nil)
             Button("Previous Track") { player.previous() }
                 .keyboardShortcut(.leftArrow, modifiers: .command).disabled(player.currentSong == nil)

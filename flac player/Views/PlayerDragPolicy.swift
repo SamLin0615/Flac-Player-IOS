@@ -9,11 +9,18 @@ struct PlayerDragPolicy {
     static let flickVelocity = 650.0
 
     private(set) var axis: Axis?
+    private(set) var maximumMovement = 0.0
 
     mutating func update(x: Double, y: Double) {
+        maximumMovement = max(maximumMovement, (x * x + y * y).squareRoot())
         guard axis == nil else { return }
         if abs(x) >= Self.lockDistance, abs(x) >= 2 * abs(y) { axis = .horizontal }
         else if abs(y) >= Self.lockDistance, abs(y) >= 2 * abs(x) { axis = .vertical }
+    }
+
+    func isArtworkTap(surface: Surface, duration: Double) -> Bool {
+        surface == .upperPlayer && axis == nil && maximumMovement < Self.lockDistance
+            && duration >= 0 && duration < 0.3
     }
 
     func action(surface: Surface, x: Double, y: Double, verticalVelocity: Double) -> Action? {

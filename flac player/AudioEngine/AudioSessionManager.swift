@@ -7,6 +7,12 @@ import os
 final class AudioSessionManager {
     static let shared = AudioSessionManager()
     private let work = DispatchQueue(label: "flac.audio-session", qos: .userInitiated)
+    private final class SessionState: @unchecked Sendable {
+        // Accessed only on work.
+        var active = false
+    }
+    private let state = SessionState()
+    private var idleTask: Task<Void, Never>?
     private var revision = 0
     private(set) var actualSampleRate: Double?
     private var requestedRate: Double?
@@ -14,6 +20,7 @@ final class AudioSessionManager {
 
     func configure(for sampleRate: Double, activate: Bool) async throws {
         try Task.checkCancellation()
+        if activate { cancelIdleDeactivation() }
         revision += 1
         let request = revision
         if requestedRate == sampleRate, actualSampleRate != nil {
@@ -73,11 +80,14 @@ final class AudioSessionManager {
         try Task.checkCancellation()
         let position = diagnosticPosition()
         return try await withCheckedThrowingContinuation { continuation in
-            work.async {
+            work.async { [state] in
                 let session = AVAudioSession.sharedInstance()
-                defer { Self.logSession("setActive(true)", session: session, position: position) }
                 do {
-                    try session.setActive(true)
+                    if !state.active {
+                        defer { Self.logSession("setActive(true)", session: session, position: position) }
+                        try session.setActive(true)
+                        state.active = true
+                    }
                     continuation.resume(returning: session.sampleRate)
                 } catch {
                     continuation.resume(throwing: error)
@@ -121,14 +131,19 @@ final class AudioSessionManager {
     }
 
     func deactivate() {
+        cancelIdleDeactivation()
         revision += 1
         actualSampleRate = nil
         requestedRate = nil
         let position = diagnosticPosition()
-        work.async {
+        work.async { [state] in
+            guard state.active else { return }
             let session = AVAudioSession.sharedInstance()
             defer { Self.logSession("setActive(false)", session: session, position: position) }
-            do { try session.setActive(false, options: .notifyOthersOnDeactivation) }
+            do {
+                try session.setActive(false, options: .notifyOthersOnDeactivation)
+                state.active = false
+            }
             catch {
                 let failure = PlaybackFailure("Could not deactivate the audio session.", underlying: error)
                 Self.logFailure(failure.reason, error: failure.cause)
@@ -147,13 +162,27 @@ final class AudioSessionManager {
 
     func pause() {
         revision += 1
+        guard idleTask == nil else { return }
+        idleTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(30)) } catch { return }
+            self?.deactivate()
+        }
+    }
+
+    private func cancelIdleDeactivation() {
+        idleTask?.cancel()
+        idleTask = nil
+    }
+
+    func interrupted() {
+        revision += 1
         requestedRate = nil
+        actualSampleRate = nil
+        work.async { [state] in state.active = false }
     }
 
     func mediaServicesReset() {
-        revision += 1
-        actualSampleRate = nil
-        requestedRate = nil
+        interrupted()
     }
 
     var output: (name: String, route: String, rate: Double?, bluetooth: Bool, airPlay: Bool, volumeAltered: Bool) {
