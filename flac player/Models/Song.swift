@@ -55,6 +55,10 @@ struct Song: Identifiable, Hashable, Codable {
         guard let artworkData else { return nil }
         let key = [artworkData, maxPixels ?? 0] as NSArray
         if let image = Self.artworkCache.object(forKey: key) { return image }
+        #if os(iOS)
+        AudioLog.activity("artwork decode start")
+        defer { AudioLog.activity("artwork decode end") }
+        #endif
         guard let source = CGImageSourceCreateWithData(artworkData as CFData, nil) else { return nil }
         let image: CGImage?
         if let maxPixels {

@@ -3,6 +3,10 @@ import AVFAudio
 
 struct AmplitudeEngine {
     static func compute(for url: URL, bins: Int = 120, rms: Bool = false) -> [Float] {
+        #if os(iOS)
+        AudioLog.activity("waveform computation start")
+        defer { AudioLog.activity("waveform computation end") }
+        #endif
         guard bins > 0,
               let file = try? AVAudioFile(forReading: url, commonFormat: .pcmFormatFloat32, interleaved: false),
               file.length > 0,

@@ -326,6 +326,34 @@ final class FoundationTests: XCTestCase {
         XCTAssertLessThan(zip(switched, steady).map { abs($0 - $1) }.max()!, 1e-6)
     }
 
+    func testRenderStallSummarizesLateEntryAndCatchUpBurst() {
+        var tracker = RenderStallTracker()
+        func tick(_ entry: UInt64, gap: Double = 0) -> RenderStallTracker.Stall? {
+            tracker.inspect(entry: entry, frames: 20, rate: 1000, secondsPerTick: 0.001, sampleGap: gap)
+        }
+        XCTAssertNil(tick(100))
+        XCTAssertNil(tick(120))
+        XCTAssertNil(tick(420, gap: 260))
+        XCTAssertNil(tick(421, gap: 20))
+        XCTAssertNil(tick(422, gap: -1))
+        let stall = tick(442)
+        XCTAssertEqual(stall?.start, 140)
+        XCTAssertEqual(stall?.wallGap ?? 0, 0.3, accuracy: 1e-9)
+        XCTAssertEqual(stall?.lostFrames, 280)
+        XCTAssertNil(tick(462))
+    }
+
+    func testAudioCallHistoryIgnoresCallsAfterStallStarted() {
+        var history = AudioCallHistory()
+        XCTAssertNil(history.last(atOrBefore: 20))
+        history.append(name: "first", time: 10)
+        history.append(name: "last before", time: 20)
+        history.append(name: "during", time: 30)
+        XCTAssertNil(history.last(atOrBefore: 9))
+        XCTAssertEqual(history.last(atOrBefore: 20)?.name, "last before")
+        XCTAssertEqual(history.last(atOrBefore: 25)?.time, 20)
+    }
+
     func testSlowCallbackTimingUsesWallTimeAndStrictQuarterBufferThreshold() {
         XCTAssertEqual(slowRenderDuration(entry: 100, exit: 103, secondsPerTick: 0.001,
                                           bufferDuration: 0.008) ?? 0, 0.003, accuracy: 1e-9)

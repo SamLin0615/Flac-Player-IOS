@@ -27,18 +27,22 @@ func instantiateOutputUnit(subtype: OSType) throws -> AudioComponentInstance {
     var description = AudioComponentDescription(componentType: kAudioUnitType_Output, componentSubType: subtype,
         componentManufacturer: kAudioUnitManufacturer_Apple, componentFlags: 0, componentFlagsMask: 0)
     var instance: AudioComponentInstance?
-    guard let component = AudioComponentFindNext(nil, &description) else {
+    let found = AudioLog.api("AudioComponentFindNext.output") { AudioComponentFindNext(nil, &description) }
+    guard let component = found else {
         throw PlaybackFailure("The system audio output is unavailable.")
     }
-    try PlaybackFailure.check(AudioComponentInstanceNew(component, &instance), "Could not create the audio output.")
+    try PlaybackFailure.check(AudioLog.api("AudioComponentInstanceNew.output") { AudioComponentInstanceNew(component, &instance) },
+                              "Could not create the audio output.")
     guard let unit = instance else { throw PlaybackFailure("The system did not return an audio output.") }
     return unit
 }
 
 func enableOutputIO(on unit: AudioComponentInstance) throws {
     var enabled: UInt32 = 1
-    try PlaybackFailure.check(AudioUnitSetProperty(unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Output, 0,
-                                                  &enabled, UInt32(MemoryLayout<UInt32>.size)),
+    try PlaybackFailure.check(AudioLog.api("AudioUnitSetProperty.EnableIO") {
+        AudioUnitSetProperty(unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Output, 0,
+                             &enabled, UInt32(MemoryLayout<UInt32>.size))
+    },
                               "Could not enable the audio output.")
 }
 
@@ -47,7 +51,7 @@ func makeOutputUnit(subtype: OSType) throws -> AudioComponentInstance {
     do {
         try enableOutputIO(on: unit)
     } catch {
-        AudioComponentInstanceDispose(unit)
+        _ = AudioLog.api("AudioComponentInstanceDispose.output") { AudioComponentInstanceDispose(unit) }
         throw error
     }
     return unit

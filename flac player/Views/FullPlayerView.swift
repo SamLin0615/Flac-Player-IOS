@@ -91,6 +91,13 @@ struct FullPlayerView: View {
     @GestureState(resetTransaction: Transaction(animation: .spring(response: 0.32, dampingFraction: 0.84)))
     private var drag = UpperDrag()
     @State private var showingAudioOutput = false
+    #if DEBUG
+    @AppStorage(AudioABTest.routePicker.key) private var disableRoutePicker = false
+    @AppStorage(AudioABTest.playerBlur.key) private var disablePlayerBlur = false
+    #else
+    private let disableRoutePicker = false
+    private let disablePlayerBlur = false
+    #endif
 
     private struct UpperDrag {
         var policy = PlayerDragPolicy()
@@ -110,7 +117,11 @@ struct FullPlayerView: View {
             .sheet(isPresented: $showingAudioOutput) {
                 VStack(spacing: 12) {
                     Text("Audio Output").font(.headline)
-                    AirPlayButton().frame(width: 44, height: 44).accessibilityLabel("Choose audio output")
+                    if disableRoutePicker {
+                        Text("AirPlay picker disabled for diagnostics").foregroundStyle(.secondary)
+                    } else {
+                        AirPlayButton().frame(width: 44, height: 44).accessibilityLabel("Choose audio output")
+                    }
                 }
                 .padding()
                 .presentationDetents([.height(145)])
@@ -166,7 +177,7 @@ struct FullPlayerView: View {
             .background {
                 ZStack {
                     Color(white: 0.08)
-                    if let art = player.currentArtwork {
+                    if !disablePlayerBlur, let art = player.currentArtwork {
                         Image(decorative: art, scale: 1).resizable().scaledToFill()
                             .frame(width: geometry.size.width, height: geometry.size.height)
                             .clipped().blur(radius: 80).opacity(0.25)
@@ -178,7 +189,7 @@ struct FullPlayerView: View {
                 }.ignoresSafeArea().accessibilityHidden(true)
             }
         }
-        .presentationBackground(.clear)
+        .presentationBackground(disablePlayerBlur ? Color(white: 0.08) : .clear)
         .sensoryFeedback(.impact(weight: .light),
                          trigger: abs(drag.horizontal) >= PlayerDragPolicy.skipDistance) { _, crossed in crossed }
         .preferredColorScheme(.dark)
@@ -412,6 +423,11 @@ struct WaveformScrubber: View {
     #if os(iOS)
     @GestureState private var scrubPolicy: PlayerDragPolicy?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    #if DEBUG
+    @AppStorage(AudioABTest.playerBlur.key) private var disablePlayerBlur = false
+    #else
+    private let disablePlayerBlur = false
+    #endif
     #endif
     private var range: PlaybackSeekRange { PlaybackSeekRange(duration: duration) }
 
@@ -491,7 +507,10 @@ struct WaveformScrubber: View {
                     Text(MusicFormatting.duration(seekTime))
                         .font(.caption2.monospacedDigit())
                         .padding(.horizontal, 6).padding(.vertical, 2)
-                        .background(.regularMaterial, in: Capsule())
+                        .background {
+                            if disablePlayerBlur { Capsule().fill(Color(white: 0.15)) }
+                            else { Capsule().fill(.regularMaterial) }
+                        }
                         .position(x: min(max(32, width * range.fraction(at: seekTime)), max(32, width - 32)), y: 8)
                         .allowsHitTesting(false)
                 }

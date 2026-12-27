@@ -14,6 +14,10 @@ struct FLACMetadataReader {
     }
 
     static func thumbnail(from data: Data) -> CGImage? {
+        #if os(iOS)
+        AudioLog.activity("artwork thumbnail decode start")
+        defer { AudioLog.activity("artwork thumbnail decode end") }
+        #endif
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
               let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,

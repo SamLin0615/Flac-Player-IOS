@@ -2,12 +2,109 @@ import Dispatch
 import Synchronization
 import os
 import Darwin
+#if os(iOS)
+import Foundation
+#endif
 
 enum AudioLog {
     static let logger = OSLog(subsystem: "sam.flac-player", category: "audio")
 
     static func event(_ name: String, position: Double, detail: String = "") {
         os_log("%{public}@ position=%.6f s %{public}@", log: logger, type: .default, name, position, detail)
+    }
+
+    #if os(iOS)
+    private static let mainCalls = Mutex(AudioCallHistory())
+
+    static func activity(_ name: String) {
+        os_log("%{public}@ hostTime=%llu main=%d", log: logger, type: .default,
+               name, mach_absolute_time(), Thread.isMainThread ? 1 : 0)
+    }
+
+    static func api<T>(_ name: String, _ operation: () throws -> T) rethrows -> T {
+        let start = mach_absolute_time()
+        let main = Thread.isMainThread
+        if main { mainCalls.withLock { $0.append(name: name, time: start) } }
+        os_log("audio API begin %{public}@ hostTime=%llu main=%d", log: logger, type: .default, name, start, main ? 1 : 0)
+        defer {
+            os_log("audio API end %{public}@ hostTime=%llu main=%d", log: logger, type: .default, name, mach_absolute_time(), main ? 1 : 0)
+        }
+        return try operation()
+    }
+
+    static func lastMainCall(before time: UInt64, secondsPerTick: Double) -> String {
+        guard let call = mainCalls.withLock({ $0.last(atOrBefore: time) }) else { return "none in retained history" }
+        return "\(call.name) (\(Double(time - call.time) * secondsPerTick * 1000) ms before)"
+    }
+    #else
+    @inline(__always)
+    static func api<T>(_ name: String, _ operation: () throws -> T) rethrows -> T { try operation() }
+    #endif
+}
+
+#if os(iOS) && DEBUG
+enum AudioABTest: String, CaseIterable, Identifiable {
+    case routePicker, signalPathQueries, nowPlayingUpdates, waveform, playerBlur
+
+    var id: Self { self }
+    var key: String { "AudioABTest.\(rawValue)" }
+    var disabled: Bool { UserDefaults.standard.bool(forKey: key) }
+
+    var label: String {
+        switch self {
+        case .routePicker: "Disable Now Playing AirPlay picker"
+        case .signalPathQueries: "Disable signal-path route and volume queries"
+        case .nowPlayingUpdates: "Disable system Now Playing updates"
+        case .waveform: "Disable waveform computation"
+        case .playerBlur: "Disable Now Playing blur and material"
+        }
+    }
+}
+#endif
+
+struct AudioCallHistory {
+    private var calls: [(name: String, time: UInt64)] = []
+
+    mutating func append(name: String, time: UInt64) {
+        calls.append((name, time))
+        if calls.count > 512 { calls.removeFirst(128) }
+    }
+
+    func last(atOrBefore time: UInt64) -> (name: String, time: UInt64)? {
+        calls.last { $0.time <= time }
+    }
+}
+
+struct RenderStallTracker {
+    struct Stall {
+        let start: UInt64
+        let wallGap: Double
+        var lostFrames: Double
+    }
+
+    private var previousEntry: UInt64?
+    private var previousFrames: UInt32 = 0
+    private var pending: Stall?
+
+    mutating func inspect(entry: UInt64, frames: UInt32, rate: Double, secondsPerTick: Double,
+                          sampleGap: Double) -> Stall? {
+        defer { previousEntry = entry; previousFrames = frames }
+        guard let previousEntry, entry >= previousEntry, previousFrames > 0, rate > 0, secondsPerTick > 0 else { return nil }
+        let expected = Double(previousFrames) / rate
+        let wallGap = Double(entry - previousEntry) * secondsPerTick
+        if wallGap > expected * 1.25 {
+            let completed = pending
+            let expectedTicks = UInt64(expected / secondsPerTick)
+            pending = Stall(start: min(entry, previousEntry &+ expectedTicks), wallGap: wallGap,
+                            lostFrames: sampleGap.isFinite ? max(0, sampleGap) : 0)
+            return completed
+        }
+        if wallGap < expected * 0.75, pending != nil {
+            if sampleGap.isFinite { pending?.lostFrames += max(0, sampleGap) }
+            return nil
+        }
+        defer { pending = nil }
+        return pending
     }
 }
 
@@ -80,7 +177,7 @@ func slowRenderDuration(entry: UInt64, exit: UInt64, secondsPerTick: Double, buf
 final class RenderAudioEvents: @unchecked Sendable {
     enum Kind: Int {
         case eqSwap, eqReset, declickCompleted, fadeCompleted, outputStep, sampleTimeGap, hostTimeDeviation, detectorHeartbeat
-        case slowCallback, ioThreadScheduling
+        case slowCallback, ioThreadScheduling, ioStall
     }
     private struct Event {
         var kind = Kind.eqSwap
@@ -94,6 +191,7 @@ final class RenderAudioEvents: @unchecked Sendable {
         var measurement: Double = 0
         var reference: Double = 0
         var entryHostTime: UInt64 = 0
+        var lostFrames: Double = 0
     }
     private static let capacity = 64
     private let storage = UnsafeMutablePointer<Event>.allocate(capacity: capacity)
@@ -106,7 +204,7 @@ final class RenderAudioEvents: @unchecked Sendable {
 
     func record(_ kind: Kind, position: Double, value: Int64 = 0, step: Float = 0, average: Float = 0,
                 inputStep: Float = 0, flags: UInt8 = 0, measurement: Double = 0, reference: Double = 0,
-                hostTime: UInt64? = nil, entryHostTime: UInt64 = 0) {
+                hostTime: UInt64? = nil, entryHostTime: UInt64 = 0, lostFrames: Double = 0) {
         let index = write.load(ordering: .relaxed)
         guard index &- read.load(ordering: .acquiring) < Self.capacity else {
             _ = lost.wrappingAdd(1, ordering: .relaxed)
@@ -116,7 +214,7 @@ final class RenderAudioEvents: @unchecked Sendable {
                                                     position: position, value: value, step: step, average: average,
                                                     inputStep: inputStep, flags: flags,
                                                     measurement: measurement, reference: reference,
-                                                    entryHostTime: entryHostTime)
+                                                    entryHostTime: entryHostTime, lostFrames: lostFrames)
         write.store(index &+ 1, ordering: .releasing)
     }
 
@@ -140,6 +238,12 @@ final class RenderAudioEvents: @unchecked Sendable {
                 detail = "entryHostTime=\(event.entryHostTime) exitHostTime=\(event.hostTime) durationMs=\(event.measurement * 1000) bufferDurationMs=\(event.reference * 1000)"
             case .ioThreadScheduling:
                 detail = Self.schedulingDetails(thread: thread_t(event.value))
+            #if os(iOS)
+            case .ioStall:
+                let call = AudioLog.lastMainCall(before: event.entryHostTime, secondsPerTick: event.reference)
+                AudioLog.activity("IO stall: start hostTime=\(event.entryHostTime), wall gap=\(event.measurement * 1000) ms, frames lost=\(event.lostFrames), last main-thread audio API call before it=\(call)")
+                continue
+            #endif
             default:
                 detail = "value=\(event.value)"
             }

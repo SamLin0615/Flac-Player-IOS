@@ -118,11 +118,11 @@ final class AudioSessionManager {
         func outputs(_ route: AVAudioSessionRouteDescription) -> [String] {
             route.outputs.map { "\($0.portType.rawValue):\($0.uid)" }.sorted()
         }
-        return outputs(previous) != outputs(AVAudioSession.sharedInstance().currentRoute)
+        return outputs(previous) != outputs(currentRoute(session()))
     }
 
     var presetRoute: (uid: String, name: String)? {
-        let ports = AVAudioSession.sharedInstance().currentRoute.outputs.sorted {
+        let ports = currentRoute(session()).outputs.sorted {
             ($0.portType.rawValue, $0.uid) < ($1.portType.rawValue, $1.uid)
         }
         guard !ports.isEmpty else { return nil }
@@ -152,21 +152,25 @@ final class AudioSessionManager {
     }
 
     func logNotification(_ name: String, detail: String = "") {
-        Self.logSession("AVAudioSession \(name)", session: .sharedInstance(), position: diagnosticPosition(), detail: detail)
+        AudioLog.activity("AVAudioSession notification \(name)")
+        Self.logSession("AVAudioSession \(name)", session: session(), position: diagnosticPosition(), detail: detail)
     }
 
     func logPlaybackRoute(position: Double) {
-        let session = AVAudioSession.sharedInstance()
-        let ports = session.currentRoute.outputs.map {
+        let session = session()
+        let ports = currentRoute(session).outputs.map {
             "portType=\($0.portType.rawValue) portName=\($0.portName) channels=\($0.channels?.count ?? 0)"
         }.joined(separator: "; ")
+        let latency = AudioLog.api("AVAudioSession.outputLatency") { session.outputLatency }
+        let channels = AudioLog.api("AVAudioSession.outputNumberOfChannels") { session.outputNumberOfChannels }
         Self.logSession("play-start output route", session: session, position: position,
-                        detail: "outputLatency=\(session.outputLatency) s outputChannels=\(session.outputNumberOfChannels) outputs=[\(ports)]")
+                        detail: "outputLatency=\(latency) s outputChannels=\(channels) outputs=[\(ports)]")
     }
 
     private nonisolated static func logSession(_ operation: String, session: AVAudioSession, position: Double, detail: String = "") {
-        AudioLog.event(operation, position: position,
-                       detail: "sampleRate=\(session.sampleRate) ioBufferDuration=\(session.ioBufferDuration) \(detail)")
+        let rate = AudioLog.api("AVAudioSession.sampleRate") { session.sampleRate }
+        let duration = AudioLog.api("AVAudioSession.ioBufferDuration") { session.ioBufferDuration }
+        AudioLog.event(operation, position: position, detail: "sampleRate=\(rate) ioBufferDuration=\(duration) \(detail)")
     }
 
     func pause() {
@@ -195,8 +199,8 @@ final class AudioSessionManager {
     }
 
     var output: (name: String, route: String, rate: Double?, bluetooth: Bool, airPlay: Bool, volumeAltered: Bool) {
-        let session = AVAudioSession.sharedInstance()
-        let ports = session.currentRoute.outputs
+        let session = session()
+        let ports = currentRoute(session).outputs
         let names = ports.map(\.portName)
         let kinds = ports.map { port -> String in
             switch port.portType {
@@ -213,10 +217,18 @@ final class AudioSessionManager {
         }
         let bluetooth = ports.contains { [.bluetoothA2DP, .bluetoothLE, .bluetoothHFP].contains($0.portType) }
         let airPlay = ports.contains { $0.portType == .airPlay }
-        let rate = session.sampleRate
+        let rate = AudioLog.api("AVAudioSession.sampleRate") { session.sampleRate }
         return (names.isEmpty ? "No output" : names.joined(separator: ", "),
                 kinds.joined(separator: ", "), actualSampleRate != nil && !ports.isEmpty && rate > 0 ? rate : nil,
-                bluetooth, airPlay, session.outputVolume < 1)
+                bluetooth, airPlay, AudioLog.api("AVAudioSession.outputVolume") { session.outputVolume } < 1)
+    }
+
+    private func session() -> AVAudioSession {
+        AudioLog.api("AVAudioSession.sharedInstance") { AVAudioSession.sharedInstance() }
+    }
+
+    private func currentRoute(_ session: AVAudioSession) -> AVAudioSessionRouteDescription {
+        AudioLog.api("AVAudioSession.currentRoute") { session.currentRoute }
     }
 
     private nonisolated static func logFailure(_ operation: String, error: Error) {

@@ -70,15 +70,17 @@ private final class PlaybackContext: @unchecked Sendable {
     private let timingGeneration = Atomic<UInt64>(0)
     private var observedTimingGeneration: UInt64 = 0
     private var timing = RenderTimestampContinuity()
+    private var stalls = RenderStallTracker()
 
     func resetRenderTiming() {
         _ = timingGeneration.wrappingAdd(1, ordering: .releasing)
     }
 
-    func inspectRenderTiming(_ timestamp: AudioTimeStamp, frames: UInt32) {
+    func inspectRenderTiming(_ timestamp: AudioTimeStamp, entry: UInt64, frames: UInt32) {
         let generation = timingGeneration.load(ordering: .acquiring)
         if generation != observedTimingGeneration {
             timing = RenderTimestampContinuity()
+            stalls = RenderStallTracker()
             observedTimingGeneration = generation
             let thread = pthread_mach_thread_np(pthread_self())
             renderEvents.record(.ioThreadScheduling, position: position, value: Int64(thread))
@@ -88,10 +90,16 @@ private final class PlaybackContext: @unchecked Sendable {
             hostTime: timestamp.mFlags.contains(.hostTimeValid) ? timestamp.mHostTime : nil,
             frames: frames, rate: renderRate ?? sampleRate, secondsPerTick: secondsPerHostTick)
         if result.gap != 0 {
-            renderEvents.record(.sampleTimeGap, position: position, measurement: result.gap)
+            renderEvents.record(.sampleTimeGap, position: position, measurement: result.gap, hostTime: entry)
         }
         if let interval = result.lateInterval {
-            renderEvents.record(.hostTimeDeviation, position: position, measurement: interval, reference: result.expected)
+            renderEvents.record(.hostTimeDeviation, position: position, measurement: interval, reference: result.expected,
+                                hostTime: entry)
+        }
+        if let stall = stalls.inspect(entry: entry, frames: frames, rate: renderRate ?? sampleRate,
+                                      secondsPerTick: secondsPerHostTick, sampleGap: result.gap) {
+            renderEvents.record(.ioStall, position: position, measurement: stall.wallGap,
+                                reference: secondsPerHostTick, entryHostTime: stall.start, lostFrames: stall.lostFrames)
         }
     }
 
@@ -387,7 +395,7 @@ final class FLACPlayer {
     private var diagnosticPosition: Double { context?.position ?? currentTime }
     #if os(iOS)
     func logPlaybackMenuTouch() {
-        AudioLog.event("Now Playing menu touch down", position: diagnosticPosition)
+        AudioLog.activity("Now Playing menu touch down position=\(diagnosticPosition) s")
     }
     #endif
     private var hasSelectedContext: Bool {
@@ -1109,7 +1117,7 @@ final class FLACPlayer {
     }
 
     private func stopOutput() {
-        if let unit = audioUnit { AudioOutputUnitStop(unit) }
+        if let unit = audioUnit { _ = AudioLog.api("AudioOutputUnitStop") { AudioOutputUnitStop(unit) } }
         context?.outputRunning.store(false, ordering: .releasing)
     }
 
@@ -1126,7 +1134,7 @@ final class FLACPlayer {
             status = output.start(unit)
             #else
             context?.resetRenderTiming()
-            status = AudioOutputUnitStart(unit)
+            status = AudioLog.api("AudioOutputUnitStart") { AudioOutputUnitStart(unit) }
             #endif
         }
         #if os(macOS)
@@ -1560,7 +1568,8 @@ final class FLACPlayer {
             context.renderRate = unitRenderRate
             context.rateConverter = rateConverter
             if let rateConverter {
-                try PlaybackFailure.check(AudioUnitReset(rateConverter, kAudioUnitScope_Global, 0), "Could not reset the sample-rate converter.")
+                try PlaybackFailure.check(AudioLog.api("AudioUnitReset.converter") { AudioUnitReset(rateConverter, kAudioUnitScope_Global, 0) },
+                                          "Could not reset the sample-rate converter.")
             }
             #if DEBUG
             context.deadlineRate = context.renderRate ?? context.sampleRate
@@ -1605,7 +1614,7 @@ final class FLACPlayer {
     private func tearDown(keepOutput: Bool = false, keepRunning: Bool = false) {
         cancelEndOfTrack()
         cancelSleepFadeWork()
-        if !keepRunning, let unit = audioUnit { AudioOutputUnitStop(unit) }
+        if !keepRunning, let unit = audioUnit { _ = AudioLog.api("AudioOutputUnitStop") { AudioOutputUnitStop(unit) } }
         renderBinding.set(nil)
         if let context = context {
             logRenderDiagnostics(context)
@@ -1621,12 +1630,15 @@ final class FLACPlayer {
                 #if os(macOS)
                 output.disposeUnit(unit)
                 #else
-                AudioUnitUninitialize(unit); AudioComponentInstanceDispose(unit)
+                _ = AudioLog.api("AudioUnitUninitialize.output") { AudioUnitUninitialize(unit) }
+                _ = AudioLog.api("AudioComponentInstanceDispose.output") { AudioComponentInstanceDispose(unit) }
                 #endif
                 audioUnit = nil
             }
             if let converter = rateConverter {
-                AudioUnitUninitialize(converter); AudioComponentInstanceDispose(converter); rateConverter = nil
+                _ = AudioLog.api("AudioUnitUninitialize.converter") { AudioUnitUninitialize(converter) }
+                _ = AudioLog.api("AudioComponentInstanceDispose.converter") { AudioComponentInstanceDispose(converter) }
+                rateConverter = nil
             }
         }
         context = nil
@@ -1657,8 +1669,10 @@ final class FLACPlayer {
         #if os(macOS)
         try output.setStreamFormat(&format, on: unit)
         #else
-        try PlaybackFailure.check(AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0,
-                                                       &format, UInt32(MemoryLayout.size(ofValue: format))),
+        try PlaybackFailure.check(AudioLog.api("AudioUnitSetProperty.output.StreamFormat") {
+            AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0,
+                                 &format, UInt32(MemoryLayout<AudioStreamBasicDescription>.size))
+        },
                                   "Could not set the audio output format.")
         #endif
         var callback = AURenderCallbackStruct(inputProc: { ref, _, timestamp, _, frames, data in
@@ -1677,7 +1691,7 @@ final class FLACPlayer {
                 #if os(macOS)
                 if context.silenceIfRouteLost(data) { return noErr }
                 #else
-                if context.rateConverter == nil { context.inspectRenderTiming(timestamp.pointee, frames: frames) }
+                if context.rateConverter == nil { context.inspectRenderTiming(timestamp.pointee, entry: entry, frames: frames) }
                 #endif
                 if context.rateConverter == nil { context.outputQuantum.store(frames, ordering: .relaxed) }
                 #if DEBUG
@@ -1696,22 +1710,31 @@ final class FLACPlayer {
             var description = AudioComponentDescription(componentType: kAudioUnitType_FormatConverter,
                 componentSubType: kAudioUnitSubType_AUConverter, componentManufacturer: kAudioUnitManufacturer_Apple,
                 componentFlags: 0, componentFlagsMask: 0)
-            guard let component = AudioComponentFindNext(nil, &description) else {
+            let found = AudioLog.api("AudioComponentFindNext.converter") { AudioComponentFindNext(nil, &description) }
+            guard let component = found else {
                 throw PlaybackFailure("The system sample-rate converter is unavailable.")
             }
-            try PlaybackFailure.check(AudioComponentInstanceNew(component, &rateConverter), "Could not create the sample-rate converter.")
+            try PlaybackFailure.check(AudioLog.api("AudioComponentInstanceNew.converter") { AudioComponentInstanceNew(component, &rateConverter) },
+                                      "Could not create the sample-rate converter.")
             context.rateConverter = rateConverter
             guard let converter = context.rateConverter else { throw PlaybackFailure("The system did not return a sample-rate converter.") }
             var source = Self.format(sampleRate: sampleRate, channels: channels)
             let size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
-            try PlaybackFailure.check(AudioUnitSetProperty(converter, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &source, size),
+            try PlaybackFailure.check(AudioLog.api("AudioUnitSetProperty.converter.InputStreamFormat") {
+                AudioUnitSetProperty(converter, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &source, size)
+            },
                                       "Could not set the sample-rate converter's input format.")
-            try PlaybackFailure.check(AudioUnitSetProperty(converter, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 0, &format, size),
+            try PlaybackFailure.check(AudioLog.api("AudioUnitSetProperty.converter.OutputStreamFormat") {
+                AudioUnitSetProperty(converter, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 0, &format, size)
+            },
                                       "Could not set the sample-rate converter's output format.")
-            try PlaybackFailure.check(AudioUnitSetProperty(converter, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0,
-                                                           &callback, UInt32(MemoryLayout<AURenderCallbackStruct>.size)),
+            try PlaybackFailure.check(AudioLog.api("AudioUnitSetProperty.converter.RenderCallback") {
+                AudioUnitSetProperty(converter, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0,
+                                     &callback, UInt32(MemoryLayout<AURenderCallbackStruct>.size))
+            },
                                       "Could not connect the sample-rate converter.")
-            try PlaybackFailure.check(AudioUnitInitialize(converter), "Could not initialize the sample-rate converter.")
+            try PlaybackFailure.check(AudioLog.api("AudioUnitInitialize.converter") { AudioUnitInitialize(converter) },
+                                      "Could not initialize the sample-rate converter.")
             callback = AURenderCallbackStruct(inputProc: { ref, flags, timestamp, _, frames, data in
                 #if os(iOS)
                 let entry = mach_absolute_time()
@@ -1722,7 +1745,7 @@ final class FLACPlayer {
                     if context.silenceIfRouteLost(data) { return noErr }
                     #else
                     defer { context.recordCallbackDuration(entry: entry, exit: mach_absolute_time(), frames: frames) }
-                    context.inspectRenderTiming(timestamp.pointee, frames: frames)
+                    context.inspectRenderTiming(timestamp.pointee, entry: entry, frames: frames)
                     #endif
                     guard let converter = context.rateConverter, let data else { return kAudio_ParamError }
                     context.outputQuantum.store(frames, ordering: .relaxed)
@@ -1739,13 +1762,16 @@ final class FLACPlayer {
                 }
             }, inputProcRefCon: Unmanaged.passUnretained(renderBinding).toOpaque())
         }
-        try PlaybackFailure.check(AudioUnitSetProperty(unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0,
-                                                       &callback, UInt32(MemoryLayout.size(ofValue: callback))),
+        try PlaybackFailure.check(AudioLog.api("AudioUnitSetProperty.output.RenderCallback") {
+            AudioUnitSetProperty(unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0,
+                                 &callback, UInt32(MemoryLayout<AURenderCallbackStruct>.size))
+        },
                                   "Could not connect the audio output.")
         #if os(macOS)
         try output.initialize(unit)
         #else
-        try PlaybackFailure.check(AudioUnitInitialize(unit), "Could not initialize the audio output.")
+        try PlaybackFailure.check(AudioLog.api("AudioUnitInitialize.output") { AudioUnitInitialize(unit) },
+                                  "Could not initialize the audio output.")
         #endif
     }
 
@@ -1946,6 +1972,9 @@ final class FLACPlayer {
     }
 
     private func requestWaveform(for song: Song) {
+        #if os(iOS) && DEBUG
+        guard !AudioABTest.waveform.disabled else { return }
+        #endif
         let request = WaveformRequest(song)
         guard currentAmplitude.isEmpty, pendingWaveforms.insert(request).inserted else { return }
         waveformQueue.async { [weak self] in
@@ -2023,6 +2052,12 @@ final class FLACPlayer {
     }
 
     private func publishSignalPath() {
+        #if os(iOS) && DEBUG
+        if AudioABTest.signalPathQueries.disabled {
+            if signalPath != nil { signalPath = nil }
+            return
+        }
+        #endif
         guard let song = currentSong else {
             if signalPath != nil { signalPath = nil }
             return
