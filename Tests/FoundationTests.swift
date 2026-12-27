@@ -80,6 +80,14 @@ final class FoundationTests: XCTestCase {
         XCTAssertEqual(drag.action(surface: .miniPlayer, x: 0, y: -11, verticalVelocity: -650), .open)
     }
 
+    func testArtworkRightSwipeKeepsPreviousActionWhenDragTurnsDownward() {
+        var drag = PlayerDragPolicy()
+        drag.update(x: 16, y: 3)
+        drag.update(x: 69, y: 85)
+        XCTAssertEqual(drag.action(surface: .upperPlayer, x: 69, y: 85, verticalVelocity: 900), .previous)
+        XCTAssertNil(drag.action(surface: .upperPlayer, x: 49, y: 85, verticalVelocity: 900))
+    }
+
     private func headphoneEQFixtureDirectory() throws -> URL {
         if let path = ProcessInfo.processInfo.environment["FLAC_TEST_FIXTURES"] { return URL(fileURLWithPath: path) }
         return try XCTUnwrap(Bundle(for: FoundationTests.self).resourceURL?.appendingPathComponent("Fixtures"))

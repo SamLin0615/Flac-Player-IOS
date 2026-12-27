@@ -48,7 +48,7 @@ struct FullPlayerView: View {
                     if let song = player.currentSong {
                         VStack(spacing: tight ? 5 : 12) {
                             if !showingPanel {
-                                playerArtwork(width: width, availableHeight: max(0, geometry.size.height - (typeSize.isAccessibilitySize ? 520 : tight ? 410 : 435)))
+                                playerArtwork(width: width, availableHeight: max(0, geometry.size.height - (typeSize.isAccessibilitySize ? 452 : tight ? 322 : 350)))
                             }
                             VStack(alignment: .leading, spacing: 8) {
                                 HStack(spacing: 8) {
@@ -80,8 +80,6 @@ struct FullPlayerView: View {
                                 }
                             }.frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        .contentShape(Rectangle())
-                        .gesture(playerDrag(.upperPlayer))
                         if showingLyrics {
                             ScrollView {
                                 Text(song.lyrics ?? "").font(.title2.bold()).frame(maxWidth: .infinity, alignment: .leading)
@@ -92,9 +90,7 @@ struct FullPlayerView: View {
                         } else {
                             Spacer(minLength: 0)
                         }
-                        PlaybackScrubber(song: song, compact: false)
-                        transport
-                        volumeAndOutput
+                        NowPlayingWaveform(song: song).id(song.id)
                         HStack(spacing: 8) {
                             Button { showingLyrics.toggle(); showingQueue = false } label: {
                                 Image(systemName: "quote.bubble").frame(maxWidth: .infinity, minHeight: 44)
@@ -167,14 +163,24 @@ struct FullPlayerView: View {
         let offset = drag.horizontal
         let step = artworkSize + 16
         return ZStack {
-            if offset != 0, let preview = player.swipePreview(forward: offset < 0) {
+            if offset < 0, let preview = player.swipePreview(forward: true) {
                 PreviewAlbumArt(song: preview) { artwork in albumImage(artwork, size: artworkSize) }
-                    .id(preview.id).offset(x: offset + (offset < 0 ? step : -step))
+                    .id(preview.id).offset(x: offset + step)
+                    .accessibilityHidden(true)
+                    .allowsHitTesting(false)
             }
-            albumImage(player.currentArtwork, size: artworkSize).offset(x: offset)
+            Button { player.togglePlayPause() } label: {
+                albumImage(player.currentArtwork, size: artworkSize)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(player.isPlaying ? "Pause" : "Play")
+            .accessibilityAction(named: Text("Next track")) { player.swipeTrack(forward: true) }
+            .accessibilityAction(named: Text("Previous track")) { player.previous() }
+            .simultaneousGesture(playerDrag(.upperPlayer))
+            .offset(x: offset)
         }
         .frame(maxWidth: .infinity)
-        .accessibilityHidden(true)
     }
 
     private func albumImage(_ artwork: CGImage?, size: CGFloat) -> some View {
@@ -221,32 +227,10 @@ struct FullPlayerView: View {
                 switch policy.action(surface: surface, x: x, y: y, verticalVelocity: value.velocity.height) {
                 case .dismiss: dismiss()
                 case .next: player.swipeTrack(forward: true)
-                case .previous: player.swipeTrack(forward: false)
+                case .previous: player.previous()
                 default: break
                 }
             }
-    }
-
-    private var volumeAndOutput: some View {
-        HStack(spacing: 8) {
-            if showSystemControls {
-                Image(systemName: "speaker.fill").font(.caption).accessibilityHidden(true)
-                VolumeSlider().frame(minHeight: 44).accessibilityLabel("Playback volume")
-                Image(systemName: "speaker.wave.3.fill").font(.caption).accessibilityHidden(true)
-            }
-        }.foregroundStyle(.secondary).frame(height: 44)
-    }
-
-    private var transport: some View {
-        HStack(spacing: 8) {
-            Button { player.previous() } label: { Image(systemName: "backward.fill").font(.system(size: 32)).frame(minWidth: 44, minHeight: 44) }.accessibilityLabel("Previous track")
-            Spacer(minLength: 0)
-            Button { player.togglePlayPause() } label: {
-                Image(systemName: player.isPlaying ? "pause.fill" : "play.fill").font(.system(size: 44)).frame(width: 64, height: 56)
-            }.accessibilityLabel(player.isPlaying ? "Pause" : "Play")
-            Spacer(minLength: 0)
-            Button { player.next() } label: { Image(systemName: "forward.fill").font(.system(size: 32)).frame(minWidth: 44, minHeight: 44) }.accessibilityLabel("Next track")
-        }.buttonStyle(.plain)
     }
 
     private var moreMenu: some View {
@@ -276,36 +260,48 @@ struct FullPlayerView: View {
             .accessibilityLabel("More playback options")
     }
 }
+
+private struct NowPlayingWaveform: View {
+    @Environment(FLACPlayer.self) private var player
+    @State private var seekTime: TimeInterval?
+    let song: Song
+
+    var body: some View {
+        let range = PlaybackSeekRange(duration: song.duration)
+        let time = range.clamp(seekTime ?? player.playbackClock.time)
+        VStack(spacing: 4) {
+            HStack {
+                Text(MusicFormatting.duration(time))
+                Spacer()
+                Text("−" + MusicFormatting.duration(range.duration - time))
+            }
+            .font(.caption2.monospacedDigit())
+            .foregroundStyle(.secondary)
+            .accessibilityHidden(true)
+            WaveformScrubber(duration: song.duration, amplitudes: player.currentAmplitude,
+                             currentTime: time, seekTime: $seekTime, height: 58,
+                             playedColor: .orange, unplayedColor: .white.opacity(0.32),
+                             drawsReflection: true) { player.seek(to: $0) }
+        }
+    }
+}
 #endif
 
 struct PlaybackScrubber: View {
     @Environment(FLACPlayer.self) private var player
     @State private var seekTime: TimeInterval?
     let song: Song
-    let compact: Bool
 
     var body: some View {
         #if DEBUG
         let _ = PlaybackUITrace.signposter.emitEvent("PlaybackScrubber body")
         #endif
-        Group {
-            if compact {
-                HStack(spacing: 5) {
-                    Text(MusicFormatting.duration(displayTime))
-                    waveform
-                    Text(MusicFormatting.duration(range.duration))
-                }.font(.caption.monospacedDigit())
-            } else {
-                VStack(spacing: 0) {
-                    waveform
-                    HStack {
-                        Text(MusicFormatting.duration(displayTime))
-                        Spacer()
-                        Text("−" + MusicFormatting.duration(range.duration - displayTime))
-                    }.font(.caption2.monospacedDigit())
-                }
-            }
+        HStack(spacing: 5) {
+            Text(MusicFormatting.duration(displayTime))
+            waveform
+            Text(MusicFormatting.duration(range.duration))
         }
+        .font(.caption.monospacedDigit())
         .foregroundStyle(.secondary)
         .onChange(of: song.id) { _, _ in seekTime = nil }
     }
@@ -315,10 +311,9 @@ struct PlaybackScrubber: View {
 
     private var waveform: some View {
         WaveformScrubber(duration: song.duration, amplitudes: player.currentAmplitude,
-                         currentTime: displayTime, seekTime: $seekTime, height: compact ? 8 : 16,
-                         playedColor: compact ? .primary : .white,
-                         unplayedColor: compact ? .primary.opacity(0.3) : .white.opacity(0.28),
-                         minimumHitHeight: compact ? 24 : 44) { player.seek(to: $0) }
+                         currentTime: displayTime, seekTime: $seekTime, height: 8,
+                         playedColor: .primary, unplayedColor: .primary.opacity(0.3),
+                         minimumHitHeight: 24) { player.seek(to: $0) }
     }
 }
 
@@ -331,6 +326,7 @@ struct WaveformScrubber: View {
     var playedColor: Color = .accentColor
     var unplayedColor: Color = .secondary.opacity(0.25)
     var minimumHitHeight: CGFloat = 0
+    var drawsReflection = false
     let onSeek: (TimeInterval) -> Void
     private var range: PlaybackSeekRange { PlaybackSeekRange(duration: duration) }
 
@@ -347,14 +343,20 @@ struct WaveformScrubber: View {
 
     var body: some View {
         GeometryReader { geometry in
-            let values = bars
             let progress = range.fraction(at: currentTime)
-            HStack(alignment: .center, spacing: 2) {
-                ForEach(values.indices, id: \.self) { index in
-                    RoundedRectangle(cornerRadius: 2)
-                        .fill(Double(index) / Double(values.count) <= progress ? playedColor : unplayedColor)
-                        .frame(maxWidth: .infinity)
-                    .frame(height: max(4, CGFloat(values[index]) * (height - 4)))
+            Group {
+                if drawsReflection {
+                    reflectedBars(progress: progress)
+                } else {
+                    let values = bars
+                    HStack(alignment: .center, spacing: 2) {
+                        ForEach(values.indices, id: \.self) { index in
+                            RoundedRectangle(cornerRadius: 2)
+                                .fill(Double(index) / Double(values.count) <= progress ? playedColor : unplayedColor)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: max(4, CGFloat(values[index]) * (height - 4)))
+                        }
+                    }
                 }
             }
             .frame(height: max(height, minimumHitHeight)).contentShape(Rectangle())
@@ -373,6 +375,29 @@ struct WaveformScrubber: View {
             }
             .disabled(range.duration == 0)
             .accessibilityValue("\(MusicFormatting.duration(range.clamp(currentTime))) of \(MusicFormatting.duration(range.duration))")
+        }
+    }
+
+    private func reflectedBars(progress: Double) -> some View {
+        Canvas { context, size in
+            let count = amplitudes.isEmpty ? 120 : amplitudes.count
+            let step = size.width / CGFloat(count)
+            let baseline = size.height * 0.72
+            let width = step * 0.72
+            for index in 0..<count {
+                let sample = amplitudes.isEmpty ? 0.12 : amplitudes[index]
+                let level = sample.isFinite ? CGFloat(min(1, max(0, sample))) : 0
+                let barHeight = max(2, level * baseline)
+                let x = step * CGFloat(index)
+                let color = (Double(index) + 0.5) / Double(count) <= progress ? playedColor : unplayedColor
+                let bar = CGRect(x: x, y: baseline - barHeight, width: width, height: barHeight)
+                context.fill(Path(bar), with: .color(color))
+                let reflection = CGRect(x: x, y: baseline + 1, width: width, height: barHeight * 0.35)
+                context.fill(Path(reflection), with: .linearGradient(
+                    Gradient(colors: [color.opacity(0.24), color.opacity(0.02)]),
+                    startPoint: CGPoint(x: x, y: reflection.minY), endPoint: CGPoint(x: x, y: reflection.maxY)
+                ))
+            }
         }
     }
 

@@ -877,7 +877,7 @@ private struct MacPlayBar: View {
             }
             .disabled(player.currentSong == nil)
             if let song = player.currentSong {
-                PlaybackScrubber(song: song, compact: true)
+                PlaybackScrubber(song: song)
             }
         }
         .frame(minWidth: 160, maxWidth: 340)
