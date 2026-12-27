@@ -326,6 +326,16 @@ final class FoundationTests: XCTestCase {
         XCTAssertLessThan(zip(switched, steady).map { abs($0 - $1) }.max()!, 1e-6)
     }
 
+    func testSlowCallbackTimingUsesWallTimeAndStrictQuarterBufferThreshold() {
+        XCTAssertEqual(slowRenderDuration(entry: 100, exit: 103, secondsPerTick: 0.001,
+                                          bufferDuration: 0.008) ?? 0, 0.003, accuracy: 1e-9)
+        XCTAssertNil(slowRenderDuration(entry: 100, exit: 102, secondsPerTick: 0.001, bufferDuration: 0.008))
+        XCTAssertNil(slowRenderDuration(entry: 100, exit: 100, secondsPerTick: 0.001, bufferDuration: 0.008))
+        XCTAssertNil(slowRenderDuration(entry: 100, exit: 99, secondsPerTick: 0.001, bufferDuration: 0.008))
+        XCTAssertNil(slowRenderDuration(entry: 100, exit: 103, secondsPerTick: 0, bufferDuration: 0.008))
+        XCTAssertNil(slowRenderDuration(entry: 100, exit: 103, secondsPerTick: 0.001, bufferDuration: 0))
+    }
+
     func testRenderTimestampContinuityUsesPreviousQuantumAndIgnoresMissingFlags() {
         var timing = RenderTimestampContinuity()
         func inspect(_ sample: Double?, _ host: UInt64?, frames: UInt32 = 100) -> (Double, Double?) {

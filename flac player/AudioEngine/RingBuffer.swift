@@ -71,8 +71,17 @@ struct RenderTimestampContinuity {
     }
 }
 
+func slowRenderDuration(entry: UInt64, exit: UInt64, secondsPerTick: Double, bufferDuration: Double) -> Double? {
+    guard exit >= entry, secondsPerTick > 0, bufferDuration > 0 else { return nil }
+    let duration = Double(exit - entry) * secondsPerTick
+    return duration > bufferDuration * 0.25 ? duration : nil
+}
+
 final class RenderAudioEvents: @unchecked Sendable {
-    enum Kind: Int { case eqSwap, eqReset, declickCompleted, fadeCompleted, outputStep, sampleTimeGap, hostTimeDeviation, detectorHeartbeat }
+    enum Kind: Int {
+        case eqSwap, eqReset, declickCompleted, fadeCompleted, outputStep, sampleTimeGap, hostTimeDeviation, detectorHeartbeat
+        case slowCallback, ioThreadScheduling
+    }
     private struct Event {
         var kind = Kind.eqSwap
         var hostTime: UInt64 = 0
@@ -84,6 +93,7 @@ final class RenderAudioEvents: @unchecked Sendable {
         var flags: UInt8 = 0
         var measurement: Double = 0
         var reference: Double = 0
+        var entryHostTime: UInt64 = 0
     }
     private static let capacity = 64
     private let storage = UnsafeMutablePointer<Event>.allocate(capacity: capacity)
@@ -95,16 +105,18 @@ final class RenderAudioEvents: @unchecked Sendable {
     deinit { storage.deinitialize(count: Self.capacity); storage.deallocate() }
 
     func record(_ kind: Kind, position: Double, value: Int64 = 0, step: Float = 0, average: Float = 0,
-                inputStep: Float = 0, flags: UInt8 = 0, measurement: Double = 0, reference: Double = 0) {
+                inputStep: Float = 0, flags: UInt8 = 0, measurement: Double = 0, reference: Double = 0,
+                hostTime: UInt64? = nil, entryHostTime: UInt64 = 0) {
         let index = write.load(ordering: .relaxed)
         guard index &- read.load(ordering: .acquiring) < Self.capacity else {
             _ = lost.wrappingAdd(1, ordering: .relaxed)
             return
         }
-        storage[index & (Self.capacity - 1)] = Event(kind: kind, hostTime: mach_absolute_time(),
+        storage[index & (Self.capacity - 1)] = Event(kind: kind, hostTime: hostTime ?? mach_absolute_time(),
                                                     position: position, value: value, step: step, average: average,
                                                     inputStep: inputStep, flags: flags,
-                                                    measurement: measurement, reference: reference)
+                                                    measurement: measurement, reference: reference,
+                                                    entryHostTime: entryHostTime)
         write.store(index &+ 1, ordering: .releasing)
     }
 
@@ -124,6 +136,10 @@ final class RenderAudioEvents: @unchecked Sendable {
                 detail = "expectedInterval=\(event.reference) s actualInterval=\(event.measurement) s"
             case .detectorHeartbeat:
                 detail = "framesInspected=\(event.value) maxStepRatio=\(event.measurement) maxOutputMinusInputStep=\(event.reference)"
+            case .slowCallback:
+                detail = "entryHostTime=\(event.entryHostTime) exitHostTime=\(event.hostTime) durationMs=\(event.measurement * 1000) bufferDurationMs=\(event.reference * 1000)"
+            case .ioThreadScheduling:
+                detail = Self.schedulingDetails(thread: thread_t(event.value))
             default:
                 detail = "value=\(event.value)"
             }
@@ -133,6 +149,40 @@ final class RenderAudioEvents: @unchecked Sendable {
         read.store(index, ordering: .releasing)
         let dropped = lost.exchange(0, ordering: .relaxed)
         if dropped > 0 { AudioLog.event("render diagnostic overflow", position: position, detail: "count=\(dropped)") }
+    }
+
+    private static func schedulingDetails(thread: thread_t) -> String {
+        var posixPolicy: Int32 = 0
+        var param = sched_param()
+        let posixStatus = pthread_from_mach_thread_np(thread).map {
+            pthread_getschedparam($0, &posixPolicy, &param)
+        } ?? ESRCH
+        var info = thread_extended_info_data_t()
+        let infoCount = MemoryLayout<thread_extended_info_data_t>.size / MemoryLayout<integer_t>.stride
+        var count = mach_msg_type_number_t(infoCount)
+        let infoStatus = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: infoCount) {
+                thread_info(thread, thread_flavor_t(THREAD_EXTENDED_INFO), $0, &count)
+            }
+        }
+        var policy = thread_time_constraint_policy_data_t()
+        let policyCount = MemoryLayout<thread_time_constraint_policy_data_t>.size / MemoryLayout<integer_t>.stride
+        count = mach_msg_type_number_t(policyCount)
+        var isDefault: boolean_t = 0
+        let policyStatus = withUnsafeMutablePointer(to: &policy) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: policyCount) {
+                thread_policy_get(thread, thread_policy_flavor_t(THREAD_TIME_CONSTRAINT_POLICY), $0, &count, &isDefault)
+            }
+        }
+        let priority = infoStatus == KERN_SUCCESS
+            ? "policy=\(info.pth_policy) currentPriority=\(info.pth_curpri) basePriority=\(info.pth_priority) maxPriority=\(info.pth_maxpriority)"
+            : "threadInfoStatus=\(infoStatus)"
+        let constraint = policyStatus == KERN_SUCCESS
+            ? "timeConstraintDefault=\(isDefault != 0) periodTicks=\(policy.period) computationTicks=\(policy.computation) constraintTicks=\(policy.constraint) preemptible=\(policy.preemptible != 0)"
+            : "timeConstraintStatus=\(policyStatus)"
+        let posix = posixStatus == 0 ? "posixPolicy=\(posixPolicy) posixPriority=\(param.sched_priority)"
+            : "posixSchedulingStatus=\(posixStatus)"
+        return "threadPort=\(thread) \(posix) \(priority) \(constraint)"
     }
 }
 

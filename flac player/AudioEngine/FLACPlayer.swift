@@ -80,6 +80,8 @@ private final class PlaybackContext: @unchecked Sendable {
         if generation != observedTimingGeneration {
             timing = RenderTimestampContinuity()
             observedTimingGeneration = generation
+            let thread = pthread_mach_thread_np(pthread_self())
+            renderEvents.record(.ioThreadScheduling, position: position, value: Int64(thread))
         }
         let result = timing.inspect(
             sampleTime: timestamp.mFlags.contains(.sampleTimeValid) ? timestamp.mSampleTime : nil,
@@ -91,6 +93,14 @@ private final class PlaybackContext: @unchecked Sendable {
         if let interval = result.lateInterval {
             renderEvents.record(.hostTimeDeviation, position: position, measurement: interval, reference: result.expected)
         }
+    }
+
+    func recordCallbackDuration(entry: UInt64, exit: UInt64, frames: UInt32) {
+        let bufferDuration = Double(frames) / (renderRate ?? sampleRate)
+        guard let duration = slowRenderDuration(entry: entry, exit: exit, secondsPerTick: secondsPerHostTick,
+                                                bufferDuration: bufferDuration) else { return }
+        renderEvents.record(.slowCallback, position: position, measurement: duration, reference: bufferDuration,
+                            hostTime: exit, entryHostTime: entry)
     }
     #endif
 
@@ -1652,8 +1662,18 @@ final class FLACPlayer {
                                   "Could not set the audio output format.")
         #endif
         var callback = AURenderCallbackStruct(inputProc: { ref, _, timestamp, _, frames, data in
+            #if os(iOS)
+            let entry = mach_absolute_time()
+            #endif
             let binding = Unmanaged<RenderBinding>.fromOpaque(ref).takeUnretainedValue()
             return binding.render(data: data) { context in
+                #if os(iOS)
+                defer {
+                    if context.rateConverter == nil {
+                        context.recordCallbackDuration(entry: entry, exit: mach_absolute_time(), frames: frames)
+                    }
+                }
+                #endif
                 #if os(macOS)
                 if context.silenceIfRouteLost(data) { return noErr }
                 #else
@@ -1693,11 +1713,15 @@ final class FLACPlayer {
                                       "Could not connect the sample-rate converter.")
             try PlaybackFailure.check(AudioUnitInitialize(converter), "Could not initialize the sample-rate converter.")
             callback = AURenderCallbackStruct(inputProc: { ref, flags, timestamp, _, frames, data in
+                #if os(iOS)
+                let entry = mach_absolute_time()
+                #endif
                 let binding = Unmanaged<RenderBinding>.fromOpaque(ref).takeUnretainedValue()
                 return binding.render(data: data) { context in
                     #if os(macOS)
                     if context.silenceIfRouteLost(data) { return noErr }
                     #else
+                    defer { context.recordCallbackDuration(entry: entry, exit: mach_absolute_time(), frames: frames) }
                     context.inspectRenderTiming(timestamp.pointee, frames: frames)
                     #endif
                     guard let converter = context.rateConverter, let data else { return kAudio_ParamError }
