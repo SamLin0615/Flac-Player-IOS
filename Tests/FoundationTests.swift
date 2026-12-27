@@ -326,6 +326,44 @@ final class FoundationTests: XCTestCase {
         XCTAssertLessThan(zip(switched, steady).map { abs($0 - $1) }.max()!, 1e-6)
     }
 
+    func testRenderTimestampContinuityUsesPreviousQuantumAndIgnoresMissingFlags() {
+        var timing = RenderTimestampContinuity()
+        func inspect(_ sample: Double?, _ host: UInt64?, frames: UInt32 = 100) -> (Double, Double?) {
+            let result = timing.inspect(sampleTime: sample, hostTime: host, frames: frames,
+                                        rate: 1_000, secondsPerTick: 0.001)
+            return (result.gap, result.lateInterval)
+        }
+        XCTAssertNil(inspect(1_000, 500).1)
+        let normal = inspect(1_100, 600, frames: 200)
+        XCTAssertEqual(normal.0, 0)
+        XCTAssertNil(normal.1)
+        let late = inspect(1_310, 900)
+        XCTAssertEqual(late.0, 10)
+        XCTAssertEqual(late.1 ?? 0, 0.3, accuracy: 1e-9)
+        let early = inspect(1_400, 950)
+        XCTAssertEqual(early.0, -10)
+        XCTAssertEqual(early.1 ?? 0, 0.05, accuracy: 1e-9)
+        _ = inspect(nil, nil)
+        XCTAssertEqual(inspect(4_000, 3_000).0, 0)
+        timing = RenderTimestampContinuity()
+        XCTAssertNil(inspect(0, 0).1)
+    }
+
+    func testDetectorHeartbeatIncludesUnflaggedStepsAndResetsWindow() {
+        var detector = SampleStepDetector()
+        XCTAssertNil(detector.takeWindow().difference)
+        XCTAssertNil(detector.inspect(input: 0, output: 0))
+        XCTAssertNil(detector.inspect(input: 0.005, output: 0.010))
+        let window = detector.takeWindow()
+        XCTAssertEqual(window.ratio, 2.5, accuracy: 1e-6)
+        XCTAssertEqual(window.difference ?? 0, 0.005, accuracy: 1e-6)
+        XCTAssertEqual(detector.takeWindow().ratio, 0)
+        XCTAssertNil(detector.inspect(input: 0.025, output: 0.011))
+        let following = detector.takeWindow()
+        XCTAssertEqual(following.ratio, 12.8, accuracy: 1e-4)
+        XCTAssertEqual(following.difference ?? 0, -0.019, accuracy: 1e-6)
+    }
+
     func testStepDetectorComparesInputAtTheFlaggedOutputSample() throws {
         var detector = SampleStepDetector()
         XCTAssertNil(detector.inspect(input: 0, output: 0))

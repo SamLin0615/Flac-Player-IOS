@@ -155,6 +155,15 @@ final class AudioSessionManager {
         Self.logSession("AVAudioSession \(name)", session: .sharedInstance(), position: diagnosticPosition(), detail: detail)
     }
 
+    func logPlaybackRoute(position: Double) {
+        let session = AVAudioSession.sharedInstance()
+        let ports = session.currentRoute.outputs.map {
+            "portType=\($0.portType.rawValue) portName=\($0.portName) channels=\($0.channels?.count ?? 0)"
+        }.joined(separator: "; ")
+        Self.logSession("play-start output route", session: session, position: position,
+                        detail: "outputLatency=\(session.outputLatency) s outputChannels=\(session.outputNumberOfChannels) outputs=[\(ports)]")
+    }
+
     private nonisolated static func logSession(_ operation: String, session: AVAudioSession, position: Double, detail: String = "") {
         AudioLog.event(operation, position: position,
                        detail: "sampleRate=\(session.sampleRate) ioBufferDuration=\(session.ioBufferDuration) \(detail)")

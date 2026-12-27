@@ -65,6 +65,33 @@ private final class PlaybackContext: @unchecked Sendable {
     private let stepDetectors: UnsafeMutablePointer<SampleStepDetector>
     private var decodedFrames = 0
     private var eqTransitionFrames = 0
+    private var heartbeatFrames: Int64 = 0
+    private let secondsPerHostTick: Double
+    private let timingGeneration = Atomic<UInt64>(0)
+    private var observedTimingGeneration: UInt64 = 0
+    private var timing = RenderTimestampContinuity()
+
+    func resetRenderTiming() {
+        _ = timingGeneration.wrappingAdd(1, ordering: .releasing)
+    }
+
+    func inspectRenderTiming(_ timestamp: AudioTimeStamp, frames: UInt32) {
+        let generation = timingGeneration.load(ordering: .acquiring)
+        if generation != observedTimingGeneration {
+            timing = RenderTimestampContinuity()
+            observedTimingGeneration = generation
+        }
+        let result = timing.inspect(
+            sampleTime: timestamp.mFlags.contains(.sampleTimeValid) ? timestamp.mSampleTime : nil,
+            hostTime: timestamp.mFlags.contains(.hostTimeValid) ? timestamp.mHostTime : nil,
+            frames: frames, rate: renderRate ?? sampleRate, secondsPerTick: secondsPerHostTick)
+        if result.gap != 0 {
+            renderEvents.record(.sampleTimeGap, position: position, measurement: result.gap)
+        }
+        if let interval = result.lateInterval {
+            renderEvents.record(.hostTimeDeviation, position: position, measurement: interval, reference: result.expected)
+        }
+    }
     #endif
 
     var position: Double { Double(transport.position) / sampleRate }
@@ -117,10 +144,26 @@ private final class PlaybackContext: @unchecked Sendable {
         }
         #if os(iOS)
         inspectOutput(frames: frames, position: position)
+        recordDetectorHeartbeat(frames: frames, position: position)
         #endif
     }
 
     #if os(iOS)
+    private func recordDetectorHeartbeat(frames: Int, position: Double) {
+        heartbeatFrames += Int64(frames)
+        guard heartbeatFrames >= Int64((renderRate ?? sampleRate) * 5) else { return }
+        var ratio = 0.0
+        var difference: Float?
+        for channel in 0..<channels {
+            let window = stepDetectors[channel].takeWindow()
+            ratio = max(ratio, window.ratio)
+            if let step = window.difference { difference = max(difference ?? step, step) }
+        }
+        renderEvents.record(.detectorHeartbeat, position: position, value: heartbeatFrames,
+                            measurement: ratio, reference: Double(difference ?? 0))
+        heartbeatFrames = 0
+    }
+
     private func inspectOutput(frames: Int, position: Double) {
         let start = position - Double(decodedFrames) / sampleRate
         for channel in 0..<channels {
@@ -169,6 +212,10 @@ private final class PlaybackContext: @unchecked Sendable {
                                  position: position, played: played)
         destinations = .allocate(capacity: channels)
         #if os(iOS)
+        var timebase = mach_timebase_info_data_t()
+        let timebaseStatus = mach_timebase_info(&timebase)
+        secondsPerHostTick = timebaseStatus == KERN_SUCCESS && timebase.denom != 0
+            ? Double(timebase.numer) / Double(timebase.denom) / 1_000_000_000 : 0
         decoded = .allocate(capacity: transport.ring.capacity * channels)
         stepDetectors = .allocate(capacity: channels)
         stepDetectors.initialize(repeating: SampleStepDetector(), count: channels)
@@ -328,6 +375,11 @@ final class FLACPlayer {
     private var context: PlaybackContext?
     private var contextQueueID: UUID?
     private var diagnosticPosition: Double { context?.position ?? currentTime }
+    #if os(iOS)
+    func logPlaybackMenuTouch() {
+        AudioLog.event("Now Playing menu touch down", position: diagnosticPosition)
+    }
+    #endif
     private var hasSelectedContext: Bool {
         guard let currentIndex, queueTokens.indices.contains(currentIndex) else { return false }
         return contextQueueID == queueTokens[currentIndex]
@@ -1063,6 +1115,7 @@ final class FLACPlayer {
             #if os(macOS)
             status = output.start(unit)
             #else
+            context?.resetRenderTiming()
             status = AudioOutputUnitStart(unit)
             #endif
         }
@@ -1084,6 +1137,8 @@ final class FLACPlayer {
         try PlaybackFailure.check(status, "Could not start the audio output.")
         #if os(macOS)
         if !alreadyRunning { output.playbackStarted() }
+        #else
+        AudioSessionManager.shared.logPlaybackRoute(position: diagnosticPosition)
         #endif
         if let context {
             context.outputRunning.store(true, ordering: .releasing)
@@ -1596,11 +1651,13 @@ final class FLACPlayer {
                                                        &format, UInt32(MemoryLayout.size(ofValue: format))),
                                   "Could not set the audio output format.")
         #endif
-        var callback = AURenderCallbackStruct(inputProc: { ref, _, _, _, frames, data in
+        var callback = AURenderCallbackStruct(inputProc: { ref, _, timestamp, _, frames, data in
             let binding = Unmanaged<RenderBinding>.fromOpaque(ref).takeUnretainedValue()
             return binding.render(data: data) { context in
                 #if os(macOS)
                 if context.silenceIfRouteLost(data) { return noErr }
+                #else
+                if context.rateConverter == nil { context.inspectRenderTiming(timestamp.pointee, frames: frames) }
                 #endif
                 if context.rateConverter == nil { context.outputQuantum.store(frames, ordering: .relaxed) }
                 #if DEBUG
@@ -1640,6 +1697,8 @@ final class FLACPlayer {
                 return binding.render(data: data) { context in
                     #if os(macOS)
                     if context.silenceIfRouteLost(data) { return noErr }
+                    #else
+                    context.inspectRenderTiming(timestamp.pointee, frames: frames)
                     #endif
                     guard let converter = context.rateConverter, let data else { return kAudio_ParamError }
                     context.outputQuantum.store(frames, ordering: .relaxed)

@@ -4,6 +4,30 @@ import os
 #if os(iOS)
 import UIKit
 
+private struct MenuTouchObserver: UIGestureRecognizerRepresentable {
+    let onTouch: () -> Void
+
+    func makeUIGestureRecognizer(context: Context) -> Recognizer { Recognizer(onTouch: onTouch) }
+
+    func updateUIGestureRecognizer(_ recognizer: Recognizer, context: Context) {
+        recognizer.onTouch = onTouch
+    }
+
+    final class Recognizer: UIGestureRecognizer {
+        var onTouch: () -> Void
+
+        init(onTouch: @escaping () -> Void) {
+            self.onTouch = onTouch
+            super.init(target: nil, action: nil)
+        }
+
+        override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+            onTouch()
+            state = .failed
+        }
+    }
+}
+
 private struct ArtworkTap: UIGestureRecognizerRepresentable {
     let action: () -> Void
 
@@ -311,6 +335,7 @@ struct FullPlayerView: View {
         } label: { Image(systemName: "ellipsis").frame(minWidth: 44, minHeight: 44) }
             .tint(.primary)
             .accessibilityLabel("More playback options")
+            .gesture(MenuTouchObserver { player.logPlaybackMenuTouch() })
     }
 }
 

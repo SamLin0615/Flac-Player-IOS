@@ -16,13 +16,29 @@ struct SampleStepDetector {
     private var previousOutput: Float = 0
     private var average: Float = 0
     private var hasPrevious = false
+    private var maxStepRatio: Double = 0
+    private var maxDifference: Float = -.infinity
+
+    mutating func takeWindow() -> (ratio: Double, difference: Float?) {
+        let result = (maxStepRatio, maxDifference.isFinite ? maxDifference : nil)
+        maxStepRatio = 0
+        maxDifference = -.infinity
+        return result
+    }
 
     mutating func inspect(input: Float, output: Float) -> (input: Float, output: Float, average: Float)? {
         let inputStep = abs(input - previousInput)
         let outputStep = abs(output - previousOutput)
         let baseline = average
         let flagged = hasPrevious && outputStep > 12 * max(baseline, 0.004)
-        if hasPrevious { average += (outputStep - average) / 128 }
+        if hasPrevious {
+            let denominator = baseline > 0 ? Double(baseline) : 0.004
+            if Double(outputStep) > maxStepRatio * denominator {
+                maxStepRatio = Double(outputStep) / denominator
+            }
+            maxDifference = max(maxDifference, outputStep - inputStep)
+            average += (outputStep - average) / 128
+        }
         hasPrevious = true
         previousInput = input
         previousOutput = output
@@ -30,8 +46,33 @@ struct SampleStepDetector {
     }
 }
 
+struct RenderTimestampContinuity {
+    private var sampleTime: Double?
+    private var hostTime: UInt64?
+    private var frames: UInt32 = 0
+
+    mutating func inspect(sampleTime: Double?, hostTime: UInt64?, frames: UInt32,
+                          rate: Double, secondsPerTick: Double) -> (gap: Double, expected: Double, lateInterval: Double?) {
+        var gap = 0.0
+        if let previous = self.sampleTime, let sampleTime {
+            gap = sampleTime - (previous + Double(self.frames))
+        }
+        let expected = Double(self.frames) / rate
+        var interval: Double?
+        if let previous = self.hostTime, let hostTime, expected > 0, secondsPerTick > 0 {
+            let ticks = hostTime >= previous ? Double(hostTime - previous) : -Double(previous - hostTime)
+            let actual = ticks * secondsPerTick
+            if abs(actual - expected) > expected * 0.25 { interval = actual }
+        }
+        self.sampleTime = sampleTime
+        self.hostTime = hostTime
+        self.frames = frames
+        return (gap, expected, interval)
+    }
+}
+
 final class RenderAudioEvents: @unchecked Sendable {
-    enum Kind: Int { case eqSwap, eqReset, declickCompleted, fadeCompleted, outputStep }
+    enum Kind: Int { case eqSwap, eqReset, declickCompleted, fadeCompleted, outputStep, sampleTimeGap, hostTimeDeviation, detectorHeartbeat }
     private struct Event {
         var kind = Kind.eqSwap
         var hostTime: UInt64 = 0
@@ -41,6 +82,8 @@ final class RenderAudioEvents: @unchecked Sendable {
         var average: Float = 0
         var inputStep: Float = 0
         var flags: UInt8 = 0
+        var measurement: Double = 0
+        var reference: Double = 0
     }
     private static let capacity = 64
     private let storage = UnsafeMutablePointer<Event>.allocate(capacity: capacity)
@@ -52,7 +95,7 @@ final class RenderAudioEvents: @unchecked Sendable {
     deinit { storage.deinitialize(count: Self.capacity); storage.deallocate() }
 
     func record(_ kind: Kind, position: Double, value: Int64 = 0, step: Float = 0, average: Float = 0,
-                inputStep: Float = 0, flags: UInt8 = 0) {
+                inputStep: Float = 0, flags: UInt8 = 0, measurement: Double = 0, reference: Double = 0) {
         let index = write.load(ordering: .relaxed)
         guard index &- read.load(ordering: .acquiring) < Self.capacity else {
             _ = lost.wrappingAdd(1, ordering: .relaxed)
@@ -60,7 +103,8 @@ final class RenderAudioEvents: @unchecked Sendable {
         }
         storage[index & (Self.capacity - 1)] = Event(kind: kind, hostTime: mach_absolute_time(),
                                                     position: position, value: value, step: step, average: average,
-                                                    inputStep: inputStep, flags: flags)
+                                                    inputStep: inputStep, flags: flags,
+                                                    measurement: measurement, reference: reference)
         write.store(index &+ 1, ordering: .releasing)
     }
 
@@ -70,10 +114,21 @@ final class RenderAudioEvents: @unchecked Sendable {
         while index != end {
             let event = storage[index & (Self.capacity - 1)]
             index &+= 1
-            let detail = event.kind == .outputStep
-                ? "channel=\(event.value) inputStep=\(event.inputStep) outputStep=\(event.step) avgStep=\(event.average) declick=\(event.flags & 1 != 0) fade=\(event.flags & 2 != 0) eqTransition=\(event.flags & 4 != 0)"
-                : "value=\(event.value)"
-            AudioLog.event("render \(event.kind)", position: event.position, detail: "hostTime=\(event.hostTime) \(detail)")
+            let detail: String
+            switch event.kind {
+            case .outputStep:
+                detail = "channel=\(event.value) inputStep=\(event.inputStep) outputStep=\(event.step) avgStep=\(event.average) declick=\(event.flags & 1 != 0) fade=\(event.flags & 2 != 0) eqTransition=\(event.flags & 4 != 0)"
+            case .sampleTimeGap:
+                detail = "sampleTimeGap=\(event.measurement) frames"
+            case .hostTimeDeviation:
+                detail = "expectedInterval=\(event.reference) s actualInterval=\(event.measurement) s"
+            case .detectorHeartbeat:
+                detail = "framesInspected=\(event.value) maxStepRatio=\(event.measurement) maxOutputMinusInputStep=\(event.reference)"
+            default:
+                detail = "value=\(event.value)"
+            }
+            let name = event.kind == .detectorHeartbeat ? "detector heartbeat" : "render \(event.kind)"
+            AudioLog.event(name, position: event.position, detail: "hostTime=\(event.hostTime) \(detail)")
         }
         read.store(index, ordering: .releasing)
         let dropped = lost.exchange(0, ordering: .relaxed)
