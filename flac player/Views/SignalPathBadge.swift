@@ -5,6 +5,7 @@ struct SignalPathBadge: View {
     var minimumHeight: CGFloat? = nil
     var plain = false
     var statusOnly = false
+    var label: String? = nil
     @State private var showingDetails = false
 
     var body: some View {
@@ -21,7 +22,7 @@ struct SignalPathBadge: View {
 
     private var button: some View {
         Button { showingDetails.toggle() } label: {
-            Text(statusOnly ? (path.bitPerfect ? "Bit-perfect" : "Altered") : path.badge)
+            Text(label ?? (statusOnly ? (path.bitPerfect ? "Bit-perfect" : "Altered") : path.badge))
                 .font(.caption.weight(.semibold))
                 .lineLimit(1)
                 .fixedSize(horizontal: statusOnly, vertical: false)

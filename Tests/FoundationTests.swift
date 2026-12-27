@@ -88,6 +88,22 @@ final class FoundationTests: XCTestCase {
         XCTAssertNil(drag.action(surface: .upperPlayer, x: 49, y: 85, verticalVelocity: 900))
     }
 
+    func testQueueDragUsesVerticalAxisAndDirectionForEachSurface() {
+        var up = PlayerDragPolicy()
+        up.update(x: 4, y: -12)
+        XCTAssertEqual(up.action(surface: .upperPlayer, x: 0, y: -61, verticalVelocity: 0), .openQueue)
+        XCTAssertEqual(up.action(surface: .queuePreview, x: 4, y: -12, verticalVelocity: -700), .openQueue)
+        XCTAssertNil(up.action(surface: .queue, x: 0, y: -61, verticalVelocity: 0))
+        XCTAssertNil(up.action(surface: .grabber, x: 0, y: -61, verticalVelocity: 0))
+        var down = PlayerDragPolicy()
+        down.update(x: 0, y: 12)
+        XCTAssertEqual(down.action(surface: .queue, x: 0, y: 61, verticalVelocity: 0), .closeQueue)
+        XCTAssertNil(down.action(surface: .queuePreview, x: 0, y: 61, verticalVelocity: 0))
+        var horizontal = PlayerDragPolicy()
+        horizontal.update(x: 14, y: 0)
+        XCTAssertNil(horizontal.action(surface: .queuePreview, x: 90, y: -80, verticalVelocity: -900))
+    }
+
     private func headphoneEQFixtureDirectory() throws -> URL {
         if let path = ProcessInfo.processInfo.environment["FLAC_TEST_FIXTURES"] { return URL(fileURLWithPath: path) }
         return try XCTUnwrap(Bundle(for: FoundationTests.self).resourceURL?.appendingPathComponent("Fixtures"))

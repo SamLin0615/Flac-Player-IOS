@@ -1,7 +1,7 @@
 struct PlayerDragPolicy {
     enum Axis: Equatable { case horizontal, vertical }
-    enum Action: Equatable { case next, previous, dismiss, open }
-    enum Surface: Equatable { case upperPlayer, grabber, miniPlayer }
+    enum Action: Equatable { case next, previous, dismiss, open, openQueue, closeQueue }
+    enum Surface: Equatable { case upperPlayer, grabber, miniPlayer, queuePreview, queue }
 
     static let lockDistance = 10.0
     static let skipDistance = 50.0
@@ -18,11 +18,17 @@ struct PlayerDragPolicy {
 
     func action(surface: Surface, x: Double, y: Double, verticalVelocity: Double) -> Action? {
         switch axis {
-        case .horizontal where surface != .grabber && abs(x) >= Self.skipDistance:
+        case .horizontal where (surface == .upperPlayer || surface == .miniPlayer) && abs(x) >= Self.skipDistance:
             return x < 0 ? .next : .previous
         case .vertical where surface == .miniPlayer:
             return y <= -Self.dismissDistance || (y < 0 && verticalVelocity <= -Self.flickVelocity) ? .open : nil
+        case .vertical where surface == .queue:
+            return y >= Self.dismissDistance || (y > 0 && verticalVelocity >= Self.flickVelocity) ? .closeQueue : nil
         case .vertical:
+            if surface != .grabber && (y <= -Self.dismissDistance || (y < 0 && verticalVelocity <= -Self.flickVelocity)) {
+                return .openQueue
+            }
+            guard surface != .queuePreview else { return nil }
             return y >= Self.dismissDistance || (y > 0 && verticalVelocity >= Self.flickVelocity) ? .dismiss : nil
         default:
             return nil

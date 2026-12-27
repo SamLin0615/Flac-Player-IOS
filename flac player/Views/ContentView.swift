@@ -70,8 +70,20 @@ private struct MusicSongsView: View {
         let sections = MusicLibrary.songsSections(albums: library.albums)
         let songs = sections.flatMap(\.songs)
         List {
-            CollectionPlaybackHeader(songs: songs, showsSummary: false)
-                .listRowSeparator(.hidden)
+            HStack(spacing: 0) {
+                Button { player.play(songs: songs) } label: {
+                    Label("Play", systemImage: "play.fill")
+                        .frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
+                }
+                Button { player.play(songs: songs, shuffle: true) } label: {
+                    Label("Shuffle", systemImage: "shuffle")
+                        .frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
+                }
+            }
+            .buttonStyle(.plain)
+            .font(.subheadline)
+            .disabled(songs.isEmpty)
+            .listRowSeparator(.hidden, edges: .top)
             if songs.isEmpty {
                 ContentUnavailableView("Nothing to Play Yet", systemImage: "music.note",
                                        description: Text("Add music from the Library tab."))

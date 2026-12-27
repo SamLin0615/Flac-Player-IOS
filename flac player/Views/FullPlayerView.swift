@@ -14,22 +14,31 @@ struct FullPlayerView: View {
     let goToArtist: (Song) -> Void
     @GestureState(resetTransaction: Transaction(animation: .spring(response: 0.32, dampingFraction: 0.84)))
     private var drag = UpperDrag()
-    @State private var showSystemControls = false
+    @State private var showingAudioOutput = false
 
     private struct UpperDrag {
         var policy = PlayerDragPolicy()
         var x: CGFloat = 0
         var y: CGFloat = 0
         var surface = PlayerDragPolicy.Surface.upperPlayer
+        var preview: Song?
 
         var horizontal: CGFloat { policy.axis == .horizontal && surface == .upperPlayer ? x : 0 }
-        var downward: CGFloat { policy.axis == .vertical ? max(0, y) : 0 }
+        var downward: CGFloat { policy.axis == .vertical && surface != .queuePreview ? max(0, y) : 0 }
     }
 
     var body: some View {
         playerContent
             .playbackErrorBanner(player.playbackError)
             .popover(isPresented: $showingEQ) { EQPresetBrowser().playerSheetIndicator() }
+            .sheet(isPresented: $showingAudioOutput) {
+                VStack(spacing: 12) {
+                    Text("Audio Output").font(.headline)
+                    AirPlayButton().frame(width: 44, height: 44).accessibilityLabel("Choose audio output")
+                }
+                .padding()
+                .presentationDetents([.height(145)])
+            }
             .sheet(isPresented: $addingToPlaylist) { if let song = player.currentSong { AddToPlaylistView(songs: [song]) } }
     }
 
@@ -37,135 +46,121 @@ struct FullPlayerView: View {
         GeometryReader { geometry in
             let width = min(geometry.size.width, 600)
             let tight = geometry.size.height < 650 || typeSize.isAccessibilitySize
-            let showingPanel = showingQueue || showingLyrics
-            VStack(spacing: tight ? 5 : 12) {
-                    Button { dismiss() } label: {
-                        Image(systemName: "chevron.down").font(.headline).frame(width: 88, height: 44)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Dismiss Now Playing")
-                    .gesture(playerDrag(.grabber))
-                    if let song = player.currentSong {
-                        VStack(spacing: tight ? 5 : 12) {
-                            if !showingPanel {
-                                playerArtwork(width: width, availableHeight: max(0, geometry.size.height - (typeSize.isAccessibilitySize ? 452 : tight ? 322 : 350)))
-                            }
-                            VStack(alignment: .leading, spacing: 8) {
-                                HStack(spacing: 8) {
-                                    if showingPanel { ThumbnailArtworkView(song: song, size: 44) }
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        Text(song.title).font(.title2.weight(.semibold)).lineLimit(1)
-                                            .accessibilityAddTraits(.isHeader)
-                                        Button { goToArtist(song) } label: {
-                                            Text(song.artist).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
-                                                .frame(minHeight: 44, alignment: .leading)
-                                                .contentShape(Rectangle())
-                                        }.buttonStyle(.plain)
-                                    }.frame(maxWidth: .infinity, alignment: .leading)
-                                    moreMenu
-                                }
-                                if !showingPanel {
-                                    HStack {
-                                        Button { goToAlbum(song) } label: {
-                                            Text(song.album).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
-                                                .frame(minHeight: 44, alignment: .leading)
-                                                .contentShape(Rectangle())
-                                        }.buttonStyle(.plain)
-                                        Spacer(minLength: 4)
-                                        if let path = player.signalPath {
-                                            SignalPathBadge(path: path, minimumHeight: 44, plain: true)
-                                                .frame(maxWidth: width * 0.42)
-                                        }
-                                    }
-                                }
-                            }.frame(maxWidth: .infinity, alignment: .leading)
+            ZStack {
+                if showingQueue {
+                    QueueView(backToPlayer: closeQueue)
+                        .transition(.move(edge: .bottom))
+                        .zIndex(1)
+                } else if let song = player.currentSong {
+                    VStack(spacing: tight ? 4 : 8) {
+                        Button { dismiss() } label: {
+                            Image(systemName: "chevron.down").font(.subheadline)
+                                .foregroundStyle(.secondary).frame(width: 88, height: 44)
                         }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Dismiss Now Playing")
+                        .simultaneousGesture(playerDrag(.grabber))
+
+                        if !showingLyrics {
+                            playerArtwork(width: width, availableHeight: max(0, geometry.size.height - (typeSize.isAccessibilitySize ? 340 : 256)))
+                        }
+                        metadata(song).padding(.horizontal, 20)
                         if showingLyrics {
                             ScrollView {
-                                Text(song.lyrics ?? "").font(.title2.bold()).frame(maxWidth: .infinity, alignment: .leading)
-                                    .textSelection(.enabled)
+                                Text(song.lyrics ?? "").font(.title2.bold())
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 20).textSelection(.enabled)
                             }.frame(maxHeight: .infinity)
-                        } else if showingQueue {
-                            QueueView(embedded: true).frame(maxHeight: .infinity)
                         } else {
                             Spacer(minLength: 0)
                         }
                         NowPlayingWaveform(song: song).id(song.id)
-                        HStack(spacing: 8) {
-                            Button { showingLyrics.toggle(); showingQueue = false } label: {
-                                Image(systemName: "quote.bubble").frame(maxWidth: .infinity, minHeight: 44)
-                            }
-                            .accessibilityLabel(showingLyrics ? "Hide Lyrics" : "Show Lyrics")
-                            .foregroundStyle(showingLyrics ? Color.primary : Color.secondary)
-                            .disabled(song.lyrics?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false)
-                            Group {
-                                if showSystemControls {
-                                    AirPlayButton().frame(width: 44, height: 44).accessibilityLabel("Choose audio output")
-                                } else {
-                                    Color.clear.frame(width: 44, height: 44).accessibilityHidden(true)
-                                }
-                            }.frame(maxWidth: .infinity)
-                            Button { showingQueue.toggle(); showingLyrics = false } label: {
-                                Image(systemName: "list.bullet").frame(maxWidth: .infinity, minHeight: 44)
-                            }.accessibilityLabel(showingQueue ? "Hide Up Next" : "Show Up Next")
-                            Button { showingEQ = true } label: {
-                                Image(systemName: "slider.horizontal.3").frame(maxWidth: .infinity, minHeight: 44)
-                            }.accessibilityLabel("Equalizer")
-                        }.font(.title3).buttonStyle(.plain)
-                        if !showingPanel, !tight, let next = player.upcomingSongs.first {
-                            Text("Next: \(next.title)").font(.caption).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        if let end = player.sleepTimerEndDate {
-                            TimelineView(.periodic(from: .now, by: 1)) { context in
-                                let remaining = max(0, end.timeIntervalSince(context.date))
-                                Text(remaining > 0 ? "Sleep in \(MusicFormatting.duration(remaining))" : "Fading out…")
-                                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                            }
-                        } else if player.sleepAtEndOfTrack {
-                            Text("Sleep at end of track").font(.caption).foregroundStyle(.secondary)
-                        }
-                    } else {
-                        ContentUnavailableView("Nothing Playing", systemImage: "music.note")
+                        bottomBar(song)
                     }
-            }.padding(.horizontal, 16).padding(.bottom, tight ? 4 : 10).frame(width: width)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding(.bottom, 4)
+                    .offset(y: drag.downward)
+                    .transition(.offset(y: -geometry.size.height * 0.38).combined(with: .opacity))
+                } else {
+                    ContentUnavailableView("Nothing Playing", systemImage: "music.note")
+                }
+            }
+            .frame(width: width)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
             .background {
                 ZStack {
-                    Color.black
+                    Color(white: 0.08)
                     if let art = player.currentArtwork {
                         Image(decorative: art, scale: 1).resizable().scaledToFill()
                             .frame(width: geometry.size.width, height: geometry.size.height)
-                            .clipped().blur(radius: 64).overlay(Color.black.opacity(0.62))
+                            .clipped().blur(radius: 80).opacity(0.25)
                     }
-                }.clipped().ignoresSafeArea().accessibilityHidden(true)
+                    LinearGradient(stops: [.init(color: Color(white: 0.08), location: 0),
+                                           .init(color: .clear, location: 0.42),
+                                           .init(color: Color(white: 0.08), location: 1)],
+                                   startPoint: .top, endPoint: .bottom)
+                }.ignoresSafeArea().accessibilityHidden(true)
             }
-            .offset(y: drag.downward)
-            .background(Color.black.opacity(drag.downward == 0 ? 0 : max(0.28, 0.72 - Double(drag.downward / 550)))
-                .ignoresSafeArea())
         }
         .presentationBackground(.clear)
         .sensoryFeedback(.impact(weight: .light),
                          trigger: abs(drag.horizontal) >= PlayerDragPolicy.skipDistance) { _, crossed in crossed }
         .preferredColorScheme(.dark)
-        .task {
-            #if DEBUG
-            print("Now Playing presented; waiting to mount system audio controls")
-            #endif
-            do { try await Task.sleep(for: .milliseconds(400)) }
-            catch { return }
-            showSystemControls = true
+    }
+
+    private func metadata(_ song: Song) -> some View {
+        let format = "\(song.formatName) \(SignalPath.rateLabel(song.sampleRate)) kHz \(song.bitDepth) bit"
+        return VStack(alignment: .leading, spacing: 4) {
+            Text(song.title).font(.title2.weight(.semibold)).lineLimit(1).foregroundStyle(.primary)
+                .accessibilityAddTraits(.isHeader)
+            Text("\(song.artist) - \(song.album)").font(.subheadline).lineLimit(1)
+            if let path = player.signalPath {
+                SignalPathBadge(path: path, minimumHeight: 28, plain: true, label: format)
+            } else {
+                Text(format).font(.caption).lineLimit(1).frame(minHeight: 28)
+            }
         }
+        .foregroundStyle(.secondary)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func bottomBar(_ song: Song) -> some View {
+        HStack(spacing: 8) {
+            Button(action: openQueue) {
+                HStack(spacing: 10) {
+                    Image(systemName: "list.bullet").foregroundStyle(.orange)
+                    Text(player.upcomingSongs.first.map { "\($0.title) - \($0.artist)" } ?? "Queue is empty")
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("Open queue")
+            .simultaneousGesture(playerDrag(.queuePreview))
+            moreMenu(song)
+        }
+        .padding(.leading, 20)
+        .padding(.trailing, 8)
+    }
+
+    private func openQueue() {
+        withAnimation(.easeInOut(duration: 0.28)) { showingQueue = true }
+    }
+
+    private func closeQueue() {
+        withAnimation(.easeInOut(duration: 0.28)) { showingQueue = false }
     }
 
     private func playerArtwork(width: CGFloat, availableHeight: CGFloat) -> some View {
         let maximum = max(0, min(width - 32, availableHeight))
         let artworkSize = maximum * (player.isPlaying ? 1 : 0.85)
         let offset = drag.horizontal
-        let step = artworkSize + 16
+        let step = maximum + 24
         return ZStack {
-            if offset < 0, let preview = player.swipePreview(forward: true) {
+            if offset != 0, let preview = drag.preview {
                 PreviewAlbumArt(song: preview) { artwork in albumImage(artwork, size: artworkSize) }
-                    .id(preview.id).offset(x: offset + step)
+                    .id(preview.id).offset(x: offset + (offset < 0 ? step : -step))
                     .accessibilityHidden(true)
                     .allowsHitTesting(false)
             }
@@ -180,7 +175,7 @@ struct FullPlayerView: View {
             .simultaneousGesture(playerDrag(.upperPlayer))
             .offset(x: offset)
         }
-        .frame(maxWidth: .infinity)
+        .frame(width: width)
     }
 
     private func albumImage(_ artwork: CGImage?, size: CGFloat) -> some View {
@@ -218,6 +213,9 @@ struct FullPlayerView: View {
                 state.x = value.translation.width
                 state.y = value.translation.height
                 state.policy.update(x: state.x, y: state.y)
+                if state.horizontal != 0 {
+                    state.preview = player.swipePreview(forward: state.horizontal < 0, usesPreviousSemantics: true)
+                }
             }
             .onEnded { value in
                 var policy = drag.policy
@@ -228,14 +226,18 @@ struct FullPlayerView: View {
                 case .dismiss: dismiss()
                 case .next: player.swipeTrack(forward: true)
                 case .previous: player.previous()
+                case .openQueue: openQueue()
                 default: break
                 }
             }
     }
 
-    private var moreMenu: some View {
+    private func moreMenu(_ song: Song) -> some View {
         Menu {
+            Button(showingLyrics ? "Hide Lyrics" : "Lyrics", systemImage: "quote.bubble") { showingLyrics.toggle() }
+                .disabled(song.lyrics?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false)
             Button("Equalizer", systemImage: "slider.horizontal.3") { showingEQ = true }
+            Button("Audio Output", systemImage: "airplay.audio") { showingAudioOutput = true }
             Button("Add to Playlist…", systemImage: "music.note.list") { addingToPlaylist = true }
             Menu("Sleep Timer", systemImage: "moon") {
                 Button("Off") { player.cancelSleepTimer() }
@@ -249,12 +251,8 @@ struct FullPlayerView: View {
                     ForEach(ReplayGainMode.allCases, id: \.self) { mode in Text(mode.rawValue.capitalized).tag(mode) }
                 }
             }
-            #if os(iOS)
-            if let song = player.currentSong {
-                Button("Go to Album", systemImage: "square.stack") { goToAlbum(song) }
-                Button("Go to Artist", systemImage: "person.crop.circle") { goToArtist(song) }
-            }
-            #endif
+            Button("Go to Album", systemImage: "square.stack") { goToAlbum(song) }
+            Button("Go to Artist", systemImage: "person.crop.circle") { goToArtist(song) }
         } label: { Image(systemName: "ellipsis").frame(minWidth: 44, minHeight: 44) }
             .tint(.primary)
             .accessibilityLabel("More playback options")
@@ -278,6 +276,7 @@ private struct NowPlayingWaveform: View {
             .font(.caption2.monospacedDigit())
             .foregroundStyle(.secondary)
             .accessibilityHidden(true)
+            .padding(.horizontal, 20)
             WaveformScrubber(duration: song.duration, amplitudes: player.currentAmplitude,
                              currentTime: time, seekTime: $seekTime, height: 58,
                              playedColor: .orange, unplayedColor: .white.opacity(0.32),

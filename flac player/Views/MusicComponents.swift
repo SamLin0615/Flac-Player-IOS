@@ -102,7 +102,6 @@ struct CollectionPlaybackHeader: View {
     @Environment(FLACPlayer.self) private var player
     @Environment(\.dynamicTypeSize) private var typeSize
     let songs: [Song]
-    var showsSummary = true
 
     var body: some View {
         VStack(spacing: 8) {
@@ -116,10 +115,8 @@ struct CollectionPlaybackHeader: View {
                 }
             }
             .buttonStyle(.borderedProminent).buttonBorderShape(.capsule).disabled(songs.isEmpty)
-            if showsSummary {
-                Text("\(songs.count) songs · \(MusicFormatting.duration(songs.reduce(0) { $0 + $1.duration }))")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
+            Text("\(songs.count) songs · \(MusicFormatting.duration(songs.reduce(0) { $0 + $1.duration }))")
+                .font(.caption).foregroundStyle(.secondary)
         }.padding(.vertical, 8)
     }
 }

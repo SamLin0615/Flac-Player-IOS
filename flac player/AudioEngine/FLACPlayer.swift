@@ -1140,7 +1140,8 @@ final class FLACPlayer {
     func jump(toQueueIndex index: Int) { requireMain(); guard queue.indices.contains(index) else { return }; prepare(index: index, autoplay: true, debounce: true) }
 
     #if os(iOS)
-    func swipePreview(forward: Bool) -> Song? {
+    func swipePreview(forward: Bool, usesPreviousSemantics: Bool = false) -> Song? {
+        if !forward, usesPreviousSemantics, currentTime > 3 { return currentSong }
         guard let index = swipeIndex(forward: forward) else { return nil }
         return resolveSong?(queue[index].id) ?? queue[index]
     }
