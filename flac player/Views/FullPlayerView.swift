@@ -114,7 +114,7 @@ struct FullPlayerView: View {
                         .simultaneousGesture(playerDrag(.grabber))
 
                         if !showingLyrics {
-                            playerArtwork(width: width, availableHeight: max(0, geometry.size.height - (typeSize.isAccessibilitySize ? 340 : 256)))
+                            playerArtwork(width: width, availableHeight: max(0, geometry.size.height - (typeSize.isAccessibilitySize ? 420 : 280)))
                         }
                         metadata(song).padding(.horizontal, 20)
                         if showingLyrics {
@@ -126,7 +126,7 @@ struct FullPlayerView: View {
                         } else {
                             Spacer(minLength: 0)
                         }
-                        NowPlayingWaveform(song: song).id(song.id)
+                        NowPlayingWaveform(song: song, onDismiss: { dismiss() }).id(song.id)
                         bottomBar(song)
                     }
                     .padding(.bottom, 4)
@@ -206,17 +206,16 @@ struct FullPlayerView: View {
 
     private func playerArtwork(width: CGFloat, availableHeight: CGFloat) -> some View {
         let maximum = max(0, min(width - 32, availableHeight))
-        let artworkSize = maximum * (player.isPlaying ? 1 : 0.85)
         let offset = drag.horizontal
         let step = maximum + 24
         return ZStack {
             if offset != 0, let preview = drag.preview {
-                PreviewAlbumArt(song: preview) { artwork in albumImage(artwork, size: artworkSize) }
+                PreviewAlbumArt(song: preview) { artwork in albumImage(artwork, size: maximum) }
                     .id(preview.id).offset(x: offset + (offset < 0 ? step : -step))
                     .accessibilityHidden(true)
                     .allowsHitTesting(false)
             }
-            albumImage(player.currentArtwork, size: artworkSize)
+            albumImage(player.currentArtwork, size: maximum)
             .contentShape(Rectangle())
             .accessibilityElement(children: .ignore)
             .accessibilityAddTraits(.isButton)
@@ -230,7 +229,7 @@ struct FullPlayerView: View {
             })
             .offset(x: offset)
         }
-        .frame(width: width)
+        .frame(width: width, height: maximum)
     }
 
     private func albumImage(_ artwork: CGImage?, size: CGFloat) -> some View {
@@ -244,6 +243,7 @@ struct FullPlayerView: View {
         .frame(width: size, height: size)
         .clipShape(RoundedRectangle(cornerRadius: player.isPlaying ? 14 : 22))
         .shadow(color: .black.opacity(0.35), radius: 20, y: 8)
+        .scaleEffect(player.isPlaying ? 1 : 0.85, anchor: .center)
         .animation(.spring(response: 0.38, dampingFraction: 0.8), value: player.isPlaying)
     }
 
@@ -318,6 +318,7 @@ private struct NowPlayingWaveform: View {
     @Environment(FLACPlayer.self) private var player
     @State private var seekTime: TimeInterval?
     let song: Song
+    let onDismiss: () -> Void
 
     var body: some View {
         let range = PlaybackSeekRange(duration: song.duration)
@@ -335,7 +336,7 @@ private struct NowPlayingWaveform: View {
             WaveformScrubber(duration: song.duration, amplitudes: player.currentAmplitude,
                              currentTime: time, seekTime: $seekTime, height: 58,
                              playedColor: .orange, unplayedColor: .white.opacity(0.32),
-                             drawsReflection: true) { player.seek(to: $0) }
+                             drawsReflection: true, onDismiss: onDismiss) { player.seek(to: $0) }
         }
     }
 }
@@ -381,7 +382,12 @@ struct WaveformScrubber: View {
     var unplayedColor: Color = .secondary.opacity(0.25)
     var minimumHitHeight: CGFloat = 0
     var drawsReflection = false
+    var onDismiss: (() -> Void)? = nil
     let onSeek: (TimeInterval) -> Void
+    #if os(iOS)
+    @GestureState private var scrubPolicy: PlayerDragPolicy?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    #endif
     private var range: PlaybackSeekRange { PlaybackSeekRange(duration: duration) }
 
     private var bars: [Float] {
@@ -396,21 +402,27 @@ struct WaveformScrubber: View {
     }
 
     var body: some View {
+        #if os(iOS)
+        if drawsReflection {
+            touchWaveform.accessibilityRepresentation { accessibleSlider }
+        } else {
+            compactWaveform.accessibilityRepresentation { accessibleSlider }
+        }
+        #else
+        compactWaveform.accessibilityRepresentation { accessibleSlider }
+        #endif
+    }
+
+    private var compactWaveform: some View {
         GeometryReader { geometry in
             let progress = range.fraction(at: currentTime)
-            Group {
-                if drawsReflection {
-                    reflectedBars(progress: progress)
-                } else {
-                    let values = bars
-                    HStack(alignment: .center, spacing: 2) {
-                        ForEach(values.indices, id: \.self) { index in
-                            RoundedRectangle(cornerRadius: 2)
-                                .fill(Double(index) / Double(values.count) <= progress ? playedColor : unplayedColor)
-                                .frame(maxWidth: .infinity)
-                                .frame(height: max(4, CGFloat(values[index]) * (height - 4)))
-                        }
-                    }
+            let values = bars
+            HStack(alignment: .center, spacing: 2) {
+                ForEach(values.indices, id: \.self) { index in
+                    RoundedRectangle(cornerRadius: 2)
+                        .fill(Double(index) / Double(values.count) <= progress ? playedColor : unplayedColor)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: max(4, CGFloat(values[index]) * (height - 4)))
                 }
             }
             .frame(height: max(height, minimumHitHeight)).contentShape(Rectangle())
@@ -422,28 +434,86 @@ struct WaveformScrubber: View {
                 })
         }
         .frame(height: max(height, minimumHitHeight))
-        .accessibilityRepresentation {
-            Slider(value: Binding(get: { range.clamp(currentTime) }, set: { onSeek(range.clamp($0)) }),
-                   in: 0...(range.duration > 0 ? range.duration : 1)) {
-                Text("Playback position")
-            }
-            .disabled(range.duration == 0)
-            .accessibilityValue("\(MusicFormatting.duration(range.clamp(currentTime))) of \(MusicFormatting.duration(range.duration))")
-        }
     }
 
-    private func reflectedBars(progress: Double) -> some View {
+    private var accessibleSlider: some View {
+        Slider(value: Binding(get: { range.clamp(currentTime) }, set: { onSeek(range.clamp($0)) }),
+               in: 0...(range.duration > 0 ? range.duration : 1)) {
+            Text("Playback position")
+        }
+        .disabled(range.duration == 0)
+        .accessibilityValue("\(MusicFormatting.duration(range.clamp(currentTime))) of \(MusicFormatting.duration(range.duration))")
+    }
+
+    #if os(iOS)
+    private var touchWaveform: some View {
+        GeometryReader { geometry in
+            let width = geometry.size.width
+            ZStack {
+                if amplitudes.isEmpty {
+                    reflectedBars(progress: 0, placeholder: true)
+                        .transition(.opacity)
+                } else {
+                    reflectedBars(progress: range.fraction(at: currentTime), placeholder: false)
+                        .transition(.opacity)
+                }
+            }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.28), value: amplitudes.isEmpty)
+            .frame(height: height)
+            .padding(.vertical, 12)
+            .overlay(alignment: .topLeading) {
+                if let seekTime {
+                    Text(MusicFormatting.duration(seekTime))
+                        .font(.caption2.monospacedDigit())
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(.regularMaterial, in: Capsule())
+                        .position(x: min(max(32, width * range.fraction(at: seekTime)), max(32, width - 32)), y: 8)
+                        .allowsHitTesting(false)
+                }
+            }
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0)
+                .updating($scrubPolicy) { value, state, _ in
+                    state = updatingPolicy(state, for: value)
+                }
+                .onChanged { value in
+                    guard updatingPolicy(scrubPolicy, for: value).axis == .horizontal else { return }
+                    if seekTime == nil { UIImpactFeedbackGenerator(style: .light).impactOccurred() }
+                    seekTime = position(value.location.x, width: width)
+                }
+                .onEnded { value in
+                    let policy = updatingPolicy(scrubPolicy, for: value)
+                    if policy.isWaveformSeek { onSeek(position(value.location.x, width: width)) }
+                    else if policy.action(surface: .waveform, x: value.translation.width, y: value.translation.height,
+                                          verticalVelocity: value.velocity.height) == .dismiss { onDismiss?() }
+                    seekTime = nil
+                })
+            .onChange(of: scrubPolicy != nil) { _, active in
+                if !active { seekTime = nil }
+            }
+        }
+        .frame(height: height + 24)
+    }
+
+    private func updatingPolicy(_ previous: PlayerDragPolicy?, for value: DragGesture.Value) -> PlayerDragPolicy {
+        var policy = previous ?? PlayerDragPolicy()
+        policy.update(x: value.translation.width, y: value.translation.height, lockDistance: 4)
+        return policy
+    }
+
+    private func reflectedBars(progress: Double, placeholder: Bool) -> some View {
         Canvas { context, size in
-            let count = amplitudes.isEmpty ? 120 : amplitudes.count
+            let count = placeholder ? 120 : amplitudes.count
             let step = size.width / CGFloat(count)
             let baseline = size.height * 0.72
             let width = step * 0.72
             for index in 0..<count {
-                let sample = amplitudes.isEmpty ? 0.12 : amplitudes[index]
+                let sample = placeholder ? Float(0.10 + 0.04 * sin(Double(index) * 0.27)) : amplitudes[index]
                 let level = sample.isFinite ? CGFloat(min(1, max(0, sample))) : 0
                 let barHeight = max(2, level * baseline)
                 let x = step * CGFloat(index)
-                let color = (Double(index) + 0.5) / Double(count) <= progress ? playedColor : unplayedColor
+                let color = placeholder ? unplayedColor.opacity(0.55)
+                    : ((Double(index) + 0.5) / Double(count) <= progress ? playedColor : unplayedColor)
                 let bar = CGRect(x: x, y: baseline - barHeight, width: width, height: barHeight)
                 context.fill(Path(bar), with: .color(color))
                 let reflection = CGRect(x: x, y: baseline + 1, width: width, height: barHeight * 0.35)
@@ -454,6 +524,7 @@ struct WaveformScrubber: View {
             }
         }
     }
+    #endif
 
     private func position(_ x: CGFloat, width: CGFloat) -> TimeInterval {
         range.clamp(Double(x / max(1, width)) * range.duration)

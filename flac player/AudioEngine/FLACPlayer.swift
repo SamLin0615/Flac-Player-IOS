@@ -1866,7 +1866,11 @@ final class FLACPlayer {
         let request = WaveformRequest(song)
         guard currentAmplitude.isEmpty, pendingWaveforms.insert(request).inserted else { return }
         waveformQueue.async { [weak self] in
+            #if os(iOS)
+            let data = AmplitudeEngine.compute(for: song.url, rms: true)
+            #else
             let data = AmplitudeEngine.compute(for: song.url)
+            #endif
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.pendingWaveforms.remove(request)

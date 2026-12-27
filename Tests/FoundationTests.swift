@@ -3,8 +3,48 @@ import CoreGraphics
 import ImageIO
 import Synchronization
 import XCTest
+import AVFAudio
 
 final class FoundationTests: XCTestCase {
+    func testRMSWaveformDistinguishesEqualPeakSectionsAndHandlesSilence() throws {
+        let folder = try makeArtworkTestFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let url = folder.appendingPathComponent("envelope.caf")
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 1))
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 48))
+        buffer.frameLength = 48
+        let samples = try XCTUnwrap(buffer.floatChannelData)[0]
+        for i in 0..<48 { samples[i] = (i == 0 || (16..<32).contains(i)) ? 1 : 0 }
+        do {
+            let file = try AVAudioFile(forWriting: url, settings: format.settings)
+            try file.write(from: buffer)
+        }
+        XCTAssertEqual(AmplitudeEngine.compute(for: url, bins: 3, rms: true), [0.5, 1, 0.08])
+        XCTAssertEqual(AmplitudeEngine.compute(for: url, bins: 3), [1, 1, 0])
+        XCTAssertTrue(AmplitudeEngine.compute(for: url, bins: 0, rms: true).isEmpty)
+        XCTAssertTrue(AmplitudeEngine.compute(for: folder.appendingPathComponent("missing.caf"), rms: true).isEmpty)
+    }
+
+    func testWaveformScrubAndDismissDoNotTogglePlayback() {
+        var tap = PlayerDragPolicy()
+        tap.update(x: 1, y: 1, lockDistance: 4)
+        XCTAssertTrue(tap.isWaveformSeek)
+        XCTAssertFalse(tap.isArtworkTap(surface: .waveform, duration: 0.1))
+
+        var scrub = PlayerDragPolicy()
+        scrub.update(x: 4, y: 0, lockDistance: 4)
+        scrub.update(x: 25, y: 75, lockDistance: 4)
+        XCTAssertTrue(scrub.isWaveformSeek)
+        XCTAssertFalse(scrub.isArtworkTap(surface: .waveform, duration: 0.1))
+        XCTAssertNil(scrub.action(surface: .waveform, x: 25, y: 75, verticalVelocity: 1000))
+
+        var dismiss = PlayerDragPolicy()
+        dismiss.update(x: 0, y: 75, lockDistance: 4)
+        XCTAssertFalse(dismiss.isWaveformSeek)
+        XCTAssertFalse(dismiss.isArtworkTap(surface: .waveform, duration: 0.1))
+        XCTAssertEqual(dismiss.action(surface: .waveform, x: 0, y: 75, verticalVelocity: 0), .dismiss)
+    }
+
     func testSongsSectionsFollowAlbumArtistYearTitleDiscAndTrack() throws {
         let base = try makeArtworkTestFolder()
         defer { try? FileManager.default.removeItem(at: base) }

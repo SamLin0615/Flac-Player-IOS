@@ -75,7 +75,11 @@ class MusicLibrary {
         let storage = support
         #endif
         playlistsURL = storage.appendingPathComponent("playlists.json")
+        #if os(iOS)
+        cacheURL = storage.appendingPathComponent("amplitudeCache.rms.v1.json")
+        #else
         cacheURL = storage.appendingPathComponent("amplitudeCache.v2.json")
+        #endif
         statsURL = storage.appendingPathComponent("playStats.json")
         indexURL = support.appendingPathComponent("library-index.v1.json")
         folders = folderStore.folders
@@ -84,8 +88,10 @@ class MusicLibrary {
            let decoded = try? JSONDecoder().decode([String: [Float]].self, from: data) { amplitudeCache = decoded }
         if let data = try? Data(contentsOf: statsURL),
            let decoded = try? JSONDecoder().decode([String: PlayStats].self, from: data) { playStats = decoded }
+        #if os(macOS)
         if let data = try? Data(contentsOf: storage.appendingPathComponent("amplitudeCache.json")),
            let decoded = try? JSONDecoder().decode([String: [Float]].self, from: data) { legacyCache = decoded }
+        #endif
         if let data = try? Data(contentsOf: indexURL),
            let decoded = try? JSONDecoder().decode([Song].self, from: data) {
             let roots = rootsByID()
