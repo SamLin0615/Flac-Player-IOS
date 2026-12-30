@@ -367,6 +367,10 @@ final class FLACPlayer {
     private var headphoneEQ: HeadphoneEQ?
     private let presetWatcher = PresetFolderWatcher()
     private var presetLoad: Task<Void, Never>?
+    #if os(iOS)
+    private let presetImportQueue = DispatchQueue(label: "flac.eq-preset-import", qos: .utility)
+    private(set) var presetImportIssues: [HeadphoneEQ.TextImport.Issue] = []
+    #endif
     private var headphoneEQCatalogKey: String?
     private var headphoneEQChoices: [String: HeadphoneEQ.Choice] =
         UserDefaults.standard.data(forKey: "HeadphoneEQChoices").flatMap {
@@ -747,21 +751,23 @@ final class FLACPlayer {
     }
 
     private func watchPresetFolders() {
+        presetWatcher.stop()
         let library = presetLibraryFolder
         #if os(macOS)
         let onlyEQ: URL? = headphoneEQFolder
-        #else
-        let onlyEQ: URL? = nil
-        do { try FileManager.default.createDirectory(at: library, withIntermediateDirectories: true) }
-        catch { headphoneEQError = "Couldn’t create EQ Presets: \(error.localizedDescription)" }
-        #endif
-        presetWatcher.stop()
         presetWatcher.watch([library, onlyEQ].compactMap { $0 }) { [weak self] in
             self?.loadPresetFolders(library: library, onlyEQ: onlyEQ)
         }
         loadPresetFolders(library: library, onlyEQ: onlyEQ)
+        #else
+        presetWatcher.watch([library], shallow: [.documentsDirectory]) { [weak self] in
+            self?.loadImportedPresets()
+        }
+        loadImportedPresets()
+        #endif
     }
 
+    #if os(macOS)
     private func loadPresetFolders(library: URL, onlyEQ: URL?) {
         presetLoad?.cancel()
         presetLoad = Task { [weak self] in
@@ -784,6 +790,55 @@ final class FLACPlayer {
             self.refreshHeadphoneEQSelection(rebuildCatalog: true)
         }
     }
+    #else
+    private func loadImportedPresets() {
+        presetLoad?.cancel()
+        presetLoad = Task { [weak self] in
+            guard let self else { return }
+            let result = await presetImportWork { importer in Result { try importer.scan() } }
+            guard !Task.isCancelled else { return }
+            applyPresetScan(result)
+        }
+    }
+
+    private func presetImportWork<T: Sendable>(_ work: @escaping @Sendable (HeadphoneEQ.TextImport) -> T) async -> T {
+        await withCheckedContinuation { continuation in
+            presetImportQueue.async {
+                continuation.resume(returning: work(HeadphoneEQ.TextImport(documents: .documentsDirectory)))
+            }
+        }
+    }
+
+    private func applyPresetScan(_ result: Result<HeadphoneEQ.TextImport.Scan, Error>) {
+        switch result {
+        case .success(let scan):
+            presetImportIssues = scan.issues
+            headphoneEQ = try? HeadphoneEQ(textGroups: scan.groups)
+            headphoneEQError = nil
+            refreshHeadphoneEQSelection(rebuildCatalog: true)
+        case .failure(let error):
+            headphoneEQError = "Couldn’t read EQ Presets: \(error.localizedDescription)"
+        }
+    }
+
+    func importTextPresets(_ urls: [URL], openedDocument: Bool = false) async -> HeadphoneEQ.TextImport.Summary {
+        let (summary, scan) = await presetImportWork { importer in
+            let summary = importer.importFiles(urls, preserveInvalid: openedDocument)
+            return (summary, Result { try importer.scan() })
+        }
+        applyPresetScan(scan)
+        return summary
+    }
+
+    func assignTextPreset(_ file: URL, to headphone: String) async throws -> URL {
+        let (assignment, scan) = await presetImportWork { importer in
+            let assignment = Result { try importer.assign(file, to: headphone) }
+            return (assignment, Result { try importer.scan() })
+        }
+        applyPresetScan(scan)
+        return try assignment.get()
+    }
+    #endif
 
     var headphoneEQGroupID: String? {
         if let uid = headphoneEQRoute?.uid, let id = headphoneEQChoices[uid]?.groupID { return id }

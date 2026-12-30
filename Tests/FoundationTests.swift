@@ -211,6 +211,82 @@ final class FoundationTests: XCTestCase {
         XCTAssertTrue(endgame.preset.renderedBands.contains { $0.type == .peaking })
     }
 
+    func testTextPresetScanMovesPrefixedDropsAndAllowsAssignment() throws {
+        try withPresetImport { importer in
+            let rootDrop = importer.root.appendingPathComponent("HD 600 · Warm.txt")
+            let documentsDrop = importer.documents.appendingPathComponent("HD 600 · Bright.TXT")
+            let loose = importer.documents.appendingPathComponent("Reference.txt")
+            let invalid = importer.root.appendingPathComponent("HD 600 · Invalid.txt")
+            for file in [rootDrop, documentsDrop, loose] { try importAPO.write(to: file, atomically: true, encoding: .utf8) }
+            try "Preamp: -8 dB".write(to: invalid, atomically: true, encoding: .utf8)
+            let scan = try importer.scan()
+            let names = scan.groups.flatMap(\.presets).map(\.preset.name)
+            XCTAssertEqual(Set(names), ["Warm", "Bright"])
+            for file in [rootDrop, documentsDrop] { XCTAssertFalse(FileManager.default.fileExists(atPath: file.path)) }
+            XCTAssertTrue(FileManager.default.fileExists(atPath: importer.root.appending(path: "HD 600/Bright.txt").path))
+            XCTAssertEqual(scan.issues.filter { $0.reason == nil }.map(\.file.lastPathComponent), [loose.lastPathComponent])
+            XCTAssertEqual(scan.issues.first { $0.file.lastPathComponent == invalid.lastPathComponent }?.reason, "No valid Equalizer APO filters")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: invalid.path))
+            let moved = try importer.assign(loose, to: "HD 600")
+            XCTAssertEqual(moved.lastPathComponent, "Reference.txt")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: importer.root.appending(path: "HD 600/Reference.txt").path))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: loose.path))
+            XCTAssertEqual(try importer.scan().groups.first?.presets.count, 3)
+        }
+    }
+
+    func testTextPresetDecodingAndNoFilters() throws {
+        let cases: [(String.Encoding, [UInt8])] = [
+            (.utf8, []), (.utf8, [0xEF, 0xBB, 0xBF]),
+            (.utf16LittleEndian, []), (.utf16LittleEndian, [0xFF, 0xFE]),
+            (.utf16BigEndian, []), (.utf16BigEndian, [0xFE, 0xFF])
+        ]
+        for (encoding, bom) in cases {
+            let data = Data(bom) + (try XCTUnwrap(importAPO.data(using: encoding)))
+            let preset = try HeadphoneEQ.TextImport.parse(data, name: "Test")
+            XCTAssertEqual(preset.renderedBands.count, 1)
+            XCTAssertEqual(preset.preampDB, -8)
+        }
+        XCTAssertThrowsError(try HeadphoneEQ.TextImport.parse(Data(), name: "Empty"))
+    }
+
+    func testTextPresetImportSummaryDuplicatesAndFilesPreserved() throws {
+        try withPresetImport { importer in
+            let source = importer.documents.appendingPathComponent("Source")
+            let headphone = source.appendingPathComponent("K371")
+            try FileManager.default.createDirectory(at: headphone, withIntermediateDirectories: true)
+            let valid = headphone.appendingPathComponent("Neutral.txt")
+            let duplicate = headphone.appendingPathComponent("K371 · neutral.txt")
+            let invalid = headphone.appendingPathComponent("Broken.txt")
+            let loose = source.appendingPathComponent("Unsorted.txt")
+            let prefixed = source.appendingPathComponent("HD 600 · Bright.txt")
+            for file in [valid, duplicate, loose, prefixed] { try importAPO.write(to: file, atomically: true, encoding: .utf8) }
+            try "notes".write(to: invalid, atomically: true, encoding: .utf8)
+            let summary = importer.importFiles([prefixed, headphone, loose])
+            XCTAssertEqual(summary.imported.count, 2)
+            XCTAssertEqual(summary.unassigned.count, 1)
+            XCTAssertEqual(summary.skipped.count, 2)
+            XCTAssertEqual(Set(summary.skipped.compactMap(\.reason)), ["Duplicate preset name", "No valid Equalizer APO filters"])
+            XCTAssertTrue(FileManager.default.fileExists(atPath: invalid.path))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: valid.path))
+            let scan = try importer.scan()
+            XCTAssertEqual(scan.groups.first(where: { $0.name == "K371" })?.presets.count, 1)
+            XCTAssertEqual(scan.issues.filter { $0.reason == nil }.map { $0.file.lastPathComponent }, ["Unsorted.txt"])
+            XCTAssertTrue(importer.importFiles([]).imported.isEmpty)
+        }
+    }
+
+    private var importAPO: String { "Preamp: -8 dB\r\nFilter 1: ON PK Fc 1000 Hz Gain -2 dB Q 1\r\n" }
+
+    private func withPresetImport(_ work: (HeadphoneEQ.TextImport) throws -> Void) throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let importer = HeadphoneEQ.TextImport(documents: folder)
+        try FileManager.default.createDirectory(at: importer.root, withIntermediateDirectories: true)
+        try work(importer)
+    }
+
     func testPresetLibraryGroupingMergeAndRememberedChoice() throws {
         let fm = FileManager.default
         let folder = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)

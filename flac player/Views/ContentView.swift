@@ -6,6 +6,8 @@ struct ContentView: View {
     @Environment(FLACPlayer.self) private var player
     @ScaledMetric(relativeTo: .subheadline) private var accessoryClearance: CGFloat = 56
     @State private var showingPlayer = false
+    @State private var showingOpenedPreset = false
+    @State private var openedPreset: HeadphoneEQ.TextImport.Summary?
     @State private var tab: Page = .songs
     @State private var libraryPath: [Destination] = []
 
@@ -47,7 +49,9 @@ struct ContentView: View {
             MiniPlayerView { showingPlayer = true }
         }
         .tabBarMinimizeBehavior(.onScrollDown)
-        .fullScreenCover(isPresented: $showingPlayer) {
+        .fullScreenCover(isPresented: $showingPlayer, onDismiss: {
+            if openedPreset != nil { showingOpenedPreset = true }
+        }) {
             FullPlayerView(goToAlbum: { song in
                 if let album = library.albums.first(where: { $0.songs.contains(song) }) {
                     show(.album(album.id))
@@ -55,6 +59,17 @@ struct ContentView: View {
             }, goToArtist: { song in
                 show(.artist(library.artists.contains(song.artist) ? song.artist : song.albumArtist))
             })
+        }
+        .onOpenURL { url in
+            guard url.isFileURL, url.pathExtension.lowercased() == "txt" else { return }
+            Task {
+                openedPreset = await player.importTextPresets([url], openedDocument: true)
+                if showingPlayer { showingPlayer = false }
+                else { showingOpenedPreset = true }
+            }
+        }
+        .sheet(isPresented: $showingOpenedPreset, onDismiss: { openedPreset = nil }) {
+            EQPresetBrowser(openedImport: openedPreset).playerSheetIndicator()
         }
     }
 

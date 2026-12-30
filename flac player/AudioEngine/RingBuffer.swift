@@ -42,13 +42,19 @@ enum AudioLog {
     #endif
 }
 
-#if os(iOS) && DEBUG
+#if os(iOS)
 enum AudioABTest: String, CaseIterable, Identifiable {
     case routePicker, signalPathQueries, nowPlayingUpdates, waveform, playerBlur
 
     var id: Self { self }
     var key: String { "AudioABTest.\(rawValue)" }
-    var disabled: Bool { UserDefaults.standard.bool(forKey: key) }
+    var disabled: Bool {
+        #if DEBUG
+        UserDefaults.standard.bool(forKey: key)
+        #else
+        false
+        #endif
+    }
 
     var label: String {
         switch self {

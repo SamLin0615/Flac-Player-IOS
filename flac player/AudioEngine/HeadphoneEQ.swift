@@ -221,6 +221,231 @@ struct HeadphoneEQ: Sendable {
         return nameKey(parts.count > 1 ? parts.dropFirst().joined(separator: " · ") : name)
     }
 
+    struct TextImport {
+        let documents: URL
+        var root: URL { documents.appendingPathComponent("EQ Presets", isDirectory: true) }
+
+        init(documents: URL) {
+            self.documents = documents.resolvingSymlinksInPath()
+        }
+
+        struct Issue: Identifiable, Sendable {
+            let file: URL
+            let reason: String?
+            var id: URL { file }
+        }
+
+        struct Summary: Sendable {
+            var imported: [URL] = []
+            var unassigned: [URL] = []
+            var skipped: [Issue] = []
+        }
+
+        struct Scan: Sendable {
+            var groups: [Group] = []
+            var issues: [Issue] = []
+        }
+
+        enum Failure: LocalizedError {
+            case encoding, filters, duplicate, name
+            var errorDescription: String? {
+                switch self {
+                case .encoding: "Unsupported text encoding"
+                case .filters: "No valid Equalizer APO filters"
+                case .duplicate: "Duplicate preset name"
+                case .name: "Invalid headphone or preset name"
+                }
+            }
+        }
+
+        private let fm = FileManager.default
+        private static let keys: Set<URLResourceKey> = [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey]
+
+        static func parse(_ data: Data, name: String, id: UUID = UUID()) throws -> Preset {
+            let encodings: [String.Encoding]
+            let payload: Data
+            if data.starts(with: [0xFF, 0xFE]) {
+                encodings = [.utf16LittleEndian]; payload = data.dropFirst(2)
+            } else if data.starts(with: [0xFE, 0xFF]) {
+                encodings = [.utf16BigEndian]; payload = data.dropFirst(2)
+            } else if data.starts(with: [0xEF, 0xBB, 0xBF]) {
+                encodings = [.utf8]; payload = data.dropFirst(3)
+            } else {
+                encodings = data.contains(0) ? [.utf16LittleEndian, .utf16BigEndian] : [.utf8]
+                payload = data
+            }
+            var decoded = false
+            for encoding in encodings {
+                guard let text = String(data: payload, encoding: encoding) else { continue }
+                decoded = true
+                if let preset = parseEqualizerAPO(text, name: name, id: id),
+                   preset.bands?.contains(where: { band in
+                       var enabled = band
+                       enabled.isEnabled = true
+                       return enabled.rendered(strength: 1) != nil
+                   }) == true { return preset }
+            }
+            throw decoded ? Failure.filters : Failure.encoding
+        }
+
+        func scan() throws -> Scan {
+            try prepareRoot()
+            var result = Scan()
+            for parent in [documents, root] {
+                for file in try children(parent) where isText(file) {
+                    let names = Self.names(file)
+                    do {
+                        _ = try Self.parse(Data(contentsOf: file), name: names.preset)
+                        if let headphone = names.headphone {
+                            _ = try store(file, headphone: headphone, preset: names.preset, move: true)
+                        } else {
+                            result.issues.append(Issue(file: file, reason: nil))
+                        }
+                    } catch {
+                        result.issues.append(Issue(file: file, reason: error.localizedDescription))
+                    }
+                }
+            }
+            var groups: [String: Group] = [:]
+            for folder in try children(root) where isDirectory(folder) {
+                let folders = nameKey(folder.lastPathComponent) == "presets"
+                    ? [folder] + (try children(folder)).filter(isDirectory) : [folder]
+                for headphone in folders {
+                    let name = headphoneName(headphone.lastPathComponent)
+                    let id = nameKey(name)
+                    for file in try children(headphone) where isText(file) {
+                        let filename = file.deletingPathExtension().lastPathComponent
+                        let key = presetKey(filename)
+                        do {
+                            let preset = try Self.parse(Data(contentsOf: file), name: filename,
+                                                        id: UUID(stableKey: "EQ Library/\(id)/\(key)"))
+                            guard groups[id]?.presets.contains(where: { $0.id == key }) != true else { throw Failure.duplicate }
+                            groups[id, default: Group(id: id, name: name)].presets.append(
+                                .init(id: key, preset: preset, source: .library, model: nil, deviceKey: nil))
+                        } catch {
+                            result.issues.append(Issue(file: file, reason: error.localizedDescription))
+                        }
+                    }
+                }
+            }
+            result.groups = Array(groups.values)
+            return result
+        }
+
+        func importFiles(_ urls: [URL], preserveInvalid: Bool = false) -> Summary {
+            var summary = Summary()
+            for url in urls {
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                do {
+                    try prepareRoot()
+                    let folder = isDirectory(url)
+                    let entries = folder ? try importEntries(url) : [(url, nil)]
+                    if entries.isEmpty {
+                        summary.skipped.append(.init(file: url, reason: "No text presets found"))
+                    }
+                    for (file, containingFolder) in entries {
+                        do {
+                            guard isText(file) else { throw Failure.encoding }
+                            let names = Self.names(file)
+                            do { _ = try Self.parse(Data(contentsOf: file), name: names.preset) }
+                            catch {
+                                if preserveInvalid { _ = try stage(file) }
+                                throw error
+                            }
+                            if let headphone = names.headphone ?? containingFolder {
+                                summary.imported.append(try store(file, headphone: headphone, preset: names.preset, move: false))
+                            } else {
+                                summary.unassigned.append(try stage(file))
+                            }
+                        } catch {
+                            summary.skipped.append(.init(file: file, reason: error.localizedDescription))
+                        }
+                    }
+                } catch {
+                    summary.skipped.append(.init(file: url, reason: error.localizedDescription))
+                }
+            }
+            return summary
+        }
+
+        func assign(_ file: URL, to headphone: String) throws -> URL {
+            try prepareRoot()
+            let parent = file.deletingLastPathComponent().standardizedFileURL
+            guard parent.path == documents.standardizedFileURL.path || parent.path == root.standardizedFileURL.path,
+                  isText(file) else { throw Failure.name }
+            let preset = Self.names(file).preset
+            _ = try Self.parse(Data(contentsOf: file), name: preset)
+            return try store(file, headphone: headphone, preset: preset, move: true)
+        }
+
+        private func importEntries(_ folder: URL) throws -> [(URL, String?)] {
+            try children(folder).flatMap { file -> [(URL, String?)] in
+                if isDirectory(file) { return try importEntries(file) }
+                return isText(file) ? [(file, headphoneName(folder.lastPathComponent))] : []
+            }
+        }
+
+        private static func names(_ file: URL) -> (headphone: String?, preset: String) {
+            let name = file.deletingPathExtension().lastPathComponent
+            guard let separator = name.range(of: " · ") else { return (nil, name) }
+            let headphone = String(name[..<separator.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let preset = String(name[separator.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            return headphone.isEmpty || preset.isEmpty ? (nil, name) : (headphone, preset)
+        }
+
+        private func stage(_ file: URL) throws -> URL {
+            if file.deletingLastPathComponent().standardizedFileURL.path == root.standardizedFileURL.path { return file }
+            let destination = root.appendingPathComponent(file.lastPathComponent)
+            let key = nameKey(file.lastPathComponent)
+            guard !(try children(root)).contains(where: { nameKey($0.lastPathComponent) == key }) else { throw Failure.duplicate }
+            try fm.copyItem(at: file, to: destination)
+            return destination
+        }
+
+        private func store(_ file: URL, headphone: String, preset: String, move: Bool) throws -> URL {
+            let headphone = headphone.trimmingCharacters(in: .whitespacesAndNewlines)
+            let preset = preset.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard [headphone, preset].allSatisfy({ !$0.isEmpty && !$0.hasPrefix(".") && !$0.contains("/") && !$0.contains("\0") }) else {
+                throw Failure.name
+            }
+            let existing = try children(root).first { nameKey($0.lastPathComponent) == nameKey(headphone) }
+            if let existing, !isDirectory(existing) { throw Failure.name }
+            let folder = existing ?? root.appendingPathComponent(headphone, isDirectory: true)
+            if existing == nil { try fm.createDirectory(at: folder, withIntermediateDirectories: false) }
+            let destination = folder.appendingPathComponent(preset).appendingPathExtension("txt")
+            if destination.standardizedFileURL.path == file.standardizedFileURL.path { throw Failure.duplicate }
+            guard !(try children(folder)).contains(where: {
+                isText($0) && (nameKey($0.deletingPathExtension().lastPathComponent) == nameKey(preset) ||
+                               presetKey($0.deletingPathExtension().lastPathComponent) == nameKey(preset))
+            }) else { throw Failure.duplicate }
+            if move { try fm.moveItem(at: file, to: destination) }
+            else { try fm.copyItem(at: file, to: destination) }
+            return destination
+        }
+
+        private func prepareRoot() throws {
+            try fm.createDirectory(at: root, withIntermediateDirectories: true)
+            guard isDirectory(root) else { throw Failure.name }
+        }
+
+        private func children(_ url: URL) throws -> [URL] {
+            try fm.contentsOfDirectory(at: url, includingPropertiesForKeys: Array(Self.keys), options: .skipsHiddenFiles)
+                .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        }
+
+        private func isDirectory(_ url: URL) -> Bool {
+            guard let values = try? url.resourceValues(forKeys: Self.keys) else { return false }
+            return values.isDirectory == true && values.isSymbolicLink != true
+        }
+
+        private func isText(_ url: URL) -> Bool {
+            guard url.pathExtension.lowercased() == "txt",
+                  let values = try? url.resourceValues(forKeys: Self.keys) else { return false }
+            return values.isRegularFile == true && values.isSymbolicLink != true
+        }
+    }
+
     func catalog(for key: String) -> [Group] {
         var groups: [String: Group] = [:]
         var assigned = Set<UUID>()

@@ -7,12 +7,21 @@ final class PresetFolderWatcher {
     private var pending: Task<Void, Never>?
     private var generation = 0
 
-    func watch(_ roots: [URL], changed: @escaping @MainActor () -> Void) {
+    func watch(_ roots: [URL], shallow: [URL] = [], changed: @escaping @MainActor () -> Void) {
         generation += 1
         let generation = generation
         var paths = Set<URL>()
         let manager = FileManager.default
         let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey]
+        for root in shallow {
+            paths.insert(root)
+            let files = (try? manager.contentsOfDirectory(at: root, includingPropertiesForKeys: keys,
+                                                         options: .skipsHiddenFiles)) ?? []
+            for file in files where file.pathExtension.lowercased() == "txt" {
+                if let values = try? file.resourceValues(forKeys: Set(keys)),
+                   values.isDirectory == false, values.isSymbolicLink != true { paths.insert(file) }
+            }
+        }
         for root in roots {
             var ancestor = root.deletingLastPathComponent()
             while !manager.fileExists(atPath: ancestor.path), ancestor.path != "/" {
@@ -39,7 +48,7 @@ final class PresetFolderWatcher {
             source.setEventHandler { [weak self] in
                 Task { @MainActor [weak self] in
                     guard let self, self.generation == generation else { return }
-                    self.schedule(roots, changed: changed)
+                    self.schedule(roots, shallow: shallow, changed: changed)
                 }
             }
             source.resume()
@@ -49,12 +58,12 @@ final class PresetFolderWatcher {
         sources = fresh
     }
 
-    private func schedule(_ roots: [URL], changed: @escaping @MainActor () -> Void) {
+    private func schedule(_ roots: [URL], shallow: [URL], changed: @escaping @MainActor () -> Void) {
         pending?.cancel()
         pending = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
             guard let self, !Task.isCancelled else { return }
-            self.watch(roots, changed: changed)
+            self.watch(roots, shallow: shallow, changed: changed)
             changed()
         }
     }
