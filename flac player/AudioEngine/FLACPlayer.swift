@@ -66,6 +66,10 @@ private final class PlaybackContext: @unchecked Sendable {
     private var decodedFrames = 0
     private var eqTransitionFrames = 0
     private var heartbeatFrames: Int64 = 0
+    private var callbackCost = CallbackCost()
+    private var stallCount: Int64 = 0
+    private var diagnosticsEnabled = false
+    let ioBufferDuration = Atomic<Double>(0)
     private let secondsPerHostTick: Double
     private let timingGeneration = Atomic<UInt64>(0)
     private var observedTimingGeneration: UInt64 = 0
@@ -82,33 +86,58 @@ private final class PlaybackContext: @unchecked Sendable {
             timing = RenderTimestampContinuity()
             stalls = RenderStallTracker()
             observedTimingGeneration = generation
+            callbackCost = CallbackCost()
+            resetStepDetectors()
+        }
+        let diagnostics = AudioDiagnostics.enabled.load(ordering: .relaxed)
+        if diagnostics != diagnosticsEnabled {
+            diagnosticsEnabled = diagnostics
+            resetStepDetectors()
+        }
+        if diagnostics && !loggedScheduling {
             let thread = pthread_mach_thread_np(pthread_self())
             renderEvents.record(.ioThreadScheduling, position: position, value: Int64(thread))
+            loggedScheduling = true
         }
         let result = timing.inspect(
             sampleTime: timestamp.mFlags.contains(.sampleTimeValid) ? timestamp.mSampleTime : nil,
             hostTime: timestamp.mFlags.contains(.hostTimeValid) ? timestamp.mHostTime : nil,
             frames: frames, rate: renderRate ?? sampleRate, secondsPerTick: secondsPerHostTick)
-        if result.gap != 0 {
+        if diagnostics, result.gap != 0 {
             renderEvents.record(.sampleTimeGap, position: position, measurement: result.gap, hostTime: entry)
         }
-        if let interval = result.lateInterval {
+        if diagnostics, let interval = result.lateInterval {
             renderEvents.record(.hostTimeDeviation, position: position, measurement: interval, reference: result.expected,
                                 hostTime: entry)
         }
         if let stall = stalls.inspect(entry: entry, frames: frames, rate: renderRate ?? sampleRate,
                                       secondsPerTick: secondsPerHostTick, sampleGap: result.gap) {
+            stallCount += 1
             renderEvents.record(.ioStall, position: position, measurement: stall.wallGap,
                                 reference: secondsPerHostTick, entryHostTime: stall.start, lostFrames: stall.lostFrames)
         }
     }
+    private var loggedScheduling = false
+
+    private func resetStepDetectors() {
+        heartbeatFrames = 0
+        loggedScheduling = false
+        stepDetectors.update(repeating: SampleStepDetector(), count: channels)
+    }
 
     func recordCallbackDuration(entry: UInt64, exit: UInt64, frames: UInt32) {
-        let bufferDuration = Double(frames) / (renderRate ?? sampleRate)
-        guard let duration = slowRenderDuration(entry: entry, exit: exit, secondsPerTick: secondsPerHostTick,
-                                                bufferDuration: bufferDuration) else { return }
-        renderEvents.record(.slowCallback, position: position, measurement: duration, reference: bufferDuration,
-                            hostTime: exit, entryHostTime: entry)
+        let rate = renderRate ?? sampleRate
+        let bufferDuration = Double(frames) / rate
+        let duration = Double(exit &- entry) * secondsPerHostTick
+        callbackCost.record(duration: duration, frames: frames, rate: rate)
+        if diagnosticsEnabled, let slow = slowRenderDuration(entry: entry, exit: exit, secondsPerTick: secondsPerHostTick,
+                                                             bufferDuration: bufferDuration) {
+            renderEvents.record(.slowCallback, position: position, measurement: slow, reference: bufferDuration,
+                                hostTime: exit, entryHostTime: entry)
+        }
+        if callbackCost.frames >= Int64(rate * 5) {
+            recordDetectorHeartbeat(position: position, rate: rate)
+        }
     }
     #endif
 
@@ -161,24 +190,29 @@ private final class PlaybackContext: @unchecked Sendable {
             renderEvents.record(.fadeCompleted, position: position, value: fade)
         }
         #if os(iOS)
-        inspectOutput(frames: frames, position: position)
-        recordDetectorHeartbeat(frames: frames, position: position)
+        if diagnosticsEnabled {
+            inspectOutput(frames: frames, position: position)
+            heartbeatFrames += Int64(frames)
+        }
         #endif
     }
 
     #if os(iOS)
-    private func recordDetectorHeartbeat(frames: Int, position: Double) {
-        heartbeatFrames += Int64(frames)
-        guard heartbeatFrames >= Int64((renderRate ?? sampleRate) * 5) else { return }
+    private func recordDetectorHeartbeat(position: Double, rate: Double) {
         var ratio = 0.0
         var difference: Float?
-        for channel in 0..<channels {
-            let window = stepDetectors[channel].takeWindow()
-            ratio = max(ratio, window.ratio)
-            if let step = window.difference { difference = max(difference ?? step, step) }
+        if diagnosticsEnabled {
+            for channel in 0..<channels {
+                let window = stepDetectors[channel].takeWindow()
+                ratio = max(ratio, window.ratio)
+                if let step = window.difference { difference = max(difference ?? step, step) }
+            }
         }
         renderEvents.record(.detectorHeartbeat, position: position, value: heartbeatFrames,
-                            measurement: ratio, reference: Double(difference ?? 0))
+                            measurement: ratio, reference: Double(difference ?? 0),
+                            cost: callbackCost.snapshot(rate: rate, ioBuffer: ioBufferDuration.load(ordering: .relaxed),
+                                                        underruns: transport.dropouts.load(ordering: .relaxed), stalls: stallCount))
+        callbackCost = CallbackCost()
         heartbeatFrames = 0
     }
 
@@ -261,9 +295,8 @@ private final class PlaybackContext: @unchecked Sendable {
             (destinations + channel).initialize(to: pointer.assumingMemoryBound(to: Float.self))
         }
         #if os(iOS)
-        let count = transport.pull(destinations, frames: frames, decoded: decoded)
-        decodedFrames = count
-        eqTransitionFrames = 0
+        let count = transport.pull(destinations, frames: frames, decoded: diagnosticsEnabled ? decoded : nil)
+        if diagnosticsEnabled { decodedFrames = count; eqTransitionFrames = 0 }
         #else
         let count = transport.pull(destinations, frames: frames)
         #endif
@@ -272,7 +305,7 @@ private final class PlaybackContext: @unchecked Sendable {
             eq.beginRender(resetHistory: generation != eqGeneration, position: max(0, position - Double(count) / sampleRate),
                            events: renderEvents)
             #if os(iOS)
-            eqTransitionFrames = eq.renderTransitionFrames
+            if diagnosticsEnabled { eqTransitionFrames = eq.renderTransitionFrames }
             #endif
             eqGeneration = generation
             for channel in 0..<channels { eq.process(channel: channel, buffer: destinations[channel], frames: count) }
@@ -514,8 +547,9 @@ final class FLACPlayer {
             let previous = notification.userInfo?[AVAudioSessionRouteChangePreviousRouteKey] as? AVAudioSessionRouteDescription
             let changed = AudioSessionManager.shared.outputRouteChanged(from: previous)
             let reason = raw.flatMap(AVAudioSession.RouteChangeReason.init(rawValue:)).map { String(describing: $0) } ?? "unknown"
-            AudioSessionManager.shared.logNotification("routeChange",
+            let duration = AudioSessionManager.shared.logPlaybackRoute(position: player.diagnosticPosition, event: "AVAudioSession routeChange",
                 detail: "reason=\(reason) raw=\(raw.map(String.init) ?? "unknown") outputChanged=\(changed)")
+            player.context?.ioBufferDuration.store(duration, ordering: .relaxed)
             if changed, let raw,
                AVAudioSession.RouteChangeReason(rawValue: raw) == .oldDeviceUnavailable {
                 player.interruptionWasPlaying = false
@@ -1155,8 +1189,14 @@ final class FLACPlayer {
         }
         rampDownContext = context
         context.requestDeclick(up: false, frames: declickFrames(context))
+        #if os(iOS)
+        // The ramp can span two callbacks; the semaphore still completes as soon as it reaches zero.
+        let timeoutMS = max(35, Int(ceil(2 * outputQuantumDuration(context) * 1000)))
+        #else
+        let timeoutMS = 35
+        #endif
         let task = Task.detached(priority: .userInitiated) {
-            let deadline = DispatchTime.now() + .milliseconds(35)
+            let deadline = DispatchTime.now() + .milliseconds(timeoutMS)
             while !context.declick.isSilent && context.declick.downwardCompletion.wait(timeout: deadline) == .success {}
         }
         rampDownTask = task
@@ -1211,7 +1251,8 @@ final class FLACPlayer {
         #if os(macOS)
         if !alreadyRunning { output.playbackStarted() }
         #else
-        AudioSessionManager.shared.logPlaybackRoute(position: diagnosticPosition)
+        let duration = AudioSessionManager.shared.logPlaybackRoute(position: diagnosticPosition)
+        context?.ioBufferDuration.store(duration, ordering: .relaxed)
         #endif
         if let context {
             context.outputRunning.store(true, ordering: .releasing)

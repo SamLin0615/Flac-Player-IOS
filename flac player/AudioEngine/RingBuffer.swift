@@ -43,6 +43,12 @@ enum AudioLog {
 }
 
 #if os(iOS)
+enum AudioDiagnostics {
+    static let key = "AudioDiagnostics.enabled"
+    static let enabled = Atomic<Bool>(false)
+    static func setEnabled(_ value: Bool) { enabled.store(value, ordering: .relaxed) }
+}
+
 enum AudioABTest: String, CaseIterable, Identifiable {
     case routePicker, signalPathQueries, nowPlayingUpdates, waveform, playerBlur
 
@@ -180,6 +186,40 @@ func slowRenderDuration(entry: UInt64, exit: UInt64, secondsPerTick: Double, buf
     return duration > bufferDuration * 0.25 ? duration : nil
 }
 
+struct CallbackCost {
+    private(set) var frames: Int64 = 0
+    private var count = 0
+    private var seconds = 0.0
+    private var peak = 0.0
+    private var peakFraction = 0.0
+
+    mutating func record(duration: Double, frames: UInt32, rate: Double) {
+        guard frames > 0, rate > 0 else { return }
+        self.frames += Int64(frames)
+        count += 1
+        seconds += duration
+        peak = max(peak, duration)
+        peakFraction = max(peakFraction, duration * rate / Double(frames))
+    }
+
+    func snapshot(rate: Double, ioBuffer: Double, underruns: Int64, stalls: Int64) -> Snapshot {
+        Snapshot(avgMs: count > 0 ? seconds * 1000 / Double(count) : 0,
+                 avgPct: frames > 0 ? seconds * rate * 100 / Double(frames) : 0,
+                 maxMs: peak * 1000, maxPct: peakFraction * 100,
+                 ioBufferMs: ioBuffer * 1000, underruns: underruns, stalls: stalls)
+    }
+
+    struct Snapshot {
+        let avgMs: Double
+        let avgPct: Double
+        let maxMs: Double
+        let maxPct: Double
+        let ioBufferMs: Double
+        let underruns: Int64
+        let stalls: Int64
+    }
+}
+
 final class RenderAudioEvents: @unchecked Sendable {
     enum Kind: Int {
         case eqSwap, eqReset, declickCompleted, fadeCompleted, outputStep, sampleTimeGap, hostTimeDeviation, detectorHeartbeat
@@ -198,6 +238,7 @@ final class RenderAudioEvents: @unchecked Sendable {
         var reference: Double = 0
         var entryHostTime: UInt64 = 0
         var lostFrames: Double = 0
+        var cost: CallbackCost.Snapshot?
     }
     private static let capacity = 64
     private let storage = UnsafeMutablePointer<Event>.allocate(capacity: capacity)
@@ -210,7 +251,8 @@ final class RenderAudioEvents: @unchecked Sendable {
 
     func record(_ kind: Kind, position: Double, value: Int64 = 0, step: Float = 0, average: Float = 0,
                 inputStep: Float = 0, flags: UInt8 = 0, measurement: Double = 0, reference: Double = 0,
-                hostTime: UInt64? = nil, entryHostTime: UInt64 = 0, lostFrames: Double = 0) {
+                hostTime: UInt64? = nil, entryHostTime: UInt64 = 0, lostFrames: Double = 0,
+                cost: CallbackCost.Snapshot? = nil) {
         let index = write.load(ordering: .relaxed)
         guard index &- read.load(ordering: .acquiring) < Self.capacity else {
             _ = lost.wrappingAdd(1, ordering: .relaxed)
@@ -220,7 +262,7 @@ final class RenderAudioEvents: @unchecked Sendable {
                                                     position: position, value: value, step: step, average: average,
                                                     inputStep: inputStep, flags: flags,
                                                     measurement: measurement, reference: reference,
-                                                    entryHostTime: entryHostTime, lostFrames: lostFrames)
+                                                    entryHostTime: entryHostTime, lostFrames: lostFrames, cost: cost)
         write.store(index &+ 1, ordering: .releasing)
     }
 
@@ -239,7 +281,10 @@ final class RenderAudioEvents: @unchecked Sendable {
             case .hostTimeDeviation:
                 detail = "expectedInterval=\(event.reference) s actualInterval=\(event.measurement) s"
             case .detectorHeartbeat:
-                detail = "framesInspected=\(event.value) maxStepRatio=\(event.measurement) maxOutputMinusInputStep=\(event.reference)"
+                let stats = "framesInspected=\(event.value) maxStepRatio=\(event.measurement) maxOutputMinusInputStep=\(event.reference)"
+                if let cost = event.cost {
+                    detail = "\(stats) avgCallbackMs=\(cost.avgMs) avgCallbackPct=\(cost.avgPct) maxCallbackMs=\(cost.maxMs) maxCallbackPct=\(cost.maxPct) ioBufferMs=\(cost.ioBufferMs) underruns=\(cost.underruns) stalls=\(cost.stalls)"
+                } else { detail = stats }
             case .slowCallback:
                 detail = "entryHostTime=\(event.entryHostTime) exitHostTime=\(event.hostTime) durationMs=\(event.measurement * 1000) bufferDurationMs=\(event.reference * 1000)"
             case .ioThreadScheduling:

@@ -25,6 +25,9 @@ struct flac_playerApp: App {
                 .environment(player)
                 .environmentObject(presets)
                 .onAppear {
+                    #if os(iOS)
+                    AudioDiagnostics.setEnabled(UserDefaults.standard.bool(forKey: AudioDiagnostics.key))
+                    #endif
                     let library = self.library
                     let player = self.player
                     player.onTrackPlayed = { [weak library] song in library?.recordPlay(song) }

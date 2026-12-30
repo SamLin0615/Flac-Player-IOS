@@ -402,6 +402,56 @@ final class FoundationTests: XCTestCase {
         XCTAssertLessThan(zip(switched, steady).map { abs($0 - $1) }.max()!, 1e-6)
     }
 
+    func testAcceleratedEQMatchesScalarCascadeAcrossChannelsAndScratchChunks() throws {
+        let suite = "AcceleratedEQ.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let eq = EQEngine(defaults: defaults)
+        let bands = [
+            EQRenderBand(type: .lowShelf, frequency: 55, gain: 9, q: 0.707),
+            EQRenderBand(type: .peaking, frequency: 1700, gain: -4, q: 1.1)
+        ]
+        let preamp = -3.0
+        eq.setImportedEQ(bands: bands, preampDB: preamp)
+        let frameCount = 2307
+        eq.beginRender(resetHistory: true)
+        for channel in 0..<2 {
+            var actual = (0..<frameCount).map { Float(sin(Double($0) * (channel == 0 ? 0.009 : 0.31)) * 0.2) }
+            var expected = actual.map { Double($0) * pow(10, preamp / 20) }
+            for band in bands {
+                let c = band.coefficients(at: 44100)
+                var x1 = 0.0, x2 = 0.0, y1 = 0.0, y2 = 0.0
+                for index in expected.indices {
+                    let input = expected[index]
+                    let output = c.b0 * input + c.b1 * x1 + c.b2 * x2 - c.a1 * y1 - c.a2 * y2
+                    expected[index] = output
+                    x2 = x1; x1 = input; y2 = y1; y1 = output
+                }
+            }
+            actual.withUnsafeMutableBufferPointer { eq.process(channel: channel, buffer: $0.baseAddress!, frames: $0.count) }
+            XCTAssertLessThan(zip(actual, expected).map { abs(Double($0) - $1) }.max()!, 1e-6)
+        }
+    }
+
+    func testCallbackCostUsesActualFramesAndKeepsIndependentPeaks() {
+        var cost = CallbackCost()
+        let empty = cost.snapshot(rate: 1000, ioBuffer: 0.05, underruns: 0, stalls: 0)
+        XCTAssertEqual(empty.avgMs, 0)
+        XCTAssertEqual(empty.maxPct, 0)
+        cost.record(duration: 0.003, frames: 0, rate: 1000)
+        cost.record(duration: 0.002, frames: 100, rate: 1000)
+        cost.record(duration: 0.001, frames: 20, rate: 1000)
+        let snapshot = cost.snapshot(rate: 1000, ioBuffer: 0.05, underruns: 2, stalls: 1)
+        XCTAssertEqual(cost.frames, 120)
+        XCTAssertEqual(snapshot.avgMs, 1.5, accuracy: 1e-9)
+        XCTAssertEqual(snapshot.avgPct, 2.5, accuracy: 1e-9)
+        XCTAssertEqual(snapshot.maxMs, 2, accuracy: 1e-9)
+        XCTAssertEqual(snapshot.maxPct, 5, accuracy: 1e-9)
+        XCTAssertEqual(snapshot.ioBufferMs, 50)
+        XCTAssertEqual(snapshot.underruns, 2)
+        XCTAssertEqual(snapshot.stalls, 1)
+    }
+
     func testRenderStallSummarizesLateEntryAndCatchUpBurst() {
         var tracker = RenderStallTracker()
         func tick(_ entry: UInt64, gap: Double = 0) -> RenderStallTracker.Stall? {

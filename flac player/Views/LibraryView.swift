@@ -11,9 +11,8 @@ struct LibraryView: View {
     @State private var showingFolders = false
     @State private var importError: String?
     @State private var showingImportError = false
-    #if DEBUG
     @State private var showingAudioDiagnostics = false
-    #endif
+    @AppStorage(AudioDiagnostics.key) private var audioDiagnostics = false
 
 
     private var sortedAlbums: [Album] {
@@ -73,9 +72,7 @@ struct LibraryView: View {
                 Menu {
                     Button("Import Music", systemImage: "square.and.arrow.down") { importing = true }
                     Button("Music Folders", systemImage: "folder") { showingFolders = true }
-                    #if DEBUG
                     Button("Audio Diagnostics", systemImage: "waveform.badge.magnifyingglass") { showingAudioDiagnostics = true }
-                    #endif
                 } label: { Label("Library Options", systemImage: "ellipsis.circle") }
             }
         }
@@ -88,15 +85,20 @@ struct LibraryView: View {
         } message: { Text(importError ?? "The selected files could not be imported.") }
         #endif
         .sheet(isPresented: $showingFolders) { MusicFoldersView() }
-        #if DEBUG
+        .onChange(of: audioDiagnostics) { _, enabled in
+            AudioDiagnostics.setEnabled(enabled)
+        }
         .sheet(isPresented: $showingAudioDiagnostics) {
             NavigationStack {
                 Form {
+                    Toggle("Audio diagnostics", isOn: $audioDiagnostics)
+                    #if DEBUG
                     Section {
                         ForEach(AudioABTest.allCases) { AudioABToggle(test: $0) }
                     } footer: {
                         Text("All switches default to off. Enable one, then cold-launch the app and repeat the same playback and menu steps.")
                     }
+                    #endif
                 }
                 .navigationTitle("Audio Diagnostics")
                 .toolbar {
@@ -106,7 +108,6 @@ struct LibraryView: View {
                 }
             }
         }
-        #endif
     }
 
     private func category(_ title: String, icon: String) -> some View {

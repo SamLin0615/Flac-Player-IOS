@@ -42,6 +42,10 @@ final class AudioSessionManager {
                         do { try session.setPreferredSampleRate(sampleRate) }
                         catch { Self.logFailure("Could not request the file sample rate", error: error) }
                     }
+                    if session.preferredIOBufferDuration != 0.05 {
+                        do { try session.setPreferredIOBufferDuration(0.05) }
+                        catch { Self.logFailure("Could not request a 50 ms I/O buffer", error: error) }
+                    }
                     continuation.resume()
                 } catch {
                     continuation.resume(throwing: error)
@@ -156,21 +160,23 @@ final class AudioSessionManager {
         Self.logSession("AVAudioSession \(name)", session: session(), position: diagnosticPosition(), detail: detail)
     }
 
-    func logPlaybackRoute(position: Double) {
+    func logPlaybackRoute(position: Double, event: String = "play-start output route", detail: String = "") -> Double {
         let session = session()
         let ports = currentRoute(session).outputs.map {
             "portType=\($0.portType.rawValue) portName=\($0.portName) channels=\($0.channels?.count ?? 0)"
         }.joined(separator: "; ")
         let latency = AudioLog.api("AVAudioSession.outputLatency") { session.outputLatency }
         let channels = AudioLog.api("AVAudioSession.outputNumberOfChannels") { session.outputNumberOfChannels }
-        Self.logSession("play-start output route", session: session, position: position,
-                        detail: "outputLatency=\(latency) s outputChannels=\(channels) outputs=[\(ports)]")
+        return Self.logSession(event, session: session, position: position,
+                               detail: "outputLatency=\(latency) s outputChannels=\(channels) outputs=[\(ports)] \(detail)")
     }
 
-    private nonisolated static func logSession(_ operation: String, session: AVAudioSession, position: Double, detail: String = "") {
+    @discardableResult
+    private nonisolated static func logSession(_ operation: String, session: AVAudioSession, position: Double, detail: String = "") -> Double {
         let rate = AudioLog.api("AVAudioSession.sampleRate") { session.sampleRate }
         let duration = AudioLog.api("AVAudioSession.ioBufferDuration") { session.ioBufferDuration }
         AudioLog.event(operation, position: position, detail: "sampleRate=\(rate) ioBufferDuration=\(duration) \(detail)")
+        return duration
     }
 
     func pause() {

@@ -1,3 +1,4 @@
+import Accelerate
 import Foundation
 import Synchronization
 
@@ -38,30 +39,31 @@ final class EQEngine {
     private let maxChannels = 2
     private let defaults: UserDefaults
     private struct Settings {
-        var gain: Float = 1
-        var bypass = false
+        var setup: vDSP_biquad_SetupD?
+        var gain: Double = 1
         var count = 0
         var transitionFrames = 662
     }
     private var imported: (bands: [EQRenderBand], preampDB: Double)?
-    private let coefficients = UnsafeMutablePointer<BiquadCoefficients>.allocate(capacity: 3 * EQEngine.maxRenderBands)
-    private let settings = UnsafeMutablePointer<Settings>.allocate(capacity: 3)
-    // One producer slot, one render slot, and one exchange slot (bit 2 = new snapshot).
-    private let exchangeSlot = Atomic<Int>(1)
+    // The publisher, mailbox, and two crossfade banks can each own one setup.
+    private static let slots = 4
+    private let settings = UnsafeMutablePointer<Settings>.allocate(capacity: slots)
+    private let mailbox = Atomic<Int>(-1)
+    private let freeSlots = Atomic<Int>((1 << slots) - 1)
     private let resetVersion = Atomic<Int>(0)
-    private var publishSlot = 2
-    private var renderSlot = 0
     private var renderResetVersion = -1
     private var activeBank = 0
     private var transitionLength = 0
     private var transitionOffset = 0
     private var renderedFrames = 0
-    private let renderSettings = UnsafeMutablePointer<Settings>.allocate(capacity: 2)
-    private let renderCoefficients = UnsafeMutablePointer<BiquadCoefficients>.allocate(capacity: 2 * EQEngine.maxRenderBands)
-    private struct History {
-        var x1: Double = 0, x2: Double = 0, y1: Double = 0, y2: Double = 0
-    }
-    private let histories = UnsafeMutablePointer<History>.allocate(capacity: 4 * EQEngine.maxRenderBands)
+    private var activeSlot = -1
+    private var incomingSlot = -1
+    private static let delayStride = 2 * maxRenderBands + 2
+    private static let scratchFrames = 1024
+    private let delay = UnsafeMutablePointer<Double>.allocate(capacity: 4 * delayStride)
+    private let scratchInput = UnsafeMutablePointer<Double>.allocate(capacity: scratchFrames)
+    private let scratchOutput = UnsafeMutablePointer<Double>.allocate(capacity: scratchFrames)
+    private let scratchOld = UnsafeMutablePointer<Float>.allocate(capacity: scratchFrames)
 
     private struct SavedState: Codable {
         let frequencies: [Double]
@@ -76,11 +78,11 @@ final class EQEngine {
     init(defaults: UserDefaults = .standard) {
         precondition(Thread.isMainThread)
         self.defaults = defaults
-        coefficients.initialize(repeating: BiquadCoefficients(), count: 3 * Self.maxRenderBands)
-        settings.initialize(repeating: Settings(), count: 3)
-        renderSettings.initialize(repeating: Settings(), count: 2)
-        renderCoefficients.initialize(repeating: BiquadCoefficients(), count: 2 * Self.maxRenderBands)
-        histories.initialize(repeating: History(), count: 2 * maxChannels * Self.maxRenderBands)
+        settings.initialize(repeating: Settings(), count: Self.slots)
+        delay.initialize(repeating: 0, count: 2 * maxChannels * Self.delayStride)
+        scratchInput.initialize(repeating: 0, count: Self.scratchFrames)
+        scratchOutput.initialize(repeating: 0, count: Self.scratchFrames)
+        scratchOld.initialize(repeating: 0, count: Self.scratchFrames)
         if let data = defaults.data(forKey: "EQState.v1"),
            let saved = try? JSONDecoder().decode(SavedState.self, from: data),
            Self.valid(frequencies: saved.frequencies, gains: saved.gains, qs: saved.qs), saved.preamp.isFinite {
@@ -91,11 +93,14 @@ final class EQEngine {
     }
 
     deinit {
-        coefficients.deinitialize(count: 3 * Self.maxRenderBands); coefficients.deallocate()
-        settings.deinitialize(count: 3); settings.deallocate()
-        renderSettings.deinitialize(count: 2); renderSettings.deallocate()
-        renderCoefficients.deinitialize(count: 2 * Self.maxRenderBands); renderCoefficients.deallocate()
-        histories.deinitialize(count: 2 * maxChannels * Self.maxRenderBands); histories.deallocate()
+        for index in 0..<Self.slots {
+            if let setup = settings[index].setup { vDSP_biquad_DestroySetupD(setup) }
+        }
+        settings.deinitialize(count: Self.slots); settings.deallocate()
+        delay.deallocate()
+        scratchInput.deallocate()
+        scratchOutput.deallocate()
+        scratchOld.deallocate()
     }
 
     private func requireMain() { precondition(Thread.isMainThread, "EQ controls must run on main") }
@@ -122,12 +127,47 @@ final class EQEngine {
             }
         }
         effectivePreampDB = imported?.preampDB ?? ((preampGainDB.isFinite ? preampGainDB : 0) - boost)
-        for band in coefficients.indices { self.coefficients[publishSlot * Self.maxRenderBands + band] = coefficients[band] }
-        settings[publishSlot] = Settings(gain: Float(pow(10, effectivePreampDB / 20)), bypass: bypassed,
-                                         count: coefficients.count, transitionFrames: max(1, Int(sampleRate * 0.015)))
+        let hasFilters = !bypassed && coefficients.contains {
+            $0.b0 != 1 || $0.b1 != 0 || $0.b2 != 0 || $0.a1 != 0 || $0.a2 != 0
+        }
+        var setup: vDSP_biquad_SetupD?
+        if hasFilters {
+            let taps = coefficients.flatMap { [$0.b0, $0.b1, $0.b2, $0.a1, $0.a2] }
+            guard let created = vDSP_biquad_CreateSetupD(taps, vDSP_Length(coefficients.count)) else { return }
+            Self.warmSetup(created, sections: coefficients.count)
+            setup = created
+        }
+        let publishSlot = freeSlots.load(ordering: .acquiring).trailingZeroBitCount
+        _ = freeSlots.bitwiseAnd(~(1 << publishSlot), ordering: .acquiringAndReleasing)
+        if let previous = settings[publishSlot].setup { vDSP_biquad_DestroySetupD(previous) }
+        settings[publishSlot] = Settings(setup: setup, gain: bypassed ? 1 : pow(10, effectivePreampDB / 20),
+                                         count: coefficients.count,
+                                         transitionFrames: max(1, Int(sampleRate * 0.015)))
         AudioLog.event("EQ publish", position: diagnosticPosition(),
                        detail: "slot=\(publishSlot) rate=\(sampleRate) bypass=\(bypassed) bands=\(coefficients.count) preamp=\(effectivePreampDB)")
-        publishSlot = exchangeSlot.exchange(publishSlot | 4, ordering: .acquiringAndReleasing) & 3
+        let superseded = mailbox.exchange(publishSlot, ordering: .acquiringAndReleasing)
+        if superseded >= 0 { releaseSlot(superseded) }
+    }
+
+    private func releaseSlot(_ slot: Int) {
+        _ = freeSlots.bitwiseOr(1 << slot, ordering: .releasing)
+    }
+
+    private static func warmSetup(_ setup: vDSP_biquad_SetupD, sections: Int) {
+        var history = [Double](repeating: 0, count: 2 * sections + 2)
+        let input = [Float](repeating: 0, count: scratchFrames)
+        var output = input
+        var converted = [Double](repeating: 0, count: scratchFrames)
+        var filtered = converted
+        var gain = 0.5
+        let count = vDSP_Length(scratchFrames)
+        vDSP_vspdp(input, 1, &converted, 1, count)
+        converted.withUnsafeMutableBufferPointer { buffer in
+            let samples = buffer.baseAddress!
+            vDSP_vsmulD(samples, 1, &gain, samples, 1, count)
+        }
+        vDSP_biquadD(setup, &history, converted, 1, &filtered, 1, count)
+        vDSP_vdpsp(filtered, 1, &output, 1, count)
     }
 
     func setImportedEQ(bands: [EQRenderBand]?, preampDB: Double = 0) {
@@ -169,6 +209,8 @@ final class EQEngine {
             if transitionOffset >= transitionLength {
                 activeBank = 1 - activeBank
                 transitionLength = 0
+                if activeSlot != incomingSlot { releaseSlot(activeSlot) }
+                activeSlot = incomingSlot
             }
         }
         renderedFrames = 0
@@ -176,32 +218,32 @@ final class EQEngine {
         guard transitionLength == 0 else { return }
         let initial = renderResetVersion == -1
         let version = resetVersion.load(ordering: .acquiring)
-        let swapping = exchangeSlot.load(ordering: .relaxed) & 4 != 0
         let resetting = pendingReset || renderResetVersion != version
-        guard swapping || resetting else { return }
-        if swapping {
-            renderSlot = exchangeSlot.exchange(renderSlot, ordering: .acquiringAndReleasing) & 3
-            events?.record(.eqSwap, position: position, value: Int64(renderSlot))
+        let published = mailbox.load(ordering: .relaxed) >= 0
+            ? mailbox.exchange(-1, ordering: .acquiringAndReleasing) : -1
+        guard published >= 0 || resetting else { return }
+        let slot = published >= 0 ? published : activeSlot
+        guard slot >= 0 else { return }
+        if published >= 0 {
+            events?.record(.eqSwap, position: position, value: Int64(slot))
         }
         let destination = initial ? activeBank : 1 - activeBank
-        let setting = settings[renderSlot]
-        renderSettings[destination] = setting
-        (renderCoefficients + destination * Self.maxRenderBands)
-            .update(from: coefficients + renderSlot * Self.maxRenderBands, count: setting.count)
-        (histories + destination * maxChannels * Self.maxRenderBands)
-            .update(repeating: History(), count: maxChannels * Self.maxRenderBands)
+        let setting = settings[slot]
+        let incomingDelay = delay + destination * maxChannels * Self.delayStride
+        incomingDelay.update(repeating: 0, count: maxChannels * Self.delayStride)
         if !initial {
-            let overlap = min(setting.count, renderSettings[activeBank].count)
+            let overlap = 2 * min(setting.count, settings[activeSlot].count) + 2
             for channel in 0..<maxChannels {
-                let incoming = (destination * maxChannels + channel) * Self.maxRenderBands
-                let outgoing = (activeBank * maxChannels + channel) * Self.maxRenderBands
-                (histories + incoming).update(from: histories + outgoing, count: overlap)
+                (incomingDelay + channel * Self.delayStride).update(
+                    from: delay + (activeBank * maxChannels + channel) * Self.delayStride, count: overlap)
             }
         }
         events?.record(.eqReset, position: position, value: Int64(version))
         renderResetVersion = version
         pendingReset = false
-        if !initial {
+        if initial { activeSlot = slot }
+        else {
+            incomingSlot = slot
             transitionOffset = 0
             transitionLength = setting.transitionFrames
         }
@@ -210,57 +252,53 @@ final class EQEngine {
     var renderTransitionFrames: Int { max(0, transitionLength - transitionOffset) }
 
     func process(channel: Int, buffer: UnsafeMutablePointer<Float>, frames: Int) {
-        guard channel >= 0, channel < maxChannels, frames > 0 else { return }
+        guard channel >= 0, channel < maxChannels, frames > 0, activeSlot >= 0 else { return }
         renderedFrames = max(renderedFrames, frames)
-        if transitionLength > 0 {
-            let next = 1 - activeBank
-            for frame in 0..<frames {
-                let input = buffer[frame]
-                let offset = transitionOffset + frame
-                let new = processSample(input, bank: next, channel: channel)
-                if offset >= transitionLength { buffer[frame] = new; continue }
-                let old = processSample(input, bank: activeBank, channel: channel)
-                if old != new { buffer[frame] = old + (new - old) * (Float(offset) / Float(transitionLength)) }
-                else { buffer[frame] = old }
-            }
+        guard transitionLength > 0 else {
+            processBank(settings[activeSlot], bank: activeBank, channel: channel, input: buffer, output: buffer, frames: frames)
             return
         }
-        let setting = renderSettings[activeBank]
-        guard !setting.bypass else { return }
-        if setting.gain != 1 {
-            for frame in 0..<frames { buffer[frame] *= setting.gain }
-        }
-        for band in 0..<setting.count {
-            let coefficient = renderCoefficients[activeBank * Self.maxRenderBands + band]
-            if coefficient.b0 == 1 && coefficient.b1 == 0 && coefficient.b2 == 0 && coefficient.a1 == 0 && coefficient.a2 == 0 { continue }
-            let index = (activeBank * maxChannels + channel) * Self.maxRenderBands + band
-            var state = histories[index]
-            for frame in 0..<frames {
-                let input = Double(buffer[frame])
-                let output = coefficient.b0 * input + coefficient.b1 * state.x1 + coefficient.b2 * state.x2 - coefficient.a1 * state.y1 - coefficient.a2 * state.y2
-                buffer[frame] = Float(output)
-                state.x2 = state.x1; state.x1 = input; state.y2 = state.y1; state.y1 = output
+        let old = settings[activeSlot], new = settings[incomingSlot]
+        if old.setup == nil && new.setup == nil && old.gain == 1 && new.gain == 1 { return }
+        let fadeFrames = min(frames, transitionLength - transitionOffset)
+        var offset = 0
+        while offset < fadeFrames {
+            let count = min(Self.scratchFrames, fadeFrames - offset)
+            let chunk = buffer + offset
+            processBank(old, bank: activeBank, channel: channel, input: chunk, output: scratchOld, frames: count)
+            processBank(new, bank: 1 - activeBank, channel: channel, input: chunk, output: chunk, frames: count)
+            for index in 0..<count {
+                let fraction = Float(transitionOffset + offset + index) / Float(transitionLength)
+                chunk[index] = scratchOld[index] + (chunk[index] - scratchOld[index]) * fraction
             }
-            histories[index] = state
+            offset += count
         }
+        processBank(new, bank: 1 - activeBank, channel: channel,
+                    input: buffer + offset, output: buffer + offset, frames: frames - offset)
     }
 
-    private func processSample(_ sample: Float, bank: Int, channel: Int) -> Float {
-        let setting = renderSettings[bank]
-        guard !setting.bypass else { return sample }
-        var output = sample * setting.gain
-        for band in 0..<setting.count {
-            let coefficient = renderCoefficients[bank * Self.maxRenderBands + band]
-            if coefficient.b0 == 1 && coefficient.b1 == 0 && coefficient.b2 == 0 && coefficient.a1 == 0 && coefficient.a2 == 0 { continue }
-            let index = (bank * maxChannels + channel) * Self.maxRenderBands + band
-            var state = histories[index]
-            let input = Double(output)
-            let value = coefficient.b0 * input + coefficient.b1 * state.x1 + coefficient.b2 * state.x2 - coefficient.a1 * state.y1 - coefficient.a2 * state.y2
-            state.x2 = state.x1; state.x1 = input; state.y2 = state.y1; state.y1 = value
-            histories[index] = state
-            output = Float(value)
+    private func processBank(_ setting: Settings, bank: Int, channel: Int, input: UnsafePointer<Float>,
+                             output: UnsafeMutablePointer<Float>, frames: Int) {
+        guard frames > 0 else { return }
+        guard let setup = setting.setup else {
+            if setting.gain != 1 {
+                var gain = Float(setting.gain)
+                vDSP_vsmul(input, 1, &gain, output, 1, vDSP_Length(frames))
+            } else if input != UnsafePointer(output) { output.update(from: input, count: frames) }
+            return
         }
-        return output
+        let history = delay + (bank * maxChannels + channel) * Self.delayStride
+        var offset = 0
+        var gain = setting.gain
+        while offset < frames {
+            let count = min(Self.scratchFrames, frames - offset)
+            let length = vDSP_Length(count)
+            vDSP_vspdp(input + offset, 1, scratchInput, 1, length)
+            if gain != 1 { vDSP_vsmulD(scratchInput, 1, &gain, scratchInput, 1, length) }
+            vDSP_biquadD(setup, history, scratchInput, 1, scratchOutput, 1, length)
+            vDSP_vdpsp(scratchOutput, 1, output + offset, 1, length)
+            offset += count
+        }
     }
 
     static func magnitudeResponseDB(at frequency: Double, sampleRate: Double, coefficients: [BiquadCoefficients]) -> Double {
