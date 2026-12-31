@@ -189,9 +189,53 @@ final class EQEditorModelTests: XCTestCase {
         XCTAssertEqual(EQEditorModel.frequencyLabel(105), "105 Hz")
         XCTAssertEqual(EQEditorModel.frequencyLabel(1000), "1.00 kHz")
     }
+
+    @MainActor
+    func testTypedValuesStayExactAndContinuousAdjustmentIsOneUndoStep() {
+        let original = EQEditorBand(frequency: 1000, gainDB: 0, q: 0.707)
+        let model = EQEditorModel(bands: [original], automaticHeadroom: true)
+        model.editBand(0, frequency: 105.123, gainDB: -3.37, q: 1.803, exact: true)
+        let typed = EQEditorBand(frequency: 105.123, gainDB: -3.37, q: 1.803)
+        XCTAssertEqual(model.bands, [typed])
+        model.editBand(0, frequency: .nan, gainDB: -.infinity, q: .infinity, exact: true)
+        XCTAssertEqual(model.bands, [typed])
+        model.beginAdjustment()
+        model.editBand(0, gainDB: 1.14)
+        model.editBand(0, gainDB: 1.34)
+        XCTAssertFalse(model.canUndo)
+        model.endAdjustment()
+        model.undo()
+        XCTAssertEqual(model.bands, [typed])
+        model.undo()
+        XCTAssertEqual(model.bands, [original])
+        model.setPreamp(-1.1)
+        XCTAssertFalse(model.automaticHeadroom)
+        model.undo()
+        XCTAssertTrue(model.automaticHeadroom)
+    }
 }
 
 final class FoundationTests: XCTestCase {
+    func testEditorBandsPersistAndDisabledBandDoesNotRender() throws {
+        let key = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: key))
+        defer { defaults.removePersistentDomain(forName: key) }
+        let engine = EQEngine(defaults: defaults)
+        var bands = engine.editorBands
+        let presetID = UUID()
+        bands[2] = EQEditorBand(kind: .highShelf, frequency: 105.123, gainDB: 11.79, q: 0.707, isEnabled: false)
+        engine.applyEditor(bands: bands, preamp: 0, automaticHeadroom: false, presetID: presetID)
+        engine.applyEditor(bands: [], preamp: 6, automaticHeadroom: true, presetID: nil)
+        let restored = EQEngine(defaults: defaults)
+        XCTAssertEqual(restored.editorBands, bands)
+        XCTAssertEqual(restored.preampGainDB, 0)
+        XCTAssertEqual(restored.selectedPresetID, presetID)
+        XCTAssertFalse(restored.autoPreamp)
+        var input: [Float] = [0.25, 0, 0, -0.125]
+        restored.beginRender(resetHistory: true)
+        input.withUnsafeMutableBufferPointer { restored.process(channel: 0, buffer: $0.baseAddress!, frames: $0.count) }
+        XCTAssertEqual(input, [0.25, 0, 0, -0.125])
+    }
     func testRMSWaveformDistinguishesEqualPeakSectionsAndHandlesSilence() throws {
         let folder = try makeArtworkTestFolder()
         defer { try? FileManager.default.removeItem(at: folder) }

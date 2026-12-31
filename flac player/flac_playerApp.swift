@@ -10,6 +10,9 @@ struct flac_playerApp: App {
     @State private var library = MusicLibrary()
     @State private var player = FLACPlayer()
     @StateObject private var presets = EQPresetManager()
+    #if DEBUG
+    @State private var openTestEQ = ProcessInfo.processInfo.arguments.contains("-UITestOpenEQEditor")
+    #endif
     #if os(macOS)
     @Environment(\.openWindow) private var openWindow
     @Environment(\.dismissWindow) private var dismissWindow
@@ -25,6 +28,12 @@ struct flac_playerApp: App {
                 .environment(player)
                 .environmentObject(presets)
                 .onAppear {
+                    #if os(macOS) && DEBUG
+                    if openTestEQ {
+                        openTestEQ = false
+                        openWindow(id: equalizerID)
+                    }
+                    #endif
                     #if os(iOS)
                     AudioDiagnostics.setEnabled(UserDefaults.standard.bool(forKey: AudioDiagnostics.key))
                     #endif
@@ -65,6 +74,11 @@ struct flac_playerApp: App {
                 .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
                     library.refresh()
                 }
+                #if DEBUG
+                .fullScreenCover(isPresented: $openTestEQ) {
+                    EQView().environment(player).environmentObject(presets).tint(.orange)
+                }
+                #endif
                 #endif
         }
         #if os(macOS)
@@ -74,10 +88,10 @@ struct flac_playerApp: App {
         #if os(macOS)
         Window("Equalizer", id: equalizerID) {
             TabView {
+                EQView(close: { dismissWindow(id: equalizerID) })
+                    .tabItem { Label("Advanced EQ", systemImage: "slider.horizontal.3") }
                 EQPresetBrowser(utilityWindow: true)
                     .tabItem { Label("Presets", systemImage: "headphones") }
-                EQView(utilityWindow: true)
-                    .tabItem { Label("Advanced EQ", systemImage: "slider.horizontal.3") }
             }
             .frame(minWidth: 470, minHeight: 490)
             .environment(player)
@@ -85,7 +99,7 @@ struct flac_playerApp: App {
             .onAppear { equalizer.isOpen = true }
             .onDisappear { equalizer.isOpen = false }
         }
-        .defaultSize(width: 570, height: 560)
+        .defaultSize(width: 620, height: 650)
         #endif
     }
 

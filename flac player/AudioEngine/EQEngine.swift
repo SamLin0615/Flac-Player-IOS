@@ -26,15 +26,22 @@ final class EQEngine {
     private(set) var bandFreqs = EQEngine.defaultFrequencies
     private(set) var bandGains = [Double](repeating: 0, count: 10)
     private(set) var bandQs = [Double](repeating: 0.707, count: 10)
-    let bandTypes: [EQFilterType] = [.lowShelf, .peaking, .peaking, .peaking, .peaking, .peaking, .peaking, .peaking, .peaking, .highShelf]
+    private var bandKinds = (0..<10).map { EQEditorBand.Kind.legacyKind(at: $0) }
+    private var bandEnabled = [Bool](repeating: true, count: 10)
+    var editorBands: [EQEditorBand] {
+        (0..<bandCount).map {
+            EQEditorBand(kind: bandKinds[$0], frequency: bandFreqs[$0], gainDB: bandGains[$0], q: bandQs[$0],
+                         isEnabled: bandEnabled[$0])
+        }
+    }
     private(set) var bypassed = false
     private(set) var sampleRate: Double = 44100
     var diagnosticPosition: () -> Double = { 0 }
     private(set) var effectivePreampDB: Double = 0
     var bandCount: Int { 10 }
-    var preampGainDB: Double = 0 { didSet { requireMain(); publish(); persist() } }
-    var autoPreamp = true { didSet { requireMain(); publish(); persist() } }
-    var selectedPresetID: UUID? { didSet { requireMain(); persist() } }
+    private(set) var preampGainDB: Double = 0
+    private(set) var autoPreamp = true
+    private(set) var selectedPresetID: UUID?
 
     private let maxChannels = 2
     private let defaults: UserDefaults
@@ -73,6 +80,8 @@ final class EQEngine {
         let autoPreamp: Bool
         let bypass: Bool
         let presetID: UUID?
+        let kinds: [EQEditorBand.Kind]?
+        let enabled: [Bool]?
     }
 
     init(defaults: UserDefaults = .standard) {
@@ -87,6 +96,8 @@ final class EQEngine {
            let saved = try? JSONDecoder().decode(SavedState.self, from: data),
            Self.valid(frequencies: saved.frequencies, gains: saved.gains, qs: saved.qs), saved.preamp.isFinite {
             bandFreqs = saved.frequencies; bandGains = saved.gains; bandQs = saved.qs
+            if let kinds = saved.kinds, kinds.count == bandCount { bandKinds = kinds }
+            if let enabled = saved.enabled, enabled.count == bandCount { bandEnabled = enabled }
             preampGainDB = saved.preamp; autoPreamp = saved.autoPreamp; bypassed = saved.bypass; selectedPresetID = saved.presetID
         }
         publish()
@@ -111,12 +122,14 @@ final class EQEngine {
     }
     private func persist() {
         let state = SavedState(frequencies: bandFreqs, gains: bandGains, qs: bandQs, preamp: preampGainDB,
-                               autoPreamp: autoPreamp, bypass: bypassed, presetID: selectedPresetID)
+                               autoPreamp: autoPreamp, bypass: bypassed, presetID: selectedPresetID,
+                               kinds: bandKinds, enabled: bandEnabled)
         if let data = try? JSONEncoder().encode(state) { defaults.set(data, forKey: "EQState.v1") }
     }
     private func publish() {
         let coefficients = imported?.bands.map { $0.coefficients(at: sampleRate) } ?? (0..<bandCount).map {
-            Self.coefficients(type: bandTypes[$0], frequency: bandFreqs[$0], sampleRate: sampleRate, gainDB: bandGains[$0], q: bandQs[$0])
+            bandEnabled[$0] ? Self.coefficients(type: bandKinds[$0].filterType, frequency: bandFreqs[$0],
+                                                sampleRate: sampleRate, gainDB: bandGains[$0], q: bandQs[$0]) : BiquadCoefficients()
         }
         var boost = 0.0
         if autoPreamp && imported == nil {
@@ -197,9 +210,20 @@ final class EQEngine {
     }
     func loadPreset(preamp: Double, frequencies: [Double], gains: [Double], qs: [Double]) {
         requireMain(); guard preamp.isFinite, Self.valid(frequencies: frequencies, gains: gains, qs: qs) else { return }
+        let bands = frequencies.indices.map {
+            EQEditorBand(kind: .legacyKind(at: $0), frequency: frequencies[$0], gainDB: gains[$0], q: qs[$0])
+        }
+        applyEditor(bands: bands, preamp: preamp, automaticHeadroom: autoPreamp, presetID: nil)
+    }
+
+    func applyEditor(bands: [EQEditorBand], preamp: Double, automaticHeadroom: Bool, presetID: UUID?) {
+        requireMain()
+        let frequencies = bands.map(\.frequency), gains = bands.map(\.gainDB), qs = bands.map(\.q)
+        guard preamp.isFinite, Self.valid(frequencies: frequencies, gains: gains, qs: qs) else { return }
         bandFreqs = frequencies; bandGains = gains; bandQs = qs
-        selectedPresetID = nil
-        preampGainDB = preamp
+        bandKinds = bands.map(\.kind); bandEnabled = bands.map(\.isEnabled)
+        preampGainDB = preamp; autoPreamp = automaticHeadroom; selectedPresetID = presetID
+        publish(); persist()
     }
 
     // Called once per render quantum, before any channels are processed.

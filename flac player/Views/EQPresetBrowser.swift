@@ -132,8 +132,8 @@ struct EQPresetBrowser: View {
             }
         }
         .padding()
-        .sheet(isPresented: $showingAdvanced) { EQView().playerSheetIndicator() }
         #if os(iOS)
+        .fullScreenCover(isPresented: $showingAdvanced) { EQView() }
         .fileImporter(isPresented: $showingImporter, allowedContentTypes: [.plainText, .folder],
                       allowsMultipleSelection: true) { result in
             switch result {
@@ -168,6 +168,8 @@ struct EQPresetBrowser: View {
             }
             .playerSheetIndicator()
         }
+        #else
+        .sheet(isPresented: $showingAdvanced) { EQView() }
         #endif
     }
 

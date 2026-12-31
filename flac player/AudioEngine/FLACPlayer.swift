@@ -481,16 +481,12 @@ final class FLACPlayer {
     private var lastPersist = Date.distantPast
 
     private var eqRevision = 0
-    var eqFrequencies: [Double] { _ = eqRevision; return eqEngine.bandFreqs }
-    var eqGains: [Double] { _ = eqRevision; return eqEngine.bandGains }
-    var eqQs: [Double] { _ = eqRevision; return eqEngine.bandQs }
-    var eqBandsCount: Int { eqEngine.bandCount }
+    var eqEditorBands: [EQEditorBand] { _ = eqRevision; return eqEngine.editorBands }
     var isEQBypassed: Bool { _ = eqRevision; return eqEngine.bypassed }
     var preampGainDB: Double { _ = eqRevision; return eqEngine.preampGainDB }
     var effectivePreampDB: Double { _ = eqRevision; return eqEngine.effectivePreampDB }
     var autoPreamp: Bool { _ = eqRevision; return eqEngine.autoPreamp }
     var eqSampleRate: Double { _ = eqRevision; return eqEngine.sampleRate }
-    var eqBandTypes: [EQFilterType] { eqEngine.bandTypes }
     var upcomingSongs: [Song] {
         guard let index = currentIndex else { return [] }
         return queue.dropFirst(index + 1).map { song in
@@ -2216,24 +2212,11 @@ final class FLACPlayer {
         if signalPath != path { signalPath = path }
     }
 
-    func setEQBand(index: Int, frequency: Double? = nil, gainDB: Double? = nil, q: Double? = nil) {
-        requireMain(); eqEngine.updateBand(index: index, frequency: frequency, gainDB: gainDB, q: q); currentEQPresetID = nil
-        eqRevision &+= 1
-        publishSignalPath()
-    }
-    func updateEQBand(index: Int, frequency: Double, gainDB: Double, q: Double) { setEQBand(index: index, frequency: frequency, gainDB: gainDB, q: q) }
     func setEQBypass(_ bypass: Bool) { requireMain(); eqEngine.setBypass(bypass); eqRevision &+= 1; publishSignalPath() }
-    func setPreampGain(_ gain: Double) { requireMain(); eqEngine.preampGainDB = gain; eqRevision &+= 1; publishSignalPath() }
-    func setAutoPreamp(_ enabled: Bool) { requireMain(); eqEngine.autoPreamp = enabled; eqRevision &+= 1; publishSignalPath() }
-    func loadEQPreset(preamp: Double, frequencies: [Double], gains: [Double], qs: [Double]) {
-        requireMain(); eqEngine.loadPreset(preamp: preamp, frequencies: frequencies, gains: gains, qs: qs); currentEQPresetID = nil
-        eqRevision &+= 1
-        publishSignalPath()
-    }
-    func apply(preset: EQPreset) {
-        if headphoneEQSelection != nil { usePlayerEQForOutput() }
-        requireMain(); eqEngine.loadPreset(preamp: preset.preampGainDB, frequencies: preset.frequencies, gains: preset.gains, qs: preset.qs)
-        eqEngine.selectedPresetID = preset.id; currentEQPresetID = preset.id
+    func applyEQEditor(bands: [EQEditorBand], preamp: Double, automaticHeadroom: Bool, presetID: UUID? = nil) {
+        requireMain()
+        eqEngine.applyEditor(bands: bands, preamp: preamp, automaticHeadroom: automaticHeadroom, presetID: presetID)
+        currentEQPresetID = eqEngine.selectedPresetID
         eqRevision &+= 1
         publishSignalPath()
     }

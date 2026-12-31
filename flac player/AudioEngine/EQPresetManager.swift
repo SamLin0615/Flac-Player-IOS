@@ -8,15 +8,20 @@ struct EQPreset: Identifiable, Codable, Equatable {
     var frequencies: [Double]
     var gains: [Double]
     var qs: [Double]
+    var kinds: [EQEditorBand.Kind]?
+    var enabled: [Bool]?
     var isBuiltIn: Bool
     
-    init(id: UUID = UUID(), name: String, preampGainDB: Double, frequencies: [Double], gains: [Double], qs: [Double], isBuiltIn: Bool = false) {
+    init(id: UUID = UUID(), name: String, preampGainDB: Double, frequencies: [Double], gains: [Double], qs: [Double],
+         kinds: [EQEditorBand.Kind]? = nil, enabled: [Bool]? = nil, isBuiltIn: Bool = false) {
         self.id = id
         self.name = name
         self.preampGainDB = preampGainDB
         self.frequencies = frequencies
         self.gains = gains
         self.qs = qs
+        self.kinds = kinds
+        self.enabled = enabled
         self.isBuiltIn = isBuiltIn
     }
     
@@ -29,7 +34,18 @@ struct EQPreset: Identifiable, Codable, Equatable {
         qs: Array(repeating: 0.707, count: 10), isBuiltIn: true
     )
 
-    private enum CodingKeys: String, CodingKey { case id, name, preampGainDB, frequencies, gains, qs, isBuiltIn }
+    var bands: [EQEditorBand]? {
+        guard frequencies.count == 10, gains.count == 10, qs.count == 10 else { return nil }
+        let kinds = kinds.flatMap { $0.count == 10 ? $0 : nil }
+        let enabled = enabled.flatMap { $0.count == 10 ? $0 : nil }
+        return frequencies.indices.map {
+            EQEditorBand(kind: kinds?[$0] ?? .legacyKind(at: $0),
+                         frequency: frequencies[$0], gainDB: gains[$0], q: qs[$0],
+                         isEnabled: enabled?[$0] ?? true)
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey { case id, name, preampGainDB, frequencies, gains, qs, kinds, enabled, isBuiltIn }
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         id = try values.decode(UUID.self, forKey: .id)
@@ -38,6 +54,8 @@ struct EQPreset: Identifiable, Codable, Equatable {
         frequencies = try values.decode([Double].self, forKey: .frequencies)
         gains = try values.decode([Double].self, forKey: .gains)
         qs = try values.decode([Double].self, forKey: .qs)
+        kinds = try values.decodeIfPresent([EQEditorBand.Kind].self, forKey: .kinds)
+        enabled = try values.decodeIfPresent([Bool].self, forKey: .enabled)
         isBuiltIn = try values.decodeIfPresent(Bool.self, forKey: .isBuiltIn) ?? false
     }
 }
@@ -87,8 +105,7 @@ final class EQPresetManager: ObservableObject {
     @discardableResult
     @MainActor func savePreset(name: String, from player: FLACPlayer) -> EQPreset {
         precondition(Thread.isMainThread)
-        let preset = EQPreset(name: name, preampGainDB: player.preampGainDB,
-                              frequencies: player.eqFrequencies, gains: player.eqGains, qs: player.eqQs)
+        let preset = snapshot(name: name, from: player)
         userPresets.append(preset)
         persist()
         return preset
@@ -97,9 +114,15 @@ final class EQPresetManager: ObservableObject {
     @MainActor func updatePreset(_ preset: EQPreset, from player: FLACPlayer) {
         precondition(Thread.isMainThread)
         guard !preset.isBuiltIn, let index = userPresets.firstIndex(where: { $0.id == preset.id }) else { return }
-        userPresets[index] = EQPreset(id: preset.id, name: userPresets[index].name, preampGainDB: player.preampGainDB,
-                                      frequencies: player.eqFrequencies, gains: player.eqGains, qs: player.eqQs)
+        userPresets[index] = snapshot(id: preset.id, name: userPresets[index].name, from: player)
         persist()
+    }
+
+    @MainActor private func snapshot(id: UUID = UUID(), name: String, from player: FLACPlayer) -> EQPreset {
+        let bands = player.eqEditorBands
+        return EQPreset(id: id, name: name, preampGainDB: player.preampGainDB,
+                        frequencies: bands.map(\.frequency), gains: bands.map(\.gainDB), qs: bands.map(\.q),
+                        kinds: bands.map(\.kind), enabled: bands.map(\.isEnabled))
     }
     func renamePreset(_ preset: EQPreset, name: String) {
         precondition(Thread.isMainThread)

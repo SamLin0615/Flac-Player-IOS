@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 #if os(iOS)
 import UIKit
 #elseif os(macOS)
@@ -47,7 +48,7 @@ final class PlatformEQHapticsSink: EQHapticsSink {
 #endif
 
 struct EQEditorBand: Equatable {
-    enum Kind: String, CaseIterable {
+    enum Kind: String, CaseIterable, Codable {
         case peak = "Peak"
         case lowShelf = "Low Shelf"
         case highShelf = "High Shelf"
@@ -59,6 +60,10 @@ struct EQEditorBand: Equatable {
             case .highShelf: return .highShelf
             }
         }
+
+        static func legacyKind(at index: Int) -> Kind {
+            index == 0 ? .lowShelf : index == 9 ? .highShelf : .peak
+        }
     }
 
     var kind: Kind = .peak
@@ -66,9 +71,11 @@ struct EQEditorBand: Equatable {
     var gainDB: Double
     var q: Double
     var isEnabled = true
+
 }
 
 @MainActor
+@Observable
 final class EQEditorModel {
     static let gainRange = -12.0...12.0
     static let frequencyRange = 20.0...20_000.0
@@ -82,6 +89,7 @@ final class EQEditorModel {
     private struct Values: Equatable {
         var bands: [EQEditorBand]
         var preampDB: Double
+        var automaticHeadroom: Bool
     }
 
     enum DragAxis { case horizontal, vertical }
@@ -104,27 +112,29 @@ final class EQEditorModel {
     private var undoStack: [Values] = []
     private var redoStack: [Values] = []
     private var drag: Drag?
+    private var adjustmentStart: Values?
     private(set) var selectedBand: Int?
     private(set) var isBypassed: Bool
     var bands: [EQEditorBand] { values.bands }
     var preampDB: Double { values.preampDB }
-    var canUndo: Bool { drag == nil && !undoStack.isEmpty }
-    var canRedo: Bool { drag == nil && !redoStack.isEmpty }
+    var automaticHeadroom: Bool { values.automaticHeadroom }
+    var canUndo: Bool { drag == nil && adjustmentStart == nil && !undoStack.isEmpty }
+    var canRedo: Bool { drag == nil && adjustmentStart == nil && !redoStack.isEmpty }
     var draggedBand: Int? { drag?.band }
     var dragAxis: DragAxis? { drag?.axis }
     var isInFineMode: Bool { drag?.inFineMode == true }
 
-    init(bands: [EQEditorBand], preampDB: Double = 0, isBypassed: Bool = false,
+    init(bands: [EQEditorBand], preampDB: Double = 0, isBypassed: Bool = false, automaticHeadroom: Bool = false,
          haptics: (any EQHapticsSink)? = nil) {
-        values = Values(bands: bands, preampDB: preampDB)
+        values = Values(bands: bands, preampDB: preampDB, automaticHeadroom: automaticHeadroom)
         self.isBypassed = isBypassed
         self.haptics = haptics
     }
 
-    func loadPreset(bands: [EQEditorBand], preampDB: Double) {
-        guard drag == nil else { return }
+    func loadPreset(bands: [EQEditorBand], preampDB: Double, automaticHeadroom: Bool = false) {
+        guard drag == nil, adjustmentStart == nil else { return }
         let previous = values
-        values = Values(bands: bands, preampDB: preampDB)
+        values = Values(bands: bands, preampDB: preampDB, automaticHeadroom: automaticHeadroom)
         recordChange(from: previous)
         repairSelection()
     }
@@ -135,32 +145,50 @@ final class EQEditorModel {
         guard drag == nil, preampDB.isFinite else { return }
         let previous = values
         values.preampDB = Self.clamp(preampDB, to: Self.preampRange)
+        values.automaticHeadroom = false
         recordChange(from: previous)
     }
 
     func editBand(_ index: Int, frequency: Double? = nil, gainDB: Double? = nil, q: Double? = nil,
-                  kind: EQEditorBand.Kind? = nil, isEnabled: Bool? = nil) {
+                  kind: EQEditorBand.Kind? = nil, isEnabled: Bool? = nil, exact: Bool = false) {
         guard drag == nil, bands.indices.contains(index) else { return }
         let previous = values
         var band = bands[index]
-        if let frequency, frequency.isFinite, frequency != band.frequency { band.frequency = Self.quantizedFrequency(frequency) }
-        if let gainDB, gainDB.isFinite, gainDB != band.gainDB { band.gainDB = Self.quantizedGain(gainDB) }
-        if let q, q.isFinite, q != band.q { band.q = Self.quantizedQ(q) }
+        if let frequency, frequency.isFinite, frequency != band.frequency {
+            band.frequency = exact ? Self.clamp(frequency, to: Self.frequencyRange) : Self.quantizedFrequency(frequency)
+        }
+        if let gainDB, gainDB.isFinite, gainDB != band.gainDB {
+            band.gainDB = exact ? Self.clamp(gainDB, to: Self.gainRange) : Self.quantizedGain(gainDB)
+        }
+        if let q, q.isFinite, q != band.q {
+            band.q = exact ? Self.clamp(q, to: Self.qRange) : Self.quantizedQ(q)
+        }
         if let kind { band.kind = kind }
         if let isEnabled { band.isEnabled = isEnabled }
         values.bands[index] = band
+        if adjustmentStart == nil { recordChange(from: previous) }
+    }
+
+    func beginAdjustment() {
+        guard drag == nil, adjustmentStart == nil else { return }
+        adjustmentStart = values
+    }
+
+    func endAdjustment() {
+        guard let previous = adjustmentStart else { return }
+        adjustmentStart = nil
         recordChange(from: previous)
     }
 
     func undo() {
-        guard drag == nil, let previous = undoStack.popLast() else { return }
+        guard canUndo, let previous = undoStack.popLast() else { return }
         redoStack.append(values)
         values = previous
         repairSelection()
     }
 
     func redo() {
-        guard drag == nil, let next = redoStack.popLast() else { return }
+        guard canRedo, let next = redoStack.popLast() else { return }
         undoStack.append(values)
         values = next
         repairSelection()
@@ -285,7 +313,7 @@ final class EQEditorModel {
 
     @discardableResult
     func beginDrag(at point: CGPoint, in size: CGSize, time: TimeInterval) -> Bool {
-        guard drag == nil, time.isFinite, let band = hitTest(at: point, in: size) else { return false }
+        guard drag == nil, adjustmentStart == nil, time.isFinite, let band = hitTest(at: point, in: size) else { return false }
         haptics?.emit(.grab)
         selectBand(band)
         drag = Drag(band: band, origin: point, size: size, initial: values, lastPoint: point, lastMoveAt: time)
