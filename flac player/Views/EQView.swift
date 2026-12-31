@@ -14,6 +14,10 @@ struct EQView: View {
 
 private struct EQEditorView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var textSize
+    #if os(iOS)
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    #endif
     @EnvironmentObject private var presets: EQPresetManager
     @State private var model: EQEditorModel
     @State private var saving = false
@@ -100,12 +104,9 @@ private struct EQEditorView: View {
 
     private var header: some View {
         HStack {
-            Text("Equalizer").font(.headline)
+            Text("Equalizer").font(.headline).lineLimit(1).minimumScaleFactor(0.7)
             Spacer()
             Menu {
-                Section("Built-in Presets") {
-                    ForEach(presets.builtInPresets) { preset in Button(preset.name) { apply(preset) } }
-                }
                 if !presets.userPresets.isEmpty {
                     Section("Your Presets") {
                         ForEach(presets.userPresets) { preset in
@@ -119,14 +120,23 @@ private struct EQEditorView: View {
                         }
                     }
                 }
+                Section("Built-in Presets") {
+                    ForEach(presets.builtInPresets) { preset in Button(preset.name) { apply(preset) } }
+                }
             } label: {
-                Label(activePreset?.name ?? "Custom", systemImage: "chevron.up.chevron.down").lineLimit(1)
+                if textSize.isAccessibilitySize {
+                    Image(systemName: "line.3.horizontal.decrease").font(.system(size: 18))
+                        .frame(minWidth: 44, minHeight: 44).accessibilityLabel("Presets")
+                } else {
+                    Label(activePreset?.name ?? "Custom", systemImage: "chevron.up.chevron.down").lineLimit(1)
+                }
             }
             .disabled(readOnly)
+            .accessibilityIdentifier("eq.presets")
             Button {
                 if let close { close() } else { dismiss() }
             } label: {
-                Image(systemName: "xmark").frame(minWidth: 28, minHeight: 28)
+                Image(systemName: "xmark").font(.system(size: 16)).frame(minWidth: 44, minHeight: 32)
             }
             .accessibilityLabel("Close")
             .accessibilityIdentifier("eq.close")
@@ -144,7 +154,7 @@ private struct EQEditorView: View {
         }
         #else
         GeometryReader { geometry in
-            if geometry.size.width > geometry.size.height + 120 {
+            if verticalSizeClass == .compact {
                 HStack(spacing: 0) {
                     graph.padding(10).frame(width: geometry.size.width * 0.48)
                     Divider()
@@ -162,8 +172,24 @@ private struct EQEditorView: View {
     }
 
     private var graph: some View {
-        EQEditorGraph(model: model, sampleRate: player.eqSampleRate)
+        let graph = EQEditorGraph(model: model, sampleRate: player.eqSampleRate)
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("-UITestEQFixture") {
+            return graph.accessibilityValue(testSnapshot)
+        }
+        #endif
+        return graph.accessibilityValue(model.isBypassed ? "Bypassed" : "On")
     }
+
+    #if DEBUG
+    private var testSnapshot: String {
+        let bands = player.eqEditorBands.map { band in
+            [String(band.frequency), String(band.gainDB), String(band.q), band.kind.rawValue, String(band.isEnabled)]
+                .joined(separator: "|")
+        }
+        return ([String(player.isEQBypassed), String(player.preampGainDB)] + bands).joined(separator: ";")
+    }
+    #endif
 
     private var controls: some View {
         ScrollView {
@@ -178,22 +204,25 @@ private struct EQEditorView: View {
                 ForEach(EQEditorParameter.allCases) { parameter in
                     EQValueRow(parameter: parameter, index: selected, model: model).id(parameter)
                 }
-                HStack {
-                    Text("Preamp").font(.subheadline.weight(.semibold))
-                    Spacer()
-                    TextField("Preamp", value: Binding(get: { model.automaticHeadroom ? player.effectivePreampDB : model.preampDB },
-                                                       set: { model.setPreamp($0) }),
-                              format: .number.precision(.fractionLength(1...3)))
-                        .textFieldStyle(.roundedBorder)
-                        .multilineTextAlignment(.trailing)
-                        .monospacedDigit().frame(width: 74)
-                        #if os(iOS)
-                        .keyboardType(.numbersAndPunctuation)
-                        #endif
-                        .accessibilityIdentifier("eq.preamp.value")
-                    Text("dB").foregroundStyle(.secondary)
-                    Button("Auto") { model.setPreamp(model.autoPreamp(sampleRate: player.eqSampleRate)) }
-                        .accessibilityLabel("Auto preamp").accessibilityIdentifier("eq.preamp.auto")
+                VStack(alignment: .leading, spacing: 3) {
+                    if textSize.isAccessibilitySize { preampTitle }
+                    HStack {
+                        if !textSize.isAccessibilitySize { preampTitle }
+                        Spacer(minLength: 0)
+                        TextField("Preamp", value: Binding(get: { model.automaticHeadroom ? player.effectivePreampDB : model.preampDB },
+                                                           set: { model.setPreamp($0) }),
+                                  format: .number.precision(.fractionLength(1...3)))
+                            .textFieldStyle(.roundedBorder)
+                            .multilineTextAlignment(.trailing)
+                            .monospacedDigit().frame(width: textSize.isAccessibilitySize ? 104 : 74)
+                            #if os(iOS)
+                            .keyboardType(.numbersAndPunctuation)
+                            #endif
+                            .accessibilityIdentifier("eq.preamp.value")
+                        Text("dB").foregroundStyle(.secondary)
+                        Button("Auto") { model.setPreamp(model.autoPreamp(sampleRate: player.eqSampleRate)) }
+                            .accessibilityLabel("Auto preamp").accessibilityIdentifier("eq.preamp.auto")
+                    }
                 }
                 DisclosureGroup("ReplayGain") {
                     Picker("Mode", selection: Binding(get: { player.replayGainMode }, set: { player.replayGainMode = $0 })) {
@@ -208,6 +237,10 @@ private struct EQEditorView: View {
             .padding(.vertical, 6)
         }
         .scrollDismissesKeyboard(.interactively)
+    }
+
+    private var preampTitle: some View {
+        Text("Preamp").font(.subheadline.weight(.semibold))
     }
 
     private var bandChips: some View {
@@ -248,7 +281,11 @@ private struct EQEditorView: View {
                 model.setBypass(!model.isBypassed)
                 player.setEQBypass(model.isBypassed)
             } label: {
-                Text(model.isBypassed ? "B · Off" : "A · On")
+                if textSize.isAccessibilitySize {
+                    Image(systemName: model.isBypassed ? "power.circle" : "power.circle.fill")
+                } else {
+                    Text(model.isBypassed ? "B · Off" : "A · On").lineLimit(1)
+                }
             }
             .accessibilityLabel("A/B")
             .accessibilityValue(model.isBypassed ? "Bypassed" : "On")
@@ -258,8 +295,11 @@ private struct EQEditorView: View {
                 .labelStyle(.iconOnly).disabled(readOnly || !model.canUndo).accessibilityIdentifier("eq.undo")
             Button("Redo", systemImage: "arrow.uturn.forward") { model.redo() }
                 .labelStyle(.iconOnly).disabled(readOnly || !model.canRedo).accessibilityIdentifier("eq.redo")
-            Button("Reset") {
+            Button {
                 if let flat = presets.builtInPresets.first { apply(flat) }
+            } label: {
+                if textSize.isAccessibilitySize { Image(systemName: "arrow.counterclockwise").accessibilityLabel("Reset") }
+                else { Text("Reset") }
             }.disabled(readOnly).accessibilityIdentifier("eq.reset")
             Menu {
                 if let preset = presets.userPresets.first(where: { $0.id == editingPresetID }) {
@@ -272,12 +312,14 @@ private struct EQEditorView: View {
                 Button("Save As…") { renaming = nil; presetName = ""; saving = true }
                     .accessibilityIdentifier("eq.saveAs")
             } label: {
-                Text("Save")
+                if textSize.isAccessibilitySize { Image(systemName: "square.and.arrow.down").accessibilityLabel("Save") }
+                else { Text("Save") }
             }
             .fixedSize()
             .disabled(readOnly).accessibilityIdentifier("eq.save")
         }
         .buttonStyle(.bordered)
+        .font(textSize.isAccessibilitySize ? .system(size: 17) : nil)
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
     }
@@ -369,7 +411,8 @@ private enum EQEditorParameter: String, CaseIterable, Identifiable {
     }
 
     @MainActor func nudge(_ model: EQEditorModel, index: Int, steps: Int) {
-        set(stepped(from: value(in: model.bands[index]), by: Double(steps)), in: model, index: index)
+        set(stepped(from: value(in: model.bands[index]), by: Double(steps)), in: model, index: index,
+            exact: self == .frequency)
     }
 
     @MainActor func reset(_ model: EQEditorModel, index: Int) {
@@ -382,6 +425,7 @@ private enum EQEditorParameter: String, CaseIterable, Identifiable {
 }
 
 private struct EQValueRow: View {
+    @Environment(\.dynamicTypeSize) private var textSize
     let parameter: EQEditorParameter
     let index: Int
     let model: EQEditorModel
@@ -395,22 +439,44 @@ private struct EQValueRow: View {
     private var identifier: String { "eq.\(parameter.id)" }
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            if textSize.isAccessibilitySize { Text(parameter.title).font(.subheadline) }
+            row
+        }
+        .onChange(of: stripDragging) { _, active in if !active { endStrip() } }
+        .onChange(of: index) { old, _ in if typing { commit(index: old) } }
+        #if os(macOS)
+        .background {
+            EQScrollMonitor { _, delta in
+                guard !typing else { return false }
+                parameter.nudge(model, index: index, steps: delta > 0 ? 1 : -1)
+                return true
+            }
+        }
+        #endif
+    }
+
+    private var row: some View {
         HStack(spacing: 6) {
-            Text(parameter.title).font(.subheadline).frame(width: 76, alignment: .leading)
+            if !textSize.isAccessibilitySize {
+                Text(parameter.title).font(.subheadline).lineLimit(1).minimumScaleFactor(0.8)
+                    .frame(width: 76, alignment: .leading)
+            }
             EQStepButton(symbol: "minus", identifier: identifier + ".minus", label: "Decrease \(parameter.title)") {
                 parameter.nudge(model, index: index, steps: -$0)
             }
             if typing {
-                TextField(parameter.title, text: $input)
+                TextField(parameter.title, text: $input, prompt: Text(parameter.label(for: band)))
                     .textFieldStyle(.roundedBorder)
                     .focused($fieldFocused)
                     #if os(iOS)
                     .keyboardType(.numbersAndPunctuation)
                     #endif
+                    .submitLabel(.done)
                     .onSubmit(commit)
                     .onChange(of: fieldFocused) { _, focused in if !focused { commit() } }
                     .task { fieldFocused = true }
-                    .frame(width: 91)
+                    .frame(width: textSize.isAccessibilitySize ? 130 : 91)
                     .accessibilityIdentifier(identifier + ".value")
             } else {
                 valueButton
@@ -418,8 +484,22 @@ private struct EQValueRow: View {
             EQStepButton(symbol: "plus", identifier: identifier + ".plus", label: "Increase \(parameter.title)") {
                 parameter.nudge(model, index: index, steps: $0)
             }
-            Image(systemName: "line.3.horizontal")
-                .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+            if typing {
+                Button(action: commit) {
+                    Image(systemName: "checkmark").frame(minWidth: 24, minHeight: 24)
+                }
+                .buttonStyle(.bordered)
+                .accessibilityLabel("Done")
+                .accessibilityIdentifier(identifier + ".done")
+            } else {
+                fineStrip
+            }
+        }
+    }
+
+    private var fineStrip: some View {
+        Image(systemName: "line.3.horizontal")
+                .font(.system(size: 14, weight: .semibold)).foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, minHeight: 32)
                 .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
                 .contentShape(Rectangle())
@@ -435,18 +515,6 @@ private struct EQValueRow: View {
                     .onEnded { _ in endStrip() })
                 .accessibilityLabel("Fine adjust \(parameter.title)")
                 .accessibilityIdentifier(identifier + ".fine")
-        }
-        .onChange(of: stripDragging) { _, active in if !active { endStrip() } }
-        .onChange(of: index) { old, _ in if typing { commit(index: old) } }
-        #if os(macOS)
-        .background {
-            EQScrollMonitor { _, delta in
-                guard !typing else { return false }
-                parameter.nudge(model, index: index, steps: delta > 0 ? 1 : -1)
-                return true
-            }
-        }
-        #endif
     }
 
     private var valueButton: some View {
@@ -454,7 +522,7 @@ private struct EQValueRow: View {
         return Button(action: startTyping) {
             Text(value).font(Font.system(.body, design: .monospaced).weight(.semibold))
                 .lineLimit(1).minimumScaleFactor(0.65)
-                .frame(width: 85).frame(minHeight: 34)
+                .frame(width: textSize.isAccessibilitySize ? 130 : 85).frame(minHeight: 34)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -478,7 +546,7 @@ private struct EQValueRow: View {
     }
 
     private func startTyping() {
-        input = String(parameter.value(in: band))
+        input = ""
         typing = true
     }
 
@@ -514,7 +582,7 @@ private struct EQStepButton: View {
             previous = now
             step(repeated >= 14 ? 4 : repeated >= 6 ? 2 : 1)
         } label: {
-            Image(systemName: symbol).frame(minWidth: 22, minHeight: 24)
+            Image(systemName: symbol).font(.system(size: 16)).frame(minWidth: 22, minHeight: 24)
         }
         .buttonStyle(.bordered)
         .buttonRepeatBehavior(.enabled)
@@ -543,7 +611,7 @@ private struct EQEditorGraph: View {
                 ForEach(model.bands.indices, id: \.self) { index in
                     if let node = model.nodePosition(for: index, in: size) {
                         Text("\(index + 1)")
-                            .font(.caption2.weight(.bold).monospacedDigit())
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
                             .frame(width: 22, height: 22)
                             .background(index == (model.selectedBand ?? 0) ? Color.accentColor : Color.secondary, in: Circle())
                             .foregroundStyle(.white)
@@ -643,7 +711,7 @@ private struct EQEditorGraph: View {
             }
             context.stroke(line, with: .color(.secondary.opacity(gain == 0 ? 0.48 : 0.26)), style: StrokeStyle(dash: [3]))
             let label = gain == 0 ? "0 dB" : String(format: "%+.0f dB", gain)
-            context.draw(Text(label).font(.caption2).foregroundStyle(.secondary),
+            context.draw(Text(label).font(.system(size: 10)).foregroundStyle(.secondary),
                          at: CGPoint(x: 4, y: min(max(2, y(gain) + 2), max(2, size.height - 16))), anchor: .topLeading)
         }
         for (frequency, label) in [(100.0, "100"), (1000.0, "1k"), (10000.0, "10k")] {
@@ -652,7 +720,7 @@ private struct EQEditorGraph: View {
                 path.addLine(to: CGPoint(x: x(frequency), y: size.height))
             }
             context.stroke(line, with: .color(.secondary.opacity(0.26)), style: StrokeStyle(dash: [3]))
-            context.draw(Text(label).font(.caption2).foregroundStyle(.secondary),
+            context.draw(Text(label).font(.system(size: 10)).foregroundStyle(.secondary),
                          at: CGPoint(x: x(frequency) + 3, y: size.height - 2), anchor: .bottomLeading)
         }
         func coefficients(_ band: EQEditorBand) -> BiquadCoefficients {

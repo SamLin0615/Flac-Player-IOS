@@ -92,6 +92,17 @@ final class EQPresetManager: ObservableObject {
     init() {
         loadPresets()
     }
+
+    #if DEBUG
+    func addEQTestPreset() {
+        var gains = [Double](repeating: 0, count: 10)
+        gains[0] = -3.37; gains[2] = -3.37
+        var qs = [Double](repeating: 1, count: 10)
+        qs[0] = 0.707; qs[2] = 0.707
+        userPresets.append(EQPreset(name: "UI Test Precision", preampGainDB: -1.25,
+                                    frequencies: EQEngine.defaultFrequencies, gains: gains, qs: qs))
+    }
+    #endif
     
     func loadPresets() {
         precondition(Thread.isMainThread)

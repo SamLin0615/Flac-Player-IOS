@@ -8,16 +8,45 @@ import UIKit
 @main
 struct flac_playerApp: App {
     @State private var library = MusicLibrary()
-    @State private var player = FLACPlayer()
+    @State private var player = FLACPlayer(eqDefaults: eqDefaults)
     @StateObject private var presets = EQPresetManager()
     #if DEBUG
-    @State private var openTestEQ = ProcessInfo.processInfo.arguments.contains("-UITestOpenEQEditor")
+    @State private var openTestEQ = false
+    @State private var launchedTestEQ = false
+    @State private var eqFixturePrepared = false
+    private static let testFixture = ProcessInfo.processInfo.arguments.contains("-UITestEQFixture")
+    private static let launchTestEQ = ProcessInfo.processInfo.arguments.contains("-UITestOpenEQEditor")
+    #endif
+    private static var eqDefaults: UserDefaults {
+        #if DEBUG
+        if testFixture, let defaults = UserDefaults(suiteName: "FlacPlayer.EQUIFixture") {
+            defaults.removePersistentDomain(forName: "FlacPlayer.EQUIFixture")
+            return defaults
+        }
+        #endif
+        return .standard
+    }
+    #if DEBUG
+    private func prepareEQFixture() {
+        guard Self.testFixture, !eqFixturePrepared else { return }
+        eqFixturePrepared = true
+        var bands = player.eqEditorBands
+        bands[2].frequency = 2500 / pow(2, 1.0 / 48)
+        bands[2].gainDB = -2.4
+        bands[2].q = 1.78
+        bands[3].frequency = 500
+        bands[3].gainDB = 0
+        bands[4].frequency = 500 * pow(2, 1.0 / 3)
+        bands[4].gainDB = -0.6
+        player.applyEQEditor(bands: bands, preamp: -1.25, automaticHeadroom: false)
+        presets.addEQTestPreset()
+    }
     #endif
     #if os(macOS)
     @Environment(\.openWindow) private var openWindow
     @Environment(\.dismissWindow) private var dismissWindow
     @State private var equalizer = EqualizerVisibility()
-    private let equalizerID = "equalizer"
+    private let equalizerID = "eq"
     #endif
 
     var body: some Scene {
@@ -28,10 +57,19 @@ struct flac_playerApp: App {
                 .environment(player)
                 .environmentObject(presets)
                 .onAppear {
-                    #if os(macOS) && DEBUG
-                    if openTestEQ {
-                        openTestEQ = false
-                        openWindow(id: equalizerID)
+                    #if DEBUG
+                    prepareEQFixture()
+                    #endif
+                    #if DEBUG
+                    if Self.launchTestEQ, !launchedTestEQ {
+                        launchedTestEQ = true
+                        openTestEQ = true
+                        #if os(macOS)
+                        Task { @MainActor in
+                            NSApp.activate(ignoringOtherApps: true)
+                            openWindow(id: equalizerID)
+                        }
+                        #endif
                     }
                     #endif
                     #if os(iOS)
@@ -76,34 +114,54 @@ struct flac_playerApp: App {
                 }
                 #if DEBUG
                 .fullScreenCover(isPresented: $openTestEQ) {
-                    EQView().environment(player).environmentObject(presets).tint(.orange)
+                    if ProcessInfo.processInfo.arguments.contains("-UITestEQStandardText") {
+                        EQView().environment(player).environmentObject(presets).tint(.orange).dynamicTypeSize(.large)
+                    } else {
+                        EQView().environment(player).environmentObject(presets).tint(.orange)
+                    }
                 }
                 #endif
                 #endif
         }
         #if os(macOS)
+        .defaultLaunchBehavior(eqMainWindowLaunchBehavior)
         .defaultSize(width: 1060, height: 720)
         .commands { MacPlaybackCommands(player: player, toggleEqualizer: toggleEqualizer) }
         #endif
         #if os(macOS)
         Window("Equalizer", id: equalizerID) {
-            TabView {
-                EQView(close: { dismissWindow(id: equalizerID) })
-                    .tabItem { Label("Advanced EQ", systemImage: "slider.horizontal.3") }
-                EQPresetBrowser(utilityWindow: true)
-                    .tabItem { Label("Presets", systemImage: "headphones") }
-            }
+            equalizerContent
             .frame(minWidth: 470, minHeight: 490)
             .environment(player)
             .environmentObject(presets)
             .onAppear { equalizer.isOpen = true }
             .onDisappear { equalizer.isOpen = false }
         }
+        .defaultLaunchBehavior(eqWindowLaunchBehavior)
         .defaultSize(width: 620, height: 650)
         #endif
     }
 
     @ViewBuilder private var platformRoot: some View {
+        #if DEBUG
+        if Self.testFixture {
+            Button("Open EQ Editor") {
+                #if os(macOS)
+                openWindow(id: equalizerID)
+                #else
+                openTestEQ = true
+                #endif
+            }.accessibilityIdentifier("eq.test.open")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            normalRoot
+        }
+        #else
+        normalRoot
+        #endif
+    }
+
+    @ViewBuilder private var normalRoot: some View {
         #if os(macOS)
         MacLibraryView(toggleEqualizer: toggleEqualizer)
         #else
@@ -114,6 +172,41 @@ struct flac_playerApp: App {
     }
 
     #if os(macOS)
+    @ViewBuilder private var equalizerContent: some View {
+        #if DEBUG
+        if Self.testFixture && !eqFixturePrepared {
+            ProgressView().onAppear { prepareEQFixture() }
+        } else {
+            equalizerTabs
+        }
+        #else
+        equalizerTabs
+        #endif
+    }
+
+    private var equalizerTabs: some View {
+        TabView {
+            EQView(close: { dismissWindow(id: equalizerID) })
+                .tabItem { Label("Advanced EQ", systemImage: "slider.horizontal.3") }
+            EQPresetBrowser(utilityWindow: true)
+                .tabItem { Label("Presets", systemImage: "headphones") }
+        }
+    }
+
+    private var eqWindowLaunchBehavior: SceneLaunchBehavior {
+        #if DEBUG
+        if Self.launchTestEQ { return .presented }
+        #endif
+        return .automatic
+    }
+
+    private var eqMainWindowLaunchBehavior: SceneLaunchBehavior {
+        #if DEBUG
+        if Self.testFixture { return .presented }
+        #endif
+        return .automatic
+    }
+
     private func toggleEqualizer() {
         if equalizer.isOpen { dismissWindow(id: equalizerID) }
         else { openWindow(id: equalizerID) }

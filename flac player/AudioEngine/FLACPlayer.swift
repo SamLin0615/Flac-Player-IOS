@@ -466,7 +466,7 @@ final class FLACPlayer {
         }
     }
     private var pendingWaveforms: Set<WaveformRequest> = []
-    private let eqEngine = EQEngine()
+    private let eqEngine: EQEngine
     private var uiTimer: AnyCancellable?
     #if os(iOS)
     private var backgroundTimer: AnyCancellable?
@@ -498,8 +498,9 @@ final class FLACPlayer {
         }
     }
 
-    init() {
+    init(eqDefaults: UserDefaults = .standard) {
         precondition(Thread.isMainThread)
+        eqEngine = EQEngine(defaults: eqDefaults)
         replayGainMode = ReplayGainMode(rawValue: UserDefaults.standard.string(forKey: "ReplayGainMode") ?? "") ?? .off
         replayGainPreampDB = UserDefaults.standard.double(forKey: "ReplayGainPreampDB")
         currentEQPresetID = eqEngine.selectedPresetID
@@ -916,6 +917,9 @@ final class FLACPlayer {
     }
 
     private func refreshHeadphoneEQSelection(rebuildCatalog: Bool = false) {
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("-UITestEQFixture") { return }
+        #endif
         let device = headphoneEQRoute
         let key = device.map { headphoneEQ?.deviceKey(uid: $0.uid, name: $0.name) ?? $0.uid } ?? ""
         if rebuildCatalog || key != headphoneEQCatalogKey {
