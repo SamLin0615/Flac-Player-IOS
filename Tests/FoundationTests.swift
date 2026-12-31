@@ -5,6 +5,192 @@ import Synchronization
 import XCTest
 import AVFAudio
 
+@MainActor
+private final class RecordingEQHapticsSink: EQHapticsSink {
+    private(set) var events: [EQHapticEvent] = []
+
+    func emit(_ event: EQHapticEvent) { events.append(event) }
+}
+
+final class EQEditorModelTests: XCTestCase {
+    private let graph = CGSize(width: 480, height: 240)
+
+    @MainActor
+    func testOnlyEditedFieldsAreQuantizedAndLoadedValuesSurviveHistory() {
+        let loaded = [
+            EQEditorBand(kind: .lowShelf, frequency: 105, gainDB: -3.37, q: 0.707),
+            EQEditorBand(frequency: 2500, gainDB: 0, q: 1.8),
+        ]
+        let editor = EQEditorModel(bands: loaded, preampDB: -1.37)
+        editor.editBand(0, frequency: 105, gainDB: -3.37, q: 0.707)
+        XCTAssertFalse(editor.canUndo)
+        editor.editBand(1, frequency: 40.55, gainDB: 1.26, q: 1.987, kind: .highShelf, isEnabled: false)
+        XCTAssertEqual(editor.bands[0], loaded[0])
+        XCTAssertEqual(editor.bands[1].frequency, 40 * pow(2.0, 1.0 / 48), accuracy: 1e-10)
+        XCTAssertEqual(editor.bands[1].gainDB, 1.3)
+        XCTAssertEqual(editor.bands[1].q, 1.99)
+        XCTAssertEqual(editor.bands[1].kind, .highShelf)
+        XCTAssertFalse(editor.bands[1].isEnabled)
+        let edited = editor.bands
+        editor.setBypass(true)
+        XCTAssertEqual(editor.bands, edited)
+        XCTAssertEqual(editor.preampDB, -1.37)
+        editor.undo()
+        XCTAssertEqual(editor.bands, loaded)
+        XCTAssertTrue(editor.isBypassed)
+        editor.redo()
+        XCTAssertEqual(editor.bands, edited)
+        editor.editBand(0, frequency: 30_000, gainDB: -25, q: 2.073)
+        XCTAssertEqual(editor.bands[0], EQEditorBand(kind: .lowShelf, frequency: 20_000, gainDB: -12, q: 2.05))
+        editor.undo()
+        XCTAssertEqual(editor.bands[0], loaded[0])
+        editor.setPreamp(12.4)
+        XCTAssertEqual(editor.preampDB, 6)
+        XCTAssertFalse(editor.canRedo)
+        editor.undo()
+        XCTAssertEqual(editor.preampDB, -1.37)
+        editor.loadPreset(bands: loaded, preampDB: -2.721)
+        XCTAssertEqual(editor.bands, loaded)
+        XCTAssertEqual(editor.preampDB, -2.721)
+    }
+
+    @MainActor
+    func testAutoPreampUsesTheCombinedCurveAndSkipsDisabledBands() {
+        let peak = EQEditorBand(frequency: 2483, gainDB: 3.37, q: 9.707)
+        let disabled = EQEditorBand(kind: .highShelf, frequency: 2483, gainDB: 12, q: 0.707, isEnabled: false)
+        let editor = EQEditorModel(bands: [peak, peak, disabled], preampDB: 2.41)
+        XCTAssertEqual(editor.autoPreamp(), -6.74, accuracy: 1e-6)
+        editor.setBypass(true)
+        XCTAssertEqual(editor.autoPreamp(), -6.74, accuracy: 1e-6)
+        XCTAssertEqual(editor.preampDB, 2.41)
+        editor.editBand(1, gainDB: 12)
+        XCTAssertEqual(editor.autoPreamp(), -12)
+        let cut = EQEditorBand(frequency: 2483, gainDB: -3.37, q: 9.707)
+        editor.loadPreset(bands: [peak, cut, disabled], preampDB: 0)
+        XCTAssertEqual(editor.autoPreamp(), 0)
+        editor.loadPreset(bands: [cut, disabled], preampDB: 0)
+        XCTAssertEqual(editor.autoPreamp(), 0)
+        XCTAssertEqual(editor.autoPreamp(sampleRate: .infinity), 0)
+    }
+
+    @MainActor
+    func testRelativeDragSelectsWithin30PointsLocksBandAndWaitsForEightPoints() throws {
+        let bands = [50.0, 100, 200, 1000, 1100].map { EQEditorBand(frequency: $0, gainDB: -3.37, q: 0.707) }
+        let editor = EQEditorModel(bands: bands)
+        let fourth = try XCTUnwrap(editor.nodePosition(for: 3, in: graph))
+        let fifth = try XCTUnwrap(editor.nodePosition(for: 4, in: graph))
+        XCTAssertNil(editor.hitTest(at: CGPoint(x: fourth.x, y: fourth.y + 30.01), in: graph))
+        let edge = CGPoint(x: fourth.x, y: fourth.y + 30)
+        XCTAssertEqual(editor.hitTest(at: edge, in: graph), 3)
+        XCTAssertEqual(editor.hitTest(at: fifth, in: graph), 4)
+        editor.selectBand(3)
+        XCTAssertEqual(editor.hitTest(at: fifth, in: graph), 3)
+        XCTAssertTrue(editor.beginDrag(at: fifth, in: graph, time: 0))
+        XCTAssertEqual(editor.bands, bands)
+        editor.updateDrag(to: CGPoint(x: fifth.x, y: fifth.y - 7.9), time: 0.1)
+        XCTAssertNil(editor.dragAxis)
+        XCTAssertEqual(editor.bands, bands)
+        editor.updateDrag(to: CGPoint(x: fifth.x, y: fifth.y - 8.01), time: 0.2)
+        XCTAssertEqual(editor.dragAxis, .vertical)
+        editor.selectBand(4)
+        editor.updateDrag(to: CGPoint(x: fifth.x + 70, y: fifth.y - 20), time: 0.3)
+        XCTAssertEqual(editor.draggedBand, 3)
+        XCTAssertEqual(editor.selectedBand, 3)
+        XCTAssertEqual(editor.bands[3], EQEditorBand(frequency: 1000, gainDB: -1.4, q: 0.707))
+        XCTAssertEqual(editor.bands[4], bands[4])
+        editor.endDrag()
+        editor.undo()
+        XCTAssertEqual(editor.bands, bands)
+        editor.redo()
+        XCTAssertEqual(editor.bands[3].gainDB, -1.4)
+    }
+
+    @MainActor
+    func testFineModeStartsAfterHoldingAndKeepsTheAnchorAtQuarterSpeed() throws {
+        let sink = RecordingEQHapticsSink()
+        let editor = EQEditorModel(bands: [EQEditorBand(frequency: 1000, gainDB: 2, q: 1)], haptics: sink)
+        let node = try XCTUnwrap(editor.nodePosition(for: 0, in: graph))
+        XCTAssertTrue(editor.beginDrag(at: node, in: graph, time: 1))
+        editor.advanceDragTime(to: 2)
+        XCTAssertFalse(editor.isInFineMode)
+        editor.updateDrag(to: CGPoint(x: node.x, y: node.y - 20), time: 2.1)
+        editor.advanceDragTime(to: 2.499)
+        XCTAssertFalse(editor.isInFineMode)
+        XCTAssertEqual(editor.bands[0].gainDB, 4)
+        editor.advanceDragTime(to: 2.5)
+        XCTAssertTrue(editor.isInFineMode)
+        XCTAssertEqual(editor.bands[0].gainDB, 4)
+        editor.updateDrag(to: CGPoint(x: node.x, y: node.y - 40), time: 2.6)
+        XCTAssertEqual(editor.bands[0].gainDB, 4.5)
+        XCTAssertEqual(sink.events, [.grab, .bandSelection, .gainTick, .gainTick, .fineMode])
+        editor.cancelDrag()
+        XCTAssertEqual(editor.bands[0].gainDB, 2)
+        XCTAssertFalse(editor.canUndo)
+    }
+
+    @MainActor
+    func testScriptedGainDetentsAndLimits() throws {
+        let sink = RecordingEQHapticsSink()
+        let editor = EQEditorModel(bands: [EQEditorBand(frequency: 105, gainDB: -2, q: 0.707)], haptics: sink)
+        let node = try XCTUnwrap(editor.nodePosition(for: 0, in: graph))
+        editor.selectBand(0)
+        XCTAssertTrue(editor.beginDrag(at: node, in: graph, time: 0))
+        func drag(by y: CGFloat, at time: TimeInterval) {
+            editor.updateDrag(to: CGPoint(x: node.x, y: node.y - y), time: time)
+        }
+        drag(by: 17, at: 0.1)
+        XCTAssertEqual(editor.bands[0].gainDB, 0)
+        drag(by: 23, at: 0.2)
+        XCTAssertEqual(editor.bands[0].gainDB, 0)
+        drag(by: 24, at: 0.3)
+        XCTAssertEqual(editor.bands[0].gainDB, 0.4)
+        drag(by: 141, at: 0.4)
+        XCTAssertEqual(editor.bands[0].gainDB, 12)
+        drag(by: 160, at: 0.5)
+        drag(by: -101, at: 0.6)
+        XCTAssertEqual(editor.bands[0].gainDB, -12)
+        drag(by: -115, at: 0.7)
+        let ticks = Array(repeating: EQHapticEvent.gainTick, count: 12)
+        XCTAssertEqual(sink.events,
+                       [.bandSelection, .grab, .gainTick, .zeroDetent] + ticks + [.limit]
+                       + Array(ticks.dropLast()) + [.zeroDetent] + ticks + [.limit])
+    }
+
+    @MainActor
+    func testHorizontalCrossingsAndInvalidInputs() throws {
+        let sink = RecordingEQHapticsSink()
+        let editor = EQEditorModel(bands: [], haptics: sink)
+        XCTAssertEqual(editor.autoPreamp(), 0)
+        XCTAssertNil(editor.voiceOverLabel(for: 0))
+        XCTAssertFalse(editor.beginDrag(at: .zero, in: graph, time: 0))
+        XCTAssertTrue(sink.events.isEmpty)
+        let band = EQEditorBand(frequency: 90, gainDB: -3.37, q: 0.707)
+        editor.loadPreset(bands: [band], preampDB: 0)
+        editor.editBand(0, frequency: .nan, gainDB: .infinity, q: -.infinity)
+        editor.editBand(-1, gainDB: 6)
+        XCTAssertEqual(editor.bands, [band])
+        XCTAssertNil(editor.nodePosition(for: 0, in: .zero))
+        let node = try XCTUnwrap(editor.nodePosition(for: 0, in: graph))
+        XCTAssertTrue(editor.beginDrag(at: node, in: graph, time: 0))
+        editor.updateDrag(to: CGPoint(x: node.x + 32, y: node.y + 12), time: 0.1)
+        XCTAssertEqual(editor.dragAxis, .horizontal)
+        XCTAssertGreaterThan(editor.bands[0].frequency, 125)
+        XCTAssertLessThan(editor.bands[0].frequency, 160)
+        XCTAssertEqual(editor.bands[0].gainDB, -3.37)
+        XCTAssertEqual(sink.events, [.grab, .bandSelection, .frequencyTick, .frequencyTick])
+    }
+
+    @MainActor
+    func testVoiceOverFormatting() {
+        let editor = EQEditorModel(bands: Array(repeating: EQEditorBand(frequency: 2500, gainDB: -3.37, q: 1.8), count: 3))
+        XCTAssertEqual(editor.voiceOverLabel(for: 2), "Band 3, Peak, 2.50 kHz, −3.4 dB, Q 1.80")
+        editor.editBand(2, kind: .lowShelf, isEnabled: false)
+        XCTAssertEqual(editor.voiceOverLabel(for: 2), "Band 3, Low Shelf, 2.50 kHz, −3.4 dB, Q 1.80, Disabled")
+        XCTAssertEqual(EQEditorModel.frequencyLabel(105), "105 Hz")
+        XCTAssertEqual(EQEditorModel.frequencyLabel(1000), "1.00 kHz")
+    }
+}
+
 final class FoundationTests: XCTestCase {
     func testRMSWaveformDistinguishesEqualPeakSectionsAndHandlesSilence() throws {
         let folder = try makeArtworkTestFolder()
